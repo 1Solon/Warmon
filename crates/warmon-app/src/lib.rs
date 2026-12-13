@@ -1,6 +1,8 @@
 //! Headless WarMon application runtime, Tokio orchestrator, and 3-primitive `AppHandle`.
 
 pub mod card_export;
+pub mod diagnostics;
+pub mod importers;
 pub mod run_archive;
 pub mod state;
 

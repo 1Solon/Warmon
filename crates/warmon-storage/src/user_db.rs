@@ -19,17 +19,23 @@ use warmon_domain::{
 
 use crate::StorageError;
 
-pub const CURRENT_USER_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_USER_SCHEMA_VERSION: u32 = 2;
 
 struct UserMigration {
     version: u32,
     sql: &'static str,
 }
 
-const USER_MIGRATIONS: &[UserMigration] = &[UserMigration {
-    version: 1,
-    sql: include_str!("../migrations/user/0001_init.sql"),
-}];
+const USER_MIGRATIONS: &[UserMigration] = &[
+    UserMigration {
+        version: 1,
+        sql: include_str!("../migrations/user/0001_init.sql"),
+    },
+    UserMigration {
+        version: 2,
+        sql: include_str!("../migrations/user/0002_import_audit_index.sql"),
+    },
+];
 
 /// Thread-safe handle to `user.db` (serialized writer + optional read-only pool).
 pub struct UserDb {

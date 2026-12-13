@@ -5,6 +5,7 @@
 pub mod catalog;
 pub mod config;
 pub mod identifiers;
+pub mod import_export;
 pub mod inventory;
 pub mod inventory_codec;
 pub mod market;
@@ -33,6 +34,12 @@ pub use config::{
     SourceRoutePref, WebhookTargetMeta, WorkspaceLayout, WorkspacesConfig,
 };
 pub use identifiers::{InternalPath, MarketSlug, MarketVariant};
+pub use import_export::{
+    DateFormatHint, LIVE_OVERLAP_WINDOW_MS, MAX_CUSTOMIZATION_JSON_BYTES, MAX_GDPR_IMPORT_BYTES,
+    MAX_GDPR_ROWS, MAX_ITEMS_PER_TRADE, StagedTradeImport, compute_source_record_id,
+    escape_formula_safe_csv_cell, export_trades_csv, import_customization_json,
+    infer_column_date_format, parse_gdpr_date_ms, stage_gdpr_trade_csv,
+};
 pub use inventory::{
     AccountBinding, CurrencyBalances, InventoryHolding, InventorySource, MasteryXpRecord,
     NormalizedInventory, OwnedRiven, PendingRecipe, SyndicateStanding, decode_mongo_oid_ms,

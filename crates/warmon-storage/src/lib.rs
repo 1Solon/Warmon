@@ -1,5 +1,6 @@
 //! Dual-SQLite (`user.db` + `cache.db`) storage, atomic TOML configs, and disk caches.
 
+pub mod backup;
 pub mod cache_db;
 pub mod toml_config;
 pub mod user_db;
@@ -7,6 +8,7 @@ pub mod user_db;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
+pub use backup::{UserBackupManifest, create_user_backup_zip, restore_user_backup_zip};
 pub use cache_db::{CACHE_SCHEMA_VERSION, CacheDb, CatalogSearchHit, DropSearchHit, SyncMeta};
 pub use toml_config::{load_toml_or_default, save_toml_atomic};
 pub use user_db::{CURRENT_USER_SCHEMA_VERSION, UserDb};
