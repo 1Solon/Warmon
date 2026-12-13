@@ -3,7 +3,9 @@
 //! - Windows: named pipe `\\.\pipe\warmon-<hash>`
 //! - Linux: Unix domain socket `$XDG_RUNTIME_DIR/warmon-<hash>.sock` (or temp dir fallback)
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(not(windows))]
+use std::path::PathBuf;
 
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;

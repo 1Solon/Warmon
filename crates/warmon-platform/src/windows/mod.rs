@@ -30,11 +30,11 @@ use windows::Win32::System::Memory::{
 use windows::Win32::System::ProcessStatus::{
     EnumProcesses, K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
 };
+use windows::Win32::System::SystemServices::PROCESS_MITIGATION_BINARY_SIGNATURE_POLICY;
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentThread, OpenProcess, PROCESS_MITIGATION_BINARY_SIGNATURE_POLICY,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ, ProcessSignaturePolicy,
-    QueryFullProcessImageNameW, SetEvent, SetProcessMitigationPolicy, SetThreadPriority,
-    THREAD_PRIORITY_HIGHEST, WaitForSingleObject,
+    CreateEventW, GetCurrentThread, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION,
+    PROCESS_VM_READ, ProcessSignaturePolicy, QueryFullProcessImageNameW, SetEvent,
+    SetProcessMitigationPolicy, SetThreadPriority, THREAD_PRIORITY_HIGHEST, WaitForSingleObject,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -160,7 +160,12 @@ impl WindowsMemoryReader {
             .as_bool()
         };
         // Bit 0 of `VirtualAttributes.Flags` is `Valid` (page currently resident in working set).
-        ok && (info.VirtualAttributes.Flags & 1) != 0
+        if !ok {
+            return false;
+        }
+        // SAFETY: `K32QueryWorkingSetEx` succeeded and populated the `VirtualAttributes` union.
+        let flags = unsafe { info.VirtualAttributes.Flags };
+        (flags & 1) != 0
     }
 
     fn scan_process_authz(
@@ -700,7 +705,7 @@ impl SystemOcr for WindowsWinRtSystemOcr {
         .map_err(|e| PlatformError::Ipc(e.to_string()))?;
         let res = engine
             .RecognizeAsync(&bitmap)
-            .and_then(|op| op.get())
+            .and_then(|op| op.join())
             .map_err(|e| PlatformError::Ipc(e.to_string()))?;
         let mut lines = Vec::new();
         if let Ok(ocr_lines) = res.Lines() {
