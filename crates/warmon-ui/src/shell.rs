@@ -9,14 +9,16 @@ use gpui::{
 };
 use warmon_app::{AppCommand, AppEvent, AppHandle, WikiSearchMode, WikiSearchResult};
 
-use crate::components::{InspectorTarget, pill_badge, render_inspector_body, section_card};
+use crate::components::{InspectorTarget, pill_badge, render_inspector_body};
 use crate::i18n::{I18n, MsgKey};
-use crate::router::{MarketTab, Route, RouteHistory, SettingsCategory, StatsTab, WorldTab};
+use crate::router::{
+    MarketTab, Route, RouteHistory, RunAnalysisTab, SettingsCategory, StatsTab, WorldTab,
+};
 use crate::store::UiStore;
 use crate::theme::WarMonTheme;
 use crate::views::{
-    foundry, inventory, market, market_analysis, mastery, missions, relics, rivens, settings,
-    setup, stats, syndicates, wiki, world,
+    dashboard, foundry, inventory, market, market_analysis, mastery, missions, relics, rivens,
+    run_analysis, settings, setup, stats, syndicates, wiki, world,
 };
 
 pub struct ShellRoot {
@@ -625,16 +627,15 @@ impl ShellRoot {
                     ))
                     .into_any_element()
             }
-            Route::Dashboard => section_card(theme, self.i18n.t(MsgKey::NavDashboard))
-                .child(div().text_xs().child(format!(
-                    "Holdings: {} · Trades: {} · Mission Runs: {} · Arbi Runs: {} · PT Runs: {}",
-                    inv_state.holdings.len(),
-                    mkt_state.trades.len(),
-                    runs_state.mission_runs.len(),
-                    runs_state.arbi_runs.len(),
-                    runs_state.pt_runs.len()
-                )))
-                .into_any_element(),
+            Route::Dashboard => dashboard::render_dashboard_view(
+                &world_state,
+                &inv_state,
+                &mkt_state,
+                &runs_state,
+                &cfg_state,
+                now_sec,
+                theme,
+            ),
             Route::Inventory => {
                 inventory::render_inventory_view(&inv_state, &catalog_state, theme, &self.i18n)
             }
@@ -760,19 +761,57 @@ impl ShellRoot {
                     ))
                     .into_any_element()
             }
-            other @ Route::RunAnalysis { .. } => section_card(theme, format!("{other:?}"))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.palette.muted.to_gpui_rgb())
-                        .child(format!(
-                            "Catalog hydrated: {} items · {} relics · {} recipes.",
-                            catalog_state.item_count,
-                            catalog_state.relic_count,
-                            catalog_state.recipe_count
-                        )),
-                )
-                .into_any_element(),
+            Route::RunAnalysis { tab, .. } => {
+                let tabs = [
+                    (RunAnalysisTab::Arbitrations, "Arbitrations"),
+                    (RunAnalysisTab::ProfitTaker, "Profit-Taker"),
+                ];
+                let mut bar = div().flex().flex_row().gap(px(8.0));
+                for (t, lbl) in tabs {
+                    let active = t == tab;
+                    bar = bar.child(
+                        div()
+                            .id(format!("run-tab-{lbl}"))
+                            .cursor_pointer()
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(if active {
+                                theme.palette.primary.to_gpui_rgb()
+                            } else {
+                                theme.palette.elevated.to_gpui_rgb()
+                            })
+                            .text_color(if active {
+                                theme.palette.background.to_gpui_rgb()
+                            } else {
+                                theme.palette.foreground.to_gpui_rgb()
+                            })
+                            .text_xs()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.navigate(
+                                    Route::RunAnalysis {
+                                        tab: t,
+                                        run_id: None,
+                                        node_filter: None,
+                                    },
+                                    cx,
+                                );
+                            }))
+                            .child(lbl),
+                    );
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(bar)
+                    .child(run_analysis::render_run_analysis_view(
+                        tab,
+                        &runs_state,
+                        theme,
+                    ))
+                    .into_any_element()
+            }
         }
     }
 }
@@ -794,7 +833,60 @@ impl Render for ShellRoot {
             .child(self.render_active_view(&theme, cx));
         body = body.child(content);
 
-        if let Some(ref target) = self.inspector {
+        if self.notifications_open {
+            let alerts = cx.global::<UiStore>().alerts.read(cx).snapshot().clone();
+            let mut panel = div()
+                .w(px(340.0))
+                .h_full()
+                .p(px(14.0))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .bg(theme.palette.surface.to_gpui_rgb())
+                .border_l_1()
+                .border_color(theme.palette.border.to_gpui_rgb())
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .child("Notification History (500-Entry Log)"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-quick-snooze")
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, _| {
+                                    this.app
+                                        .dispatch(AppCommand::SetQuickSnoozeMinutes(Some(30)));
+                                }))
+                                .child(pill_badge(
+                                    "Snooze 30m",
+                                    theme.palette.warning,
+                                    theme.palette.elevated,
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.palette.muted.to_gpui_rgb())
+                        .child(format!("Gate: {}", alerts.health.active_gate_state)),
+                );
+            for item in alerts.notification_log.iter().take(15) {
+                panel = panel.child(
+                    div()
+                        .text_xs()
+                        .child(format!("[{}] {}", item.source, item.title)),
+                );
+            }
+            body = body.child(panel);
+        } else if let Some(ref target) = self.inspector {
             body = body.child(
                 div()
                     .w(px(360.0))

@@ -1,5 +1,7 @@
 //! Headless WarMon application runtime, Tokio orchestrator, and 3-primitive `AppHandle`.
 
+pub mod card_export;
+pub mod run_archive;
 pub mod state;
 
 use std::collections::BTreeSet;
@@ -10,12 +12,12 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot, watch};
 use warmon_domain::{
-    AccountBinding, AppConfig, BulkSellIntent, MarketAlertRule, MissionRun, MyMarketOrder,
-    MyRivenContract, OverlayConfig, OverlayEffect, OverlayInput, OverlayOrchestrator, OverlayRole,
-    OverlaySnapshot, PresenceHold, PrivacyScrubber, SeedBundle, TradeOrderMatch, TradeRecord,
-    TriggerAction, WorkspacesConfig, compute_baro_item_history, decode_inventory_payload,
-    diff_inventory_snapshots, match_trade_to_orders, offline_world_state,
-    reconcile_in_flight_intents,
+    AccountBinding, AppConfig, ArbiRun, BulkSellIntent, MarketAlertRule, MissionRun, MyMarketOrder,
+    MyRivenContract, NotificationLogEntry, OverlayConfig, OverlayEffect, OverlayInput,
+    OverlayOrchestrator, OverlayRole, OverlaySnapshot, PresenceHold, PrivacyScrubber,
+    ProfitTakerRun, SeedBundle, TradeOrderMatch, TradeRecord, TriggerAction, WorkspacesConfig,
+    compute_baro_item_history, decode_inventory_payload, diff_inventory_snapshots,
+    match_trade_to_orders, offline_world_state, reconcile_in_flight_intents,
 };
 use warmon_network::{
     CatalogSyncClient, Clock, NetworkHealth, SystemClock, WorldStateClient, parse_wiki_baro_trades,
@@ -146,6 +148,10 @@ pub enum AppCommand {
     TriggerOverlayPlusRep {
         reply: oneshot::Sender<Option<String>>,
     },
+    RecordArbiRun(Box<ArbiRun>),
+    RecordPtRun(Box<ProfitTakerRun>),
+    AppendNotification(NotificationLogEntry),
+    SetQuickSnoozeMinutes(Option<u64>),
     SetWorldPollingActive(bool),
     Shutdown,
 }
@@ -892,6 +898,48 @@ impl AppHandle {
                         tel.overlay_snapshot = overlay_orch.snapshot();
                         let _ = tel_tx.send(Arc::new(tel));
                         let _ = reply.send(msg);
+                    }
+                    AppCommand::RecordArbiRun(run) => {
+                        if user_db.upsert_arbi_run(&run).is_ok() {
+                            let mut next = (**runs_tx.borrow()).clone();
+                            next.arbi_runs = user_db.load_arbi_runs().unwrap_or(next.arbi_runs);
+                            let _ = runs_tx.send(Arc::new(next));
+                        }
+                    }
+                    AppCommand::RecordPtRun(run) => {
+                        if user_db.upsert_pt_run(&run).is_ok() {
+                            let mut next = (**runs_tx.borrow()).clone();
+                            next.pt_runs = user_db.load_pt_runs().unwrap_or(next.pt_runs);
+                            let _ = runs_tx.send(Arc::new(next));
+                        }
+                    }
+                    AppCommand::AppendNotification(entry) => {
+                        if user_db
+                            .append_notification(
+                                &entry.kind,
+                                &entry.source,
+                                &entry.title,
+                                entry.body.as_deref(),
+                                &entry.payload,
+                                entry.created_at_ms,
+                            )
+                            .is_ok()
+                        {
+                            let log = user_db.list_notifications().unwrap_or_default();
+                            let unread = log.iter().filter(|n| !n.read).count();
+                            let mut next = (**alerts_tx.borrow()).clone();
+                            next.notification_log = log;
+                            next.unread_count = unread;
+                            let _ = alerts_tx.send(Arc::new(next));
+                        }
+                    }
+                    AppCommand::SetQuickSnoozeMinutes(mins) => {
+                        let mut next = (**alerts_tx.borrow()).clone();
+                        next.health.active_gate_state = mins.map_or_else(
+                            || "Active".to_owned(),
+                            |m| format!("Quick Snooze ({m}m)"),
+                        );
+                        let _ = alerts_tx.send(Arc::new(next));
                     }
                     AppCommand::Shutdown => {
                         let _ = user_db.checkpoint_truncate();

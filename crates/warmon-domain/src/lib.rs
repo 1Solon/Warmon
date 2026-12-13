@@ -8,10 +8,12 @@ pub mod identifiers;
 pub mod inventory;
 pub mod inventory_codec;
 pub mod market;
+pub mod notifications;
 pub mod overlay;
 pub mod privacy;
 pub mod progression;
 pub mod riven;
+pub mod run_parsers;
 pub mod runs;
 pub mod telemetry;
 pub mod trading;
@@ -44,6 +46,10 @@ pub use market::{
     MyRivenContract, OrderIntentState, PresenceHold, PriceHistoryDay, PriceSnapshot,
     TradeDirection, TradeItemLine, TradeOrderMatch, TradeRecord, WfmOrderSummary, WfmStatus,
 };
+pub use notifications::{
+    AUDIO_COOLDOWN_MS, BURST_BATCH_THRESHOLD, BURST_WINDOW_MS, IncomingNotification,
+    NotificationPolicy, NotificationRouter, RouteDecision, RoutingContext, is_in_quiet_hours,
+};
 pub use overlay::{
     INTERACTIVE_UNLOCK_RELOCK_MS, MAX_TRADE_NOTIFICATIONS, OverlayEffect, OverlayInput,
     OverlayOrchestrator, OverlayRoleViewState, OverlaySnapshot, PendingCaptureRequest,
@@ -61,6 +67,10 @@ pub use riven::{
     RIVEN_ROLL_MAX_30BIT, RivenGrade, RollTier, classify_roll_tier, compute_riven_endo_dissolve,
     compute_riven_jaccard, compute_riven_stat_value, decode_riven_roll_factor,
     encode_riven_roll_factor, grade_riven_30bit, grade_riven_intensity,
+};
+pub use run_parsers::{
+    ArbiRunParser, ProfitTakerParser, ProfitTakerPhaseSplit, SpawnCoord, VitusLuckStats,
+    compute_pt_sum_of_best, compute_vitus_luck, standard_normal_cdf,
 };
 pub use runs::{
     ArbiRun, ImportBatch, MissionRun, MissionRunItem, NotificationLogEntry, ProfitTakerRun,

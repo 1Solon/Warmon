@@ -145,3 +145,29 @@ pub trait SystemOcr: Send + Sync {
         height: u32,
     ) -> Result<Vec<String>, PlatformError>;
 }
+
+/// Maximum custom notification audio file size (`5 MiB`, `07-notifications-and-webhooks.md`).
+pub const CUSTOM_SOUND_MAX_BYTES: u64 = 5 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeToastRequest {
+    pub title: String,
+    pub body: String,
+    /// When `true`, OS toast is displayed silently because WarMon plays its own chime.
+    pub silent: bool,
+    pub app_id: String,
+}
+
+/// Native desktop toast notifier (Windows WinRT AUMID `WarMon.Desktop`, Linux D-Bus
+/// `org.freedesktop.Notifications`, headless fake).
+pub trait Notifier: Send + Sync {
+    fn backend_name(&self) -> &'static str;
+    fn send_toast(&self, req: &NativeToastRequest) -> Result<(), PlatformError>;
+}
+
+/// Lazy audio chime player (Built-in chime / Custom `<= 5 MiB` / OS System).
+pub trait AudioPlayer: Send + Sync {
+    fn backend_name(&self) -> &'static str;
+    fn play_builtin_chime(&self) -> Result<(), PlatformError>;
+    fn play_custom_file(&self, path: &Path) -> Result<(), PlatformError>;
+}

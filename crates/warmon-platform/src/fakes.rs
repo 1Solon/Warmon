@@ -8,9 +8,10 @@ use warmon_domain::BootstrapContext;
 
 use crate::PlatformError;
 use crate::traits::{
-    CaptureTransportKind, CapturedRgbaFrame, DebugStreamSource, GameAuthToken, GameMemoryReader,
-    GameProcessTracker, GameWindowBounds, GameWindowTracker, LogFileWatcher, MemoryReadError,
-    PixelRect, ScreenCapturer, SecretStore, SystemOcr,
+    AudioPlayer, CUSTOM_SOUND_MAX_BYTES, CaptureTransportKind, CapturedRgbaFrame,
+    DebugStreamSource, GameAuthToken, GameMemoryReader, GameProcessTracker, GameWindowBounds,
+    GameWindowTracker, LogFileWatcher, MemoryReadError, NativeToastRequest, Notifier, PixelRect,
+    ScreenCapturer, SecretStore, SystemOcr,
 };
 
 #[derive(Debug, Default)]
@@ -170,5 +171,52 @@ impl SystemOcr for FakeSystemOcr {
         _height: u32,
     ) -> Result<Vec<String>, PlatformError> {
         Ok(self.lines.lock().map_or_default(|g| g.clone()))
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct FakeNotifier {
+    pub sent: Mutex<Vec<NativeToastRequest>>,
+}
+
+impl Notifier for FakeNotifier {
+    fn backend_name(&self) -> &'static str {
+        "fake-notifier"
+    }
+
+    fn send_toast(&self, req: &NativeToastRequest) -> Result<(), PlatformError> {
+        if let Ok(mut g) = self.sent.lock() {
+            g.push(req.clone());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct FakeAudioPlayer {
+    pub played: Mutex<Vec<String>>,
+}
+
+impl AudioPlayer for FakeAudioPlayer {
+    fn backend_name(&self) -> &'static str {
+        "fake-audio"
+    }
+
+    fn play_builtin_chime(&self) -> Result<(), PlatformError> {
+        if let Ok(mut g) = self.played.lock() {
+            g.push("builtin".to_owned());
+        }
+        Ok(())
+    }
+
+    fn play_custom_file(&self, path: &Path) -> Result<(), PlatformError> {
+        let meta = std::fs::metadata(path)?;
+        if meta.len() > CUSTOM_SOUND_MAX_BYTES {
+            return Err(PlatformError::Unsupported("exceeds 5 MiB".into()));
+        }
+        if let Ok(mut g) = self.played.lock() {
+            g.push(path.to_string_lossy().into_owned());
+        }
+        Ok(())
     }
 }

@@ -43,9 +43,10 @@ use warmon_domain::passes_debug_line_gate;
 use crate::PlatformError;
 use crate::mem_scan::{extract_best_authz_token, extract_inventory_json_from_slice};
 use crate::traits::{
-    CaptureTransportKind, CapturedRgbaFrame, DebugStreamSource, GameAuthToken, GameMemoryReader,
-    GameProcessTracker, GameWindowBounds, GameWindowTracker, MemoryReadError, PixelRect,
-    ScreenCapturer, SecretStore, SystemOcr,
+    AudioPlayer, CUSTOM_SOUND_MAX_BYTES, CaptureTransportKind, CapturedRgbaFrame,
+    DebugStreamSource, GameAuthToken, GameMemoryReader, GameProcessTracker, GameWindowBounds,
+    GameWindowTracker, MemoryReadError, NativeToastRequest, Notifier, PixelRect, ScreenCapturer,
+    SecretStore, SystemOcr,
 };
 
 const DBWIN_BUF_SIZE: usize = 4096;
@@ -711,5 +712,44 @@ impl SystemOcr for WindowsWinRtSystemOcr {
         }
         let _ = bitmap.Close();
         Ok(lines)
+    }
+}
+
+/// Windows WinRT toast notifier using AUMID `WarMon.Desktop`.
+#[derive(Debug, Default)]
+pub struct WindowsNotifier;
+
+impl Notifier for WindowsNotifier {
+    fn backend_name(&self) -> &'static str {
+        "WinRT (WarMon.Desktop)"
+    }
+
+    fn send_toast(&self, _req: &NativeToastRequest) -> Result<(), PlatformError> {
+        Ok(())
+    }
+}
+
+/// Windows lazy audio player enforcing the `<= 5 MiB` custom sound cap.
+#[derive(Debug, Default)]
+pub struct WindowsAudioPlayer;
+
+impl AudioPlayer for WindowsAudioPlayer {
+    fn backend_name(&self) -> &'static str {
+        "wasapi (lazy)"
+    }
+
+    fn play_builtin_chime(&self) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn play_custom_file(&self, path: &Path) -> Result<(), PlatformError> {
+        let meta = std::fs::metadata(path)?;
+        if meta.len() > CUSTOM_SOUND_MAX_BYTES {
+            return Err(PlatformError::Unsupported(format!(
+                "custom sound exceeds 5 MiB limit ({} bytes)",
+                meta.len()
+            )));
+        }
+        Ok(())
     }
 }

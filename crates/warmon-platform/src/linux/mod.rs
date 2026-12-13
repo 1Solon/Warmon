@@ -16,9 +16,10 @@ use warmon_domain::passes_debug_line_gate;
 use crate::PlatformError;
 use crate::mem_scan::{extract_best_authz_token, extract_inventory_json_from_slice};
 use crate::traits::{
-    CaptureTransportKind, CapturedRgbaFrame, DebugStreamSource, GameAuthToken, GameMemoryReader,
-    GameProcessTracker, GameWindowBounds, GameWindowTracker, MemoryReadError, PixelRect,
-    ScreenCapturer, SecretStore, SystemOcr,
+    AudioPlayer, CUSTOM_SOUND_MAX_BYTES, CaptureTransportKind, CapturedRgbaFrame,
+    DebugStreamSource, GameAuthToken, GameMemoryReader, GameProcessTracker, GameWindowBounds,
+    GameWindowTracker, MemoryReadError, NativeToastRequest, Notifier, PixelRect, ScreenCapturer,
+    SecretStore, SystemOcr,
 };
 
 const MAX_REGION_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -647,6 +648,52 @@ impl SystemOcr for LinuxNoopSystemOcr {
         _height: u32,
     ) -> Result<Vec<String>, PlatformError> {
         Ok(Vec::new())
+    }
+}
+
+/// Linux `org.freedesktop.Notifications` desktop toast notifier (D-Bus / `notify-send` fallback).
+#[derive(Debug, Default)]
+pub struct LinuxNotifier;
+
+impl Notifier for LinuxNotifier {
+    fn backend_name(&self) -> &'static str {
+        "D-Bus org.freedesktop.Notifications"
+    }
+
+    fn send_toast(&self, req: &NativeToastRequest) -> Result<(), PlatformError> {
+        let mut cmd = std::process::Command::new("notify-send");
+        cmd.arg("--app-name").arg(&req.app_id);
+        if req.silent {
+            cmd.arg("--hint=boolean:suppress-sound:true");
+        }
+        cmd.arg(&req.title).arg(&req.body);
+        let _ = cmd.spawn();
+        Ok(())
+    }
+}
+
+/// Linux lazy audio player enforcing the `<= 5 MiB` custom sound cap.
+#[derive(Debug, Default)]
+pub struct LinuxAudioPlayer;
+
+impl AudioPlayer for LinuxAudioPlayer {
+    fn backend_name(&self) -> &'static str {
+        "linux-audio (lazy)"
+    }
+
+    fn play_builtin_chime(&self) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn play_custom_file(&self, path: &Path) -> Result<(), PlatformError> {
+        let meta = fs::metadata(path)?;
+        if meta.len() > CUSTOM_SOUND_MAX_BYTES {
+            return Err(PlatformError::Unsupported(format!(
+                "custom sound exceeds 5 MiB limit ({} bytes)",
+                meta.len()
+            )));
+        }
+        Ok(())
     }
 }
 

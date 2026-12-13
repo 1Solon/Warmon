@@ -4,6 +4,7 @@
 pub mod catalog_sync;
 pub mod icon_cache;
 pub mod warframe_api;
+pub mod webhook;
 pub mod wfm_client;
 pub mod wfm_socket;
 pub mod world_state;
@@ -23,6 +24,11 @@ pub use icon_cache::{
 pub use warframe_api::{
     InventoryPollFailure, MAX_INVENTORY_HTTP_BYTES, MAX_PROFILE_HTTP_BYTES,
     PROFILE_MIN_INTERVAL_MS, WarframeApiClient, WarframeApiEndpoints, inventory_poll_backoff_ms,
+};
+pub use webhook::{
+    MAX_WEBHOOK_QUEUE_LEN, MAX_WEBHOOK_TARGETS, QueuedWebhookItem, WEBHOOK_CIRCUIT_BREAKER_STRIKES,
+    WebhookClient, build_safe_discord_payload, is_public_unicast_ip, validate_resolved_addrs,
+    validate_webhook_url_syntax,
 };
 pub use wfm_client::{RequestPriority, TokenRotationHook, WFM_BASE_URL, WfmAuthSession, WfmClient};
 pub use wfm_socket::{
@@ -691,6 +697,40 @@ mod tests {
             "3rd consecutive auth error must hard-stop"
         );
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn webhook_client_rejects_http_302_redirect_under_policy_none() {
+        let mut routes = HashMap::new();
+        routes.insert(
+            "/redirect-hook".to_owned(),
+            (302, "text/plain".to_owned(), b"redirecting".to_vec()),
+        );
+        let (base, server) = spawn_mock_http(routes).await;
+        let parsed = url::Url::parse(&format!("{base}/redirect-hook")).expect("url");
+        let addr: std::net::SocketAddr = format!(
+            "{}:{}",
+            parsed.host_str().expect("host"),
+            parsed.port_or_known_default().expect("port")
+        )
+        .parse()
+        .expect("sockaddr");
+
+        let client = WebhookClient::new();
+        let res = client
+            .post_to_pinned_addrs(
+                "t-redir",
+                &parsed,
+                parsed.host_str().expect("host"),
+                &[addr],
+                &serde_json::json!({"content": "hi"}),
+            )
+            .await;
+        assert!(
+            matches!(res, Err(NetworkError::SsrfRejected(_))),
+            "302 redirect MUST be rejected under Policy::none()"
+        );
         server.abort();
     }
 }
