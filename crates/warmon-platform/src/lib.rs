@@ -18,8 +18,9 @@ use thiserror::Error;
 pub use log_watcher::FileLogWatcher;
 pub use mem_scan::{extract_best_authz_token, extract_inventory_json_from_slice};
 pub use traits::{
-    DebugStreamSource, GameAuthToken, GameMemoryReader, GameProcessTracker, LogFileWatcher,
-    MemoryReadError, SecretStore,
+    CaptureTransportKind, CapturedRgbaFrame, DebugStreamSource, GameAuthToken, GameMemoryReader,
+    GameProcessTracker, GameWindowBounds, GameWindowTracker, LogFileWatcher, MemoryReadError,
+    PixelRect, ScreenCapturer, SecretStore, SystemOcr,
 };
 
 /// Platform-layer error type.

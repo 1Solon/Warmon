@@ -8,8 +8,9 @@ use warmon_domain::{
     AccountBinding, AppConfig, ArbiRun, ArbiScheduleEntry, BaroItemHistoryStats, CatalogItem,
     CatalogRecipe, CatalogRelic, CurrencyBalances, DailyWealthSnapshot, InventoryHolding,
     MarketAlertHit, MarketAlertRule, MasteryXpRecord, MissionRun, MyMarketOrder, MyRivenContract,
-    NotificationLogEntry, OverlayConfig, OwnedRiven, PendingRecipe, PresenceHold, ProfitTakerRun,
-    SyndicateStanding, TradeRecord, TriggerAction, WorkspacesConfig, WorldStateSnapshot,
+    NotificationLogEntry, OverlayConfig, OverlaySnapshot, OwnedRiven, PendingRecipe, PresenceHold,
+    ProfitTakerRun, SyndicateStanding, TradeRecord, TriggerAction, WorkspacesConfig,
+    WorldStateSnapshot,
 };
 use warmon_network::NetworkHealth;
 use warmon_storage::{CatalogSearchHit, DropSearchHit};
@@ -74,6 +75,7 @@ pub struct TelemetryState {
     pub telemetry_health: TelemetryHealth,
     pub network_health: NetworkHealth,
     pub overlay_health: OverlayHealth,
+    pub overlay_snapshot: OverlaySnapshot,
     pub last_trigger: Option<TriggerAction>,
 }
 

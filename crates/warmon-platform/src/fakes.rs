@@ -8,8 +8,9 @@ use warmon_domain::BootstrapContext;
 
 use crate::PlatformError;
 use crate::traits::{
-    DebugStreamSource, GameAuthToken, GameMemoryReader, GameProcessTracker, LogFileWatcher,
-    MemoryReadError, SecretStore,
+    CaptureTransportKind, CapturedRgbaFrame, DebugStreamSource, GameAuthToken, GameMemoryReader,
+    GameProcessTracker, GameWindowBounds, GameWindowTracker, LogFileWatcher, MemoryReadError,
+    PixelRect, ScreenCapturer, SecretStore, SystemOcr,
 };
 
 #[derive(Debug, Default)]
@@ -115,5 +116,59 @@ impl SecretStore for InMemorySecretStore {
             m.remove(key);
         }
         Ok(())
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct FakeGameWindowTracker {
+    pub bounds: Mutex<Option<GameWindowBounds>>,
+}
+
+impl GameWindowTracker for FakeGameWindowTracker {
+    fn current_bounds(&self) -> Option<GameWindowBounds> {
+        self.bounds.lock().ok()?.clone()
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct FakeScreenCapturer {
+    pub next_frame: Mutex<Option<CapturedRgbaFrame>>,
+}
+
+impl ScreenCapturer for FakeScreenCapturer {
+    fn transport_kind(&self) -> CaptureTransportKind {
+        CaptureTransportKind::Fake
+    }
+
+    fn capture_rect(&self, rect: PixelRect) -> Result<CapturedRgbaFrame, PlatformError> {
+        if let Some(f) = self.next_frame.lock().ok().and_then(|g| g.clone()) {
+            return Ok(f);
+        }
+        Ok(CapturedRgbaFrame {
+            width: rect.width.max(1),
+            height: rect.height.max(1),
+            rgba: vec![255u8; (rect.width.max(1) * rect.height.max(1) * 4) as usize],
+            transport: CaptureTransportKind::Fake,
+        })
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct FakeSystemOcr {
+    pub lines: Mutex<Vec<String>>,
+}
+
+impl SystemOcr for FakeSystemOcr {
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn recognize_rgba(
+        &self,
+        _rgba: &[u8],
+        _width: u32,
+        _height: u32,
+    ) -> Result<Vec<String>, PlatformError> {
+        Ok(self.lines.lock().map_or_default(|g| g.clone()))
     }
 }

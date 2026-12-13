@@ -70,3 +70,78 @@ pub trait SecretStore: Send + Sync {
     fn set_secret(&self, key: &str, value: &str) -> Result<(), PlatformError>;
     fn delete_secret(&self, key: &str) -> Result<(), PlatformError>;
 }
+
+/// Physical pixel rectangle in virtual desktop coordinates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PixelRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Live Warframe game window bounds and monitor metadata (`M4.2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameWindowBounds {
+    pub client_rect: PixelRect,
+    pub monitor_rect: PixelRect,
+    pub dpi: u32,
+    pub is_foreground: bool,
+    pub locator_tier: String,
+}
+
+/// Captured RGBA8 frame buffer returned by `ScreenCapturer`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedRgbaFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub transport: CaptureTransportKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureTransportKind {
+    Win32GdiBitBlt,
+    WaylandExtImageCopyCapture,
+    WaylandWlrScreencopy,
+    LinuxPortalPipeWire,
+    X11Shm,
+    Fake,
+    Unavailable,
+}
+
+impl CaptureTransportKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Win32GdiBitBlt => "Win32BitBlt",
+            Self::WaylandExtImageCopyCapture => "WaylandExtImageCopyCapture",
+            Self::WaylandWlrScreencopy => "WaylandWlrScreencopy",
+            Self::LinuxPortalPipeWire => "LinuxPortalPipeWire",
+            Self::X11Shm => "X11Shm",
+            Self::Fake => "Fake",
+            Self::Unavailable => "Unavailable",
+        }
+    }
+}
+
+/// Track live Warframe window geometry & focus (`SetWinEventHook` on Windows, 6-tier on Linux).
+pub trait GameWindowTracker: Send + Sync {
+    fn current_bounds(&self) -> Option<GameWindowBounds>;
+}
+
+/// Capture a physical screen region (`PerMonitorV2` GDI `BitBlt` on Windows, 4-tier on Linux).
+pub trait ScreenCapturer: Send + Sync {
+    fn transport_kind(&self) -> CaptureTransportKind;
+    fn capture_rect(&self, rect: PixelRect) -> Result<CapturedRgbaFrame, PlatformError>;
+}
+
+/// OS-native OCR engine seam (Windows WinRT `OcrEngine`, Linux no-op, headless fake).
+pub trait SystemOcr: Send + Sync {
+    fn is_available(&self) -> bool;
+    fn recognize_rgba(
+        &self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<String>, PlatformError>;
+}

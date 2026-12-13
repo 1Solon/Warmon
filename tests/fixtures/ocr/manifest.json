@@ -1,0 +1,141 @@
+{
+  "reviewed": "2026-12-13",
+  "license": "MIT",
+  "pii_sanitized": true,
+  "relic_rewards": [
+    {
+      "file": "reward-public/real-full-2p.png",
+      "width": 1920,
+      "height": 1080,
+      "expected": [
+        "Khora Prime Systems Blueprint",
+        "Fang Prime Handle"
+      ]
+    },
+    {
+      "file": "reward-public/real-full-4p-fps.png",
+      "width": 1920,
+      "height": 1080,
+      "expected": [
+        "Xaku Prime Chassis Blueprint",
+        "Bronco Prime Receiver",
+        "Paris Prime Lower Limb",
+        "Vadarya Prime Barrel"
+      ]
+    },
+    {
+      "file": "reward-public/real-full-4p-16x10.png",
+      "width": 1899,
+      "height": 1199,
+      "expected": [
+        "2 X Forma Blueprint",
+        "2 X Forma Blueprint",
+        "2 X Forma Blueprint",
+        "2 X Forma Blueprint"
+      ]
+    },
+    {
+      "file": "reward-public/real-full-4p-1080x607.png",
+      "width": 1080,
+      "height": 607,
+      "expected": [
+        "Okina Prime Handle",
+        "Velox Prime Barrel",
+        "Caliban Prime Blueprint",
+        "Grendel Prime Blueprint"
+      ]
+    }
+  ],
+  "riven_cards": [
+    {
+      "file": "riven/chat-card-angstrum-stats.png",
+      "crop_mode": "stat_crop",
+      "expected_tokens": [
+        "+159% Multishot",
+        "+276.2% Damage",
+        "+93.2% Fire Rate",
+        "-90.9% Projectile Speed"
+      ]
+    },
+    {
+      "file": "riven/mod-card-angstrum-stats.png",
+      "crop_mode": "stat_crop",
+      "expected_tokens": [
+        "+159% Multishot",
+        "+276.2% Damage",
+        "+93.2% Fire Rate",
+        "-90.9% Projectile Speed"
+      ]
+    },
+    {
+      "file": "riven/chat-card-arum-heat-icon-stats.png",
+      "crop_mode": "stat_crop",
+      "expected_tokens": [
+        "+86.5%",
+        "Heat",
+        "+86.3% Critical Damage",
+        "+140.9% Melee Damage"
+      ]
+    },
+    {
+      "file": "riven/mod-card-soma-trait-locked-stats.png",
+      "crop_mode": "stat_crop",
+      "expected_tokens": [
+        "x1.5 Damage to Grineer",
+        "+167.2% Critical",
+        "Chance"
+      ]
+    },
+    {
+      "file": "riven/choice-card-soma-trait-locked-stats.png",
+      "crop_mode": "stat_crop",
+      "expected_tokens": [
+        "+133.7%",
+        "Puncture",
+        "+167.2% Critical",
+        "Chance"
+      ]
+    },
+    {
+      "file": "riven/roll-card-corufell-trait-locked.png",
+      "crop_mode": "roll_crop",
+      "expected_tokens": [
+        "+110.1% Finisher",
+        "Damage",
+        "+88.1%",
+        "Heat",
+        "+166.4% Critical",
+        "-101.5%",
+        "Puncture"
+      ]
+    },
+    {
+      "file": "riven/roll-card-boar-argi.png",
+      "crop_mode": "roll_crop",
+      "expected_tokens": [
+        "Boar Argi-visitak",
+        "x1.49 Damage to Grineer",
+        "+49.2% Reload Speed",
+        "+165% Damage"
+      ]
+    },
+    {
+      "file": "riven/initial-card-sobek-small-ui.png",
+      "crop_mode": "small_ui_full_card",
+      "expected_tokens": [
+        "Sobek Croni-zetican",
+        "+72.7% Fire Rate",
+        "-66.2% Weapon Recoil",
+        "+85.7% Multishot",
+        "-65.1% Status Duration"
+      ]
+    }
+  ],
+  "relic_picker_era": [
+    { "header_text": "LITH RELICS", "expected_era": "Lith" },
+    { "header_text": "MESO VOID FISSURE", "expected_era": "Meso" },
+    { "header_text": "NEO RELICS", "expected_era": "Neo" },
+    { "header_text": "AXI RELICS", "expected_era": "Axi" },
+    { "header_text": "REQUIEM RELICS", "expected_era": "Requiem" }
+  ]
+}

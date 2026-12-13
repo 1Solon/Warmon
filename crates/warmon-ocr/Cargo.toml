@@ -8,11 +8,18 @@ repository.workspace = true
 
 [features]
 default = ["onnx"]
-onnx = []
+onnx = ["dep:ort", "dep:ndarray"]
 
 [dependencies]
+fast_image_resize = { workspace = true }
+image = { workspace = true }
+ndarray = { workspace = true, optional = true }
+ort = { workspace = true, optional = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

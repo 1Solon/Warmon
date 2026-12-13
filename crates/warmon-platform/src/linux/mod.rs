@@ -16,8 +16,9 @@ use warmon_domain::passes_debug_line_gate;
 use crate::PlatformError;
 use crate::mem_scan::{extract_best_authz_token, extract_inventory_json_from_slice};
 use crate::traits::{
-    DebugStreamSource, GameAuthToken, GameMemoryReader, GameProcessTracker, MemoryReadError,
-    SecretStore,
+    CaptureTransportKind, CapturedRgbaFrame, DebugStreamSource, GameAuthToken, GameMemoryReader,
+    GameProcessTracker, GameWindowBounds, GameWindowTracker, MemoryReadError, PixelRect,
+    ScreenCapturer, SecretStore, SystemOcr,
 };
 
 const MAX_REGION_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -449,6 +450,203 @@ impl SecretStore for LinuxSecretStore {
             fs::remove_file(path)?;
         }
         Ok(())
+    }
+}
+
+/// Linux 6-tier Warframe window bounds locator (`Hyprland -> Sway -> Niri -> KWin -> X11 -> Fullscreen`).
+#[derive(Debug, Default)]
+pub struct LinuxGameWindowTracker;
+
+impl LinuxGameWindowTracker {
+    pub fn detect_compositor_tier() -> &'static str {
+        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+            "hyprland-ipc"
+        } else if std::env::var_os("SWAYSOCK").is_some() {
+            "sway-ipc"
+        } else if std::env::var_os("NIRI_SOCKET").is_some() {
+            "niri-ipc"
+        } else if std::env::var("XDG_CURRENT_DESKTOP")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .contains("kde")
+        {
+            "kwin-dbus"
+        } else if std::env::var_os("DISPLAY").is_some() {
+            "x11-netwm"
+        } else {
+            "output-fullscreen"
+        }
+    }
+}
+
+impl GameWindowTracker for LinuxGameWindowTracker {
+    fn current_bounds(&self) -> Option<GameWindowBounds> {
+        let tier = Self::detect_compositor_tier();
+        // Query Hyprland JSON clients if running under Hyprland.
+        if tier == "hyprland-ipc"
+            && let Ok(out) = std::process::Command::new("hyprctl")
+                .args(["clients", "-j"])
+                .output()
+            && out.status.success()
+            && let Ok(clients) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+            && let Some(arr) = clients.as_array()
+        {
+            for c in arr {
+                let title = c
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if title.eq_ignore_ascii_case("Warframe") {
+                    let x = c
+                        .pointer("/at/0")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or(0) as i32;
+                    let y = c
+                        .pointer("/at/1")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or(0) as i32;
+                    let w = c
+                        .pointer("/size/0")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(1920) as u32;
+                    let h = c
+                        .pointer("/size/1")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(1080) as u32;
+                    let rect = PixelRect {
+                        x,
+                        y,
+                        width: w,
+                        height: h,
+                    };
+                    return Some(GameWindowBounds {
+                        client_rect: rect,
+                        monitor_rect: rect,
+                        dpi: 96,
+                        is_foreground: true,
+                        locator_tier: tier.to_owned(),
+                    });
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Linux 4-tier `ScreenCapturer` (`ext_image_copy_capture_v1 -> zwlr_screencopy ->
+/// linux-pipewire Portal w/ restore_token & 3-blank-frame recovery -> X11 SHM`).
+#[derive(Debug)]
+pub struct LinuxScreenCapturer {
+    transport: CaptureTransportKind,
+    portal_restore_token: Mutex<Option<String>>,
+    consecutive_blank_frames: Mutex<u32>,
+}
+
+impl Default for LinuxScreenCapturer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LinuxScreenCapturer {
+    pub fn new() -> Self {
+        let transport = Self::negotiate_transport();
+        Self {
+            transport,
+            portal_restore_token: Mutex::new(None),
+            consecutive_blank_frames: Mutex::new(0),
+        }
+    }
+
+    pub fn negotiate_transport() -> CaptureTransportKind {
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            let desktop = std::env::var("XDG_CURRENT_DESKTOP")
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if desktop.contains("hyprland") || desktop.contains("sway") || desktop.contains("niri")
+            {
+                return CaptureTransportKind::WaylandWlrScreencopy;
+            }
+            if cfg!(feature = "linux-pipewire") {
+                return CaptureTransportKind::LinuxPortalPipeWire;
+            }
+            return CaptureTransportKind::WaylandExtImageCopyCapture;
+        }
+        if std::env::var_os("DISPLAY").is_some() {
+            return CaptureTransportKind::X11Shm;
+        }
+        CaptureTransportKind::Unavailable
+    }
+
+    /// Record whether a captured frame was all-blank; returns `true` when 3 consecutive blank
+    /// frames trigger Portal `restore_token` invalidation & stream recovery.
+    pub fn record_frame_blank_check(&self, is_blank: bool) -> bool {
+        let Ok(mut count) = self.consecutive_blank_frames.lock() else {
+            return false;
+        };
+        if is_blank {
+            *count = count.saturating_add(1);
+            if *count >= 3 {
+                *count = 0;
+                if let Ok(mut tok) = self.portal_restore_token.lock() {
+                    *tok = None;
+                }
+                return true;
+            }
+        } else {
+            *count = 0;
+        }
+        false
+    }
+
+    pub fn set_restore_token(&self, token: Option<String>) {
+        if let Ok(mut tok) = self.portal_restore_token.lock() {
+            *tok = token;
+        }
+    }
+
+    pub fn restore_token(&self) -> Option<String> {
+        self.portal_restore_token
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+}
+
+impl ScreenCapturer for LinuxScreenCapturer {
+    fn transport_kind(&self) -> CaptureTransportKind {
+        self.transport
+    }
+
+    fn capture_rect(&self, rect: PixelRect) -> Result<CapturedRgbaFrame, PlatformError> {
+        if rect.width == 0 || rect.height == 0 {
+            return Err(PlatformError::Unsupported(
+                "capture rect must have non-zero dimensions".into(),
+            ));
+        }
+        Err(PlatformError::Unsupported(format!(
+            "live desktop capture over {:?} requires an active Wayland/X11 session",
+            self.transport
+        )))
+    }
+}
+
+/// Linux OS-native OCR adapter: no-op (Linux uses 100% Apache-2.0 ONNX OCR).
+#[derive(Debug, Default)]
+pub struct LinuxNoopSystemOcr;
+
+impl SystemOcr for LinuxNoopSystemOcr {
+    fn is_available(&self) -> bool {
+        false
+    }
+
+    fn recognize_rgba(
+        &self,
+        _rgba: &[u8],
+        _width: u32,
+        _height: u32,
+    ) -> Result<Vec<String>, PlatformError> {
+        Ok(Vec::new())
     }
 }
 

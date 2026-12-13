@@ -15,8 +15,8 @@ use crate::router::{MarketTab, Route, RouteHistory, SettingsCategory, StatsTab, 
 use crate::store::UiStore;
 use crate::theme::WarMonTheme;
 use crate::views::{
-    foundry, inventory, market, market_analysis, mastery, missions, rivens, settings, setup, stats,
-    syndicates, wiki, world,
+    foundry, inventory, market, market_analysis, mastery, missions, relics, rivens, settings,
+    setup, stats, syndicates, wiki, world,
 };
 
 pub struct ShellRoot {
@@ -653,6 +653,13 @@ impl ShellRoot {
             Route::Missions => {
                 missions::render_missions_view(&runs_state, &cfg_state, theme, &self.i18n)
             }
+            Route::Relics => relics::render_relics_view(
+                &inv_state,
+                &catalog_state,
+                warmon_domain::RelicQuality::Radiant,
+                4,
+                theme,
+            ),
             Route::Rivens => rivens::render_rivens_view(&inv_state, theme),
             Route::Market { tab } => {
                 let tabs = [
@@ -753,7 +760,7 @@ impl ShellRoot {
                     ))
                     .into_any_element()
             }
-            other => section_card(theme, format!("{other:?}"))
+            other @ Route::RunAnalysis { .. } => section_card(theme, format!("{other:?}"))
                 .child(
                     div()
                         .text_xs()

@@ -11,9 +11,10 @@ use thiserror::Error;
 use tokio::sync::{mpsc, oneshot, watch};
 use warmon_domain::{
     AccountBinding, AppConfig, BulkSellIntent, MarketAlertRule, MissionRun, MyMarketOrder,
-    MyRivenContract, OverlayConfig, PresenceHold, PrivacyScrubber, SeedBundle, TradeOrderMatch,
-    TradeRecord, TriggerAction, WorkspacesConfig, compute_baro_item_history,
-    decode_inventory_payload, diff_inventory_snapshots, match_trade_to_orders, offline_world_state,
+    MyRivenContract, OverlayConfig, OverlayEffect, OverlayInput, OverlayOrchestrator, OverlayRole,
+    OverlaySnapshot, PresenceHold, PrivacyScrubber, SeedBundle, TradeOrderMatch, TradeRecord,
+    TriggerAction, WorkspacesConfig, compute_baro_item_history, decode_inventory_payload,
+    diff_inventory_snapshots, match_trade_to_orders, offline_world_state,
     reconcile_in_flight_intents,
 };
 use warmon_network::{
@@ -131,6 +132,20 @@ pub enum AppCommand {
         reply: oneshot::Sender<Result<(usize, usize), String>>,
     },
     UpsertMarketAlertRule(MarketAlertRule),
+    TriggerOverlayScan {
+        role: OverlayRole,
+        reply: oneshot::Sender<Option<warmon_domain::PendingCaptureRequest>>,
+    },
+    CompleteOverlayCapture {
+        role: OverlayRole,
+        generation: u64,
+        summary: String,
+        reply: oneshot::Sender<OverlaySnapshot>,
+    },
+    ToggleOverlayInteractive,
+    TriggerOverlayPlusRep {
+        reply: oneshot::Sender<Option<String>>,
+    },
     SetWorldPollingActive(bool),
     Shutdown,
 }
@@ -330,6 +345,7 @@ impl AppHandle {
                 ocr_assets_ready,
                 warnings: overlay_warnings,
             },
+            overlay_snapshot: OverlaySnapshot::default(),
             last_trigger: None,
         });
 
@@ -434,6 +450,7 @@ impl AppHandle {
         runtime.spawn(async move {
             let mut world_poll_refs: usize = 0;
             let mut latest_baseline: Option<warmon_domain::NormalizedInventory> = None;
+            let mut overlay_orch = OverlayOrchestrator::new();
 
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
@@ -753,6 +770,15 @@ impl AppHandle {
                             let mut next = (**mkt_tx.borrow()).clone();
                             next.trades = user_db.load_trades().unwrap_or(next.trades);
                             let _ = mkt_tx.send(Arc::new(next));
+
+                            let _ = overlay_orch.step(OverlayInput::EnqueueTradeNotification {
+                                trade,
+                                now_ms: clock.now_ms(),
+                                ttl_ms: 12_000,
+                            });
+                            let mut tel = (**tel_tx.borrow()).clone();
+                            tel.overlay_snapshot = overlay_orch.snapshot();
+                            let _ = tel_tx.send(Arc::new(tel));
                             Ok(matched)
                         };
                         let _ = reply.send(res);
@@ -814,6 +840,58 @@ impl AppHandle {
                             next.rules = user_db.list_market_alert_rules().unwrap_or(next.rules);
                             let _ = alerts_tx.send(Arc::new(next));
                         }
+                    }
+                    AppCommand::TriggerOverlayScan { role, reply } => {
+                        let effects = overlay_orch.step(OverlayInput::TriggerScan {
+                            role,
+                            now_ms: clock.now_ms(),
+                        });
+                        let req = effects.into_iter().find_map(|e| match e {
+                            OverlayEffect::RequestCapture(r) => Some(r),
+                            _ => None,
+                        });
+                        let mut tel = (**tel_tx.borrow()).clone();
+                        tel.overlay_snapshot = overlay_orch.snapshot();
+                        let _ = tel_tx.send(Arc::new(tel));
+                        let _ = reply.send(req);
+                    }
+                    AppCommand::CompleteOverlayCapture {
+                        role,
+                        generation,
+                        summary,
+                        reply,
+                    } => {
+                        let _ = overlay_orch.step(OverlayInput::CaptureFrameReady {
+                            role,
+                            generation,
+                            summary,
+                        });
+                        let snap = overlay_orch.snapshot();
+                        let mut tel = (**tel_tx.borrow()).clone();
+                        tel.overlay_snapshot = snap.clone();
+                        let _ = tel_tx.send(Arc::new(tel));
+                        let _ = reply.send(snap);
+                    }
+                    AppCommand::ToggleOverlayInteractive => {
+                        let _ = overlay_orch.step(OverlayInput::ToggleInteractiveUnlock {
+                            now_ms: clock.now_ms(),
+                        });
+                        let mut tel = (**tel_tx.borrow()).clone();
+                        tel.overlay_snapshot = overlay_orch.snapshot();
+                        let _ = tel_tx.send(Arc::new(tel));
+                    }
+                    AppCommand::TriggerOverlayPlusRep { reply } => {
+                        let effects = overlay_orch.step(OverlayInput::TriggerPlusRep {
+                            now_ms: clock.now_ms(),
+                        });
+                        let msg = effects.into_iter().find_map(|e| match e {
+                            OverlayEffect::CopyPlusRepToClipboard { message, .. } => Some(message),
+                            _ => None,
+                        });
+                        let mut tel = (**tel_tx.borrow()).clone();
+                        tel.overlay_snapshot = overlay_orch.snapshot();
+                        let _ = tel_tx.send(Arc::new(tel));
+                        let _ = reply.send(msg);
                     }
                     AppCommand::Shutdown => {
                         let _ = user_db.checkpoint_truncate();
@@ -1365,6 +1443,44 @@ mod tests {
         assert_eq!(reconciled, 1);
         assert_eq!(pending, 1);
         assert_eq!(app.slices().market.borrow().incomplete_bulk_intents, 1);
+
+        // 3. M4.2 Wired E2E: TradeCompleted enqueued TradeNotification -> F9 `+rep` generates clipboard copy.
+        let (tx_rep, rx_rep) = oneshot::channel();
+        app.dispatch(AppCommand::TriggerOverlayPlusRep { reply: tx_rep });
+        let rep_msg = app
+            .tokio_handle()
+            .block_on(rx_rep)
+            .expect("recv")
+            .expect("+rep message");
+        assert!(rep_msg.contains("BuyerTenno"));
+
+        // 4. M4.2 Wired E2E: RelicRewards scan -> hide-before-capture -> generation-token OCR completion.
+        let (tx_scan, rx_scan) = oneshot::channel();
+        app.dispatch(AppCommand::TriggerOverlayScan {
+            role: OverlayRole::RelicRewards,
+            reply: tx_scan,
+        });
+        let req = app
+            .tokio_handle()
+            .block_on(rx_scan)
+            .expect("recv")
+            .expect("capture req");
+        assert!(req.hide_roles.contains(&OverlayRole::TradeNotification));
+
+        let (tx_done, rx_done) = oneshot::channel();
+        app.dispatch(AppCommand::CompleteOverlayCapture {
+            role: OverlayRole::RelicRewards,
+            generation: req.generation,
+            summary: "Khora Prime Systems Blueprint (45p) · Fang Prime Handle (15p)".into(),
+            reply: tx_done,
+        });
+        let snap = app.tokio_handle().block_on(rx_done).expect("recv");
+        assert_eq!(snap.active_modal, Some(OverlayRole::RelicRewards));
+        assert!(
+            snap.visible_roles
+                .iter()
+                .any(|r| r.role == OverlayRole::RelicRewards && r.payload_summary.contains("45p"))
+        );
 
         app.dispatch(AppCommand::Shutdown);
     }

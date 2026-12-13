@@ -8,6 +8,7 @@ pub mod identifiers;
 pub mod inventory;
 pub mod inventory_codec;
 pub mod market;
+pub mod overlay;
 pub mod privacy;
 pub mod progression;
 pub mod riven;
@@ -42,6 +43,12 @@ pub use market::{
     BulkSellIntent, DailyWealthSnapshot, MarketAlertHit, MarketAlertRule, MyMarketOrder,
     MyRivenContract, OrderIntentState, PresenceHold, PriceHistoryDay, PriceSnapshot,
     TradeDirection, TradeItemLine, TradeOrderMatch, TradeRecord, WfmOrderSummary, WfmStatus,
+};
+pub use overlay::{
+    INTERACTIVE_UNLOCK_RELOCK_MS, MAX_TRADE_NOTIFICATIONS, OverlayEffect, OverlayInput,
+    OverlayOrchestrator, OverlayRoleViewState, OverlaySnapshot, PendingCaptureRequest,
+    RelicPlannerRow, RelicQuality, TradeToastItem, expected_order_stat_max,
+    relic_slot_probabilities, select_relic_planner_rows,
 };
 pub use privacy::PrivacyScrubber;
 pub use progression::{

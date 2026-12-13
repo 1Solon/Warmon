@@ -43,8 +43,9 @@ use warmon_domain::passes_debug_line_gate;
 use crate::PlatformError;
 use crate::mem_scan::{extract_best_authz_token, extract_inventory_json_from_slice};
 use crate::traits::{
-    DebugStreamSource, GameAuthToken, GameMemoryReader, GameProcessTracker, MemoryReadError,
-    SecretStore,
+    CaptureTransportKind, CapturedRgbaFrame, DebugStreamSource, GameAuthToken, GameMemoryReader,
+    GameProcessTracker, GameWindowBounds, GameWindowTracker, MemoryReadError, PixelRect,
+    ScreenCapturer, SecretStore, SystemOcr,
 };
 
 const DBWIN_BUF_SIZE: usize = 4096;
@@ -476,5 +477,239 @@ impl SecretStore for WindowsSecretStore {
         // SAFETY: `target` is null-terminated UTF-16.
         let _ = unsafe { CredDeleteW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, None) };
         Ok(())
+    }
+}
+
+/// Windows `PerMonitorV2` Warframe window tracker (`FindWindowW` + `GetClientRect` + `GetDpiForWindow`).
+#[derive(Debug, Default)]
+pub struct WindowsGameWindowTracker;
+
+impl GameWindowTracker for WindowsGameWindowTracker {
+    fn current_bounds(&self) -> Option<GameWindowBounds> {
+        use windows::Win32::Foundation::{HWND, POINT, RECT};
+        use windows::Win32::Graphics::Gdi::{
+            ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+            MonitorFromWindow,
+        };
+        use windows::Win32::UI::HiDpi::GetDpiForWindow;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, GetClientRect, GetForegroundWindow, IsIconic,
+        };
+        let title = wide_null("Warframe");
+        // SAFETY: Standard Win32 window queries against null-terminated UTF-16 title.
+        unsafe {
+            let hwnd: HWND = FindWindowW(None, PCWSTR(title.as_ptr())).ok()?;
+            if hwnd.is_invalid() || IsIconic(hwnd).as_bool() {
+                return None;
+            }
+            let mut client = RECT::default();
+            GetClientRect(hwnd, &mut client).ok()?;
+            let cw = (client.right - client.left).max(0) as u32;
+            let ch = (client.bottom - client.top).max(0) as u32;
+            if cw < 320 || ch < 240 {
+                return None;
+            }
+            let mut origin = POINT { x: 0, y: 0 };
+            if !ClientToScreen(hwnd, &mut origin).as_bool() {
+                return None;
+            }
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let monitor_rect = if GetMonitorInfoW(monitor, &mut mi).as_bool() {
+                PixelRect {
+                    x: mi.rcMonitor.left,
+                    y: mi.rcMonitor.top,
+                    width: (mi.rcMonitor.right - mi.rcMonitor.left).max(1) as u32,
+                    height: (mi.rcMonitor.bottom - mi.rcMonitor.top).max(1) as u32,
+                }
+            } else {
+                PixelRect {
+                    x: origin.x,
+                    y: origin.y,
+                    width: cw,
+                    height: ch,
+                }
+            };
+            let dpi = GetDpiForWindow(hwnd).max(96);
+            let fg = GetForegroundWindow();
+            Some(GameWindowBounds {
+                client_rect: PixelRect {
+                    x: origin.x,
+                    y: origin.y,
+                    width: cw,
+                    height: ch,
+                },
+                monitor_rect,
+                dpi,
+                is_foreground: fg == hwnd,
+                locator_tier: "win32-hwnd".to_owned(),
+            })
+        }
+    }
+}
+
+/// Salvaged Win32 GDI `BitBlt` + `GetDIBits` capturer (zero yellow WGC border, post-MPO).
+#[derive(Debug, Default)]
+pub struct WindowsGdiCapturer;
+
+impl ScreenCapturer for WindowsGdiCapturer {
+    fn transport_kind(&self) -> CaptureTransportKind {
+        CaptureTransportKind::Win32GdiBitBlt
+    }
+
+    fn capture_rect(&self, rect: PixelRect) -> Result<CapturedRgbaFrame, PlatformError> {
+        use std::ffi::c_void;
+        use windows::Win32::Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap,
+            CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits,
+            ReleaseDC, SRCCOPY, SelectObject,
+        };
+        if rect.width == 0 || rect.height == 0 {
+            return Err(PlatformError::Unsupported("empty capture rect".into()));
+        }
+        // SAFETY: All GDI handles are paired with explicit cleanup before returning.
+        unsafe {
+            let hdc_screen = GetDC(None);
+            if hdc_screen.is_invalid() {
+                return Err(PlatformError::Ipc("GetDC(NULL) failed".into()));
+            }
+            let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
+            let hbmp = CreateCompatibleBitmap(hdc_screen, rect.width as i32, rect.height as i32);
+            let old = SelectObject(hdc_mem, hbmp.into());
+            let blt_ok = BitBlt(
+                hdc_mem,
+                0,
+                0,
+                rect.width as i32,
+                rect.height as i32,
+                Some(hdc_screen),
+                rect.x,
+                rect.y,
+                SRCCOPY,
+            );
+            let mut bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: rect.width as i32,
+                    biHeight: -(rect.height as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bgra = vec![0u8; (rect.width * rect.height * 4) as usize];
+            let lines = if blt_ok.is_ok() {
+                GetDIBits(
+                    hdc_mem,
+                    hbmp,
+                    0,
+                    rect.height,
+                    Some(bgra.as_mut_ptr().cast::<c_void>()),
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                )
+            } else {
+                0
+            };
+            let _ = SelectObject(hdc_mem, old);
+            let _ = DeleteObject(hbmp.into());
+            let _ = DeleteDC(hdc_mem);
+            let _ = ReleaseDC(None, hdc_screen);
+            if blt_ok.is_err() || lines == 0 {
+                return Err(PlatformError::Ipc("BitBlt/GetDIBits failed".into()));
+            }
+            let mut rgba = Vec::with_capacity(bgra.len());
+            for px in bgra.chunks_exact(4) {
+                rgba.push(px[2]);
+                rgba.push(px[1]);
+                rgba.push(px[0]);
+                rgba.push(255);
+            }
+            Ok(CapturedRgbaFrame {
+                width: rect.width,
+                height: rect.height,
+                rgba,
+                transport: CaptureTransportKind::Win32GdiBitBlt,
+            })
+        }
+    }
+}
+
+/// Salvaged Windows WinRT `Windows.Media.Ocr.OcrEngine` adapter.
+#[derive(Debug, Default)]
+pub struct WindowsWinRtSystemOcr;
+
+impl SystemOcr for WindowsWinRtSystemOcr {
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn recognize_rgba(
+        &self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<String>, PlatformError> {
+        use windows::Globalization::Language;
+        use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
+        use windows::Media::Ocr::OcrEngine;
+        use windows::Storage::Streams::DataWriter;
+        use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+        use windows::core::HSTRING;
+
+        // SAFETY: Idempotent WinRT MTA initialization on worker thread.
+        unsafe {
+            let _ = RoInitialize(RO_INIT_MULTITHREADED);
+        }
+        let en_us = Language::CreateLanguage(&HSTRING::from("en-US"))
+            .map_err(|e| PlatformError::Ipc(e.to_string()))?;
+        let engine = if OcrEngine::IsLanguageSupported(&en_us).unwrap_or(false) {
+            OcrEngine::TryCreateFromLanguage(&en_us)
+        } else {
+            OcrEngine::TryCreateFromUserProfileLanguages()
+        }
+        .map_err(|e| PlatformError::Ipc(e.to_string()))?;
+
+        let mut bgra = Vec::with_capacity(rgba.len());
+        for px in rgba.chunks_exact(4) {
+            bgra.push(px[2]);
+            bgra.push(px[1]);
+            bgra.push(px[0]);
+            bgra.push(255);
+        }
+        let writer = DataWriter::new().map_err(|e| PlatformError::Ipc(e.to_string()))?;
+        writer
+            .WriteBytes(&bgra)
+            .map_err(|e| PlatformError::Ipc(e.to_string()))?;
+        let buffer = writer
+            .DetachBuffer()
+            .map_err(|e| PlatformError::Ipc(e.to_string()))?;
+        let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
+            &buffer,
+            BitmapPixelFormat::Bgra8,
+            width as i32,
+            height as i32,
+            BitmapAlphaMode::Ignore,
+        )
+        .map_err(|e| PlatformError::Ipc(e.to_string()))?;
+        let res = engine
+            .RecognizeAsync(&bitmap)
+            .and_then(|op| op.get())
+            .map_err(|e| PlatformError::Ipc(e.to_string()))?;
+        let mut lines = Vec::new();
+        if let Ok(ocr_lines) = res.Lines() {
+            for line in ocr_lines {
+                if let Ok(txt) = line.Text() {
+                    lines.push(txt.to_string_lossy());
+                }
+            }
+        }
+        let _ = bitmap.Close();
+        Ok(lines)
     }
 }

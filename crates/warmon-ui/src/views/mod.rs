@@ -6,6 +6,7 @@ pub mod market;
 pub mod market_analysis;
 pub mod mastery;
 pub mod missions;
+pub mod relics;
 pub mod rivens;
 pub mod settings;
 pub mod setup;
