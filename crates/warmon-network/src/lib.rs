@@ -3,6 +3,7 @@
 
 pub mod catalog_sync;
 pub mod icon_cache;
+pub mod warframe_api;
 pub mod world_state;
 
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,10 @@ pub use catalog_sync::{
 };
 pub use icon_cache::{
     FetchedIcon, ICON_CACHE_MAX_BYTES, IconCdnEndpoints, IconFetcher, detect_image_ext,
+};
+pub use warframe_api::{
+    InventoryPollFailure, MAX_INVENTORY_HTTP_BYTES, MAX_PROFILE_HTTP_BYTES,
+    PROFILE_MIN_INTERVAL_MS, WarframeApiClient, WarframeApiEndpoints, inventory_poll_backoff_ms,
 };
 pub use world_state::{
     WorldStateClient, WorldStateEndpoints, extract_active_baro_visit, parse_de_date_ms,

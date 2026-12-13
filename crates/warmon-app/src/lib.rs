@@ -10,8 +10,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot, watch};
 use warmon_domain::{
-    AppConfig, OverlayConfig, PrivacyScrubber, SeedBundle, TriggerAction, WorkspacesConfig,
-    compute_baro_item_history, offline_world_state,
+    AccountBinding, AppConfig, MissionRun, OverlayConfig, PrivacyScrubber, SeedBundle,
+    TriggerAction, WorkspacesConfig, compute_baro_item_history, decode_inventory_payload,
+    diff_inventory_snapshots, offline_world_state,
 };
 use warmon_network::{
     CatalogSyncClient, Clock, NetworkHealth, SystemClock, WorldStateClient, parse_wiki_baro_trades,
@@ -91,6 +92,20 @@ pub enum AppCommand {
     },
     SaveWikiSearch {
         query: String,
+    },
+    ImportInventoryRaw {
+        bytes: Vec<u8>,
+        is_alecaframe: bool,
+        source: String,
+        force_rebind: bool,
+        reply: oneshot::Sender<Result<usize, String>>,
+    },
+    RecordPostEomHeapSnapshot {
+        raw_json: Vec<u8>,
+        mission_ended_at_ms: i64,
+        mission_type: Option<String>,
+        location: Option<String>,
+        reply: oneshot::Sender<Result<Option<MissionRun>, String>>,
     },
     SetWorldPollingActive(bool),
     Shutdown,
@@ -393,8 +408,9 @@ impl AppHandle {
 
         // Core orchestrator loop.
         runtime.spawn(async move {
-            let _keep_alive = (&inv_tx, &mkt_tx, &runs_tx, &alerts_tx);
+            let _keep_alive = (&mkt_tx, &alerts_tx);
             let mut world_poll_refs: usize = 0;
+            let mut latest_baseline: Option<warmon_domain::NormalizedInventory> = None;
 
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
@@ -577,6 +593,109 @@ impl AppHandle {
                             }
                             let _ = cat_tx.send(Arc::new(next));
                         }
+                    }
+                    AppCommand::ImportInventoryRaw {
+                        bytes,
+                        is_alecaframe,
+                        source,
+                        force_rebind,
+                        reply,
+                    } => {
+                        let res = match decode_inventory_payload(&bytes, is_alecaframe) {
+                            Err(e) => Err(e.to_string()),
+                            Ok((raw_utf8, normalized)) => {
+                                let existing_binding =
+                                    user_db.get_account_binding().ok().flatten();
+                                let mismatch = existing_binding.as_ref().is_some_and(|b| {
+                                    normalized
+                                        .account_id
+                                        .as_deref()
+                                        .is_some_and(|incoming| incoming != b.account_id)
+                                });
+                                if mismatch && !force_rebind {
+                                    Err("AccountId mismatch: pass force_rebind or use --data-dir for alt accounts".to_owned())
+                                } else {
+                                    let now = clock.now_ms() as i64;
+                                    if let Some(ref acct) = normalized.account_id {
+                                        let _ = user_db.upsert_account_binding(&AccountBinding {
+                                            account_id: acct.clone(),
+                                            display_name: normalized.display_name.clone(),
+                                            bound_at_ms: now,
+                                            updated_at_ms: now,
+                                        });
+                                    }
+                                    let _ = user_db.save_raw_inventory_snapshot(
+                                        &raw_utf8,
+                                        normalized.last_inventory_sync_oid.as_deref(),
+                                        normalized.sync_at_ms,
+                                        &source,
+                                        now,
+                                    );
+                                    let count = normalized.holdings.len();
+                                    let _ = user_db.replace_normalized_inventory(&normalized);
+                                    let next_inv = Arc::new(InventoryState {
+                                        account_binding: user_db
+                                            .get_account_binding()
+                                            .ok()
+                                            .flatten(),
+                                        last_sync_ms: Some(now),
+                                        holdings: normalized.holdings.clone(),
+                                        rivens: normalized.rivens.clone(),
+                                        pending_recipes: normalized.pending_recipes.clone(),
+                                        syndicates: normalized.syndicates.clone(),
+                                        mastery_xp: normalized.mastery_xp.clone(),
+                                        currencies: normalized.currencies.clone(),
+                                    });
+                                    latest_baseline = Some(normalized);
+                                    let _ = inv_tx.send(next_inv);
+                                    Ok(count)
+                                }
+                            }
+                        };
+                        let _ = reply.send(res);
+                    }
+                    AppCommand::RecordPostEomHeapSnapshot {
+                        raw_json,
+                        mission_ended_at_ms,
+                        mission_type,
+                        location,
+                        reply,
+                    } => {
+                        let res = match decode_inventory_payload(&raw_json, false) {
+                            Err(e) => Err(e.to_string()),
+                            Ok((raw_utf8, next_inv)) => {
+                                let run = latest_baseline.as_ref().and_then(|base| {
+                                    diff_inventory_snapshots(
+                                        format!("mission-{mission_ended_at_ms}"),
+                                        base,
+                                        &next_inv,
+                                        mission_ended_at_ms,
+                                        mission_type,
+                                        location,
+                                        false,
+                                    )
+                                });
+                                if let Some(ref mission_run) = run {
+                                    let _ = user_db.insert_mission_run(mission_run);
+                                    let now = clock.now_ms() as i64;
+                                    let _ = user_db.save_raw_inventory_snapshot(
+                                        &raw_utf8,
+                                        next_inv.last_inventory_sync_oid.as_deref(),
+                                        next_inv.sync_at_ms,
+                                        "resident_heap",
+                                        now,
+                                    );
+                                    let _ = user_db.replace_normalized_inventory(&next_inv);
+                                    latest_baseline = Some(next_inv.clone());
+
+                                    let mut runs_snap = (**runs_tx.borrow()).clone();
+                                    runs_snap.mission_runs.insert(0, mission_run.clone());
+                                    let _ = runs_tx.send(Arc::new(runs_snap));
+                                }
+                                Ok(run)
+                            }
+                        };
+                        let _ = reply.send(res);
                     }
                     AppCommand::Shutdown => {
                         let _ = user_db.checkpoint_truncate();
@@ -909,6 +1028,68 @@ mod tests {
             ev,
             AppEvent::TriggerReceived(TriggerAction::ScanRelicRewards)
         );
+
+        app.dispatch(AppCommand::Shutdown);
+    }
+
+    #[test]
+    fn headless_e2e_inventory_mismatch_guard_and_post_eom_heap_diff_mission_run() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let app = AppHandle::boot_headless(&AppBootConfig {
+            data_dir: tmp.path().to_path_buf(),
+            safe_mode: false,
+        })
+        .expect("boot");
+
+        let base_json = br#"{"AccountId":"507f1f77bcf86cd799439011","MiscItems":[{"ItemType":"/Lotus/Types/Items/MiscItems/OrokinCell","ItemCount":4}],"RegularCredits":20000,"FusionPoints":1000,"LastInventorySync":{"$oid":"675c10000000000000000001"}}"#;
+        let (tx1, rx1) = oneshot::channel();
+        app.dispatch(AppCommand::ImportInventoryRaw {
+            bytes: base_json.to_vec(),
+            is_alecaframe: false,
+            source: "live_memory".into(),
+            force_rebind: false,
+            reply: tx1,
+        });
+        let imported = app
+            .tokio_handle()
+            .block_on(rx1)
+            .expect("recv")
+            .expect("import ok");
+        assert_eq!(imported, 1);
+
+        // Foreign AccountId rejected by default (single-account mismatch guard).
+        let foreign_json = br#"{"AccountId":"aaaaaaaaaaaaaaaaaaaaaaaa","MiscItems":[],"LastInventorySync":{"$oid":"675c10050000000000000001"}}"#;
+        let (tx_bad, rx_bad) = oneshot::channel();
+        app.dispatch(AppCommand::ImportInventoryRaw {
+            bytes: foreign_json.to_vec(),
+            is_alecaframe: false,
+            source: "inventory_file".into(),
+            force_rebind: false,
+            reply: tx_bad,
+        });
+        assert!(app.tokio_handle().block_on(rx_bad).expect("recv").is_err());
+
+        // Post-EOM resident heap snapshot diffs positive gains into a persisted MissionRun.
+        let post_json = br#"{"AccountId":"507f1f77bcf86cd799439011","MiscItems":[{"ItemType":"/Lotus/Types/Items/MiscItems/OrokinCell","ItemCount":7}],"RegularCredits":32500,"FusionPoints":1400,"LastInventorySync":{"$oid":"675c10200000000000000001"}}"#;
+        let sync_ms = warmon_domain::decode_mongo_oid_ms("675c10200000000000000001").expect("oid");
+        let (tx2, rx2) = oneshot::channel();
+        app.dispatch(AppCommand::RecordPostEomHeapSnapshot {
+            raw_json: post_json.to_vec(),
+            mission_ended_at_ms: sync_ms,
+            mission_type: Some("Capture".into()),
+            location: Some("Void/Ukko".into()),
+            reply: tx2,
+        });
+        let run = app
+            .tokio_handle()
+            .block_on(rx2)
+            .expect("recv")
+            .expect("diff ok")
+            .expect("mission run created");
+        assert_eq!(run.credits_gained, 12_500);
+        assert_eq!(run.endo_gained, 400);
+        assert_eq!(run.items[0].quantity, 3);
+        assert_eq!(app.slices().runs.borrow().mission_runs.len(), 1);
 
         app.dispatch(AppCommand::Shutdown);
     }

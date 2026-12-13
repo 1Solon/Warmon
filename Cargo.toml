@@ -67,6 +67,8 @@ async-channel = "2"
 rusqlite = { version = "0.41", features = ["bundled", "backup", "functions"] }
 sha2 = "0.10"
 hex = "0.4"
+aes = "0.8"
+cbc = "0.1"
 
 # Networking
 reqwest = { version = "0.12", default-features = false, features = ["json", "gzip", "brotli", "deflate", "stream", "cookies"] }

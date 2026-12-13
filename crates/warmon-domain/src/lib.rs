@@ -6,8 +6,10 @@ pub mod catalog;
 pub mod config;
 pub mod identifiers;
 pub mod inventory;
+pub mod inventory_codec;
 pub mod market;
 pub mod privacy;
+pub mod progression;
 pub mod runs;
 pub mod telemetry;
 pub mod world;
@@ -30,12 +32,22 @@ pub use inventory::{
     AccountBinding, CurrencyBalances, InventoryHolding, InventorySource, MasteryXpRecord,
     NormalizedInventory, OwnedRiven, PendingRecipe, SyndicateStanding, decode_mongo_oid_ms,
 };
+pub use inventory_codec::{
+    MAX_INVENTORY_BYTES, decode_inventory_payload, decrypt_alecaframe_dat,
+    diff_inventory_snapshots, pretty_print_json_lossless,
+};
 pub use market::{
     BulkSellIntent, DailyWealthSnapshot, MarketAlertHit, MarketAlertRule, MyMarketOrder,
     MyRivenContract, OrderIntentState, PresenceHold, PriceHistoryDay, PriceSnapshot,
     TradeDirection, TradeItemLine, TradeOrderMatch, TradeRecord, WfmOrderSummary, WfmStatus,
 };
 pub use privacy::PrivacyScrubber;
+pub use progression::{
+    FoundryStatus, MasteryRoadmapTier, OwnedRelicSpec, RelicDropOutcome, SafeToSellEvaluation,
+    SafeToSellItemInput, SafeToSellRules, SyndicateGoalInput, SyndicatePlanSummary,
+    compute_relic_completion_prob_dp, daily_syndicate_cap, evaluate_foundry_buildability,
+    evaluate_safe_to_sell, plan_syndicate_goals, standing_step_cost,
+};
 pub use runs::{
     ArbiRun, ImportBatch, MissionRun, MissionRunItem, NotificationLogEntry, ProfitTakerRun,
 };

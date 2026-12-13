@@ -14,7 +14,9 @@ use crate::i18n::{I18n, MsgKey};
 use crate::router::{Route, RouteHistory, SettingsCategory, WorldTab};
 use crate::store::UiStore;
 use crate::theme::WarMonTheme;
-use crate::views::{settings, setup, wiki, world};
+use crate::views::{
+    foundry, inventory, mastery, missions, settings, setup, syndicates, wiki, world,
+};
 
 pub struct ShellRoot {
     app: Arc<AppHandle>,
@@ -605,19 +607,24 @@ impl ShellRoot {
                     runs_state.pt_runs.len()
                 )))
                 .into_any_element(),
-            Route::Inventory => section_card(theme, self.i18n.t(MsgKey::InventoryTitle))
-                .child(div().text_xs().child(if inv_state.holdings.is_empty() {
-                    self.i18n.t(MsgKey::InventoryEmptyBody).to_owned()
-                } else {
-                    format!(
-                        "{} holdings · {}p · {} Credits · {} Ducats",
-                        inv_state.holdings.len(),
-                        inv_state.currencies.platinum,
-                        inv_state.currencies.regular_credits,
-                        inv_state.currencies.ducats
-                    )
-                }))
-                .into_any_element(),
+            Route::Inventory => {
+                inventory::render_inventory_view(&inv_state, &catalog_state, theme, &self.i18n)
+            }
+            Route::Foundry => foundry::render_foundry_view(
+                &inv_state,
+                &catalog_state,
+                &cfg_state,
+                now_sec,
+                theme,
+                &self.i18n,
+            ),
+            Route::Mastery => {
+                mastery::render_mastery_view(&inv_state, &catalog_state, theme, &self.i18n)
+            }
+            Route::Syndicates => syndicates::render_syndicates_view(&inv_state, theme),
+            Route::Missions => {
+                missions::render_missions_view(&runs_state, &cfg_state, theme, &self.i18n)
+            }
             other => section_card(theme, format!("{other:?}"))
                 .child(
                     div()
