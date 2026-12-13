@@ -1,15 +1,33 @@
 //! Headless WarMon application runtime, Tokio orchestrator, and 3-primitive `AppHandle`.
 
+pub mod state;
+
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot, watch};
-use warmon_domain::{PrivacyScrubber, TriggerAction};
-use warmon_network::NetworkHealth;
+use warmon_domain::{
+    AppConfig, OverlayConfig, PrivacyScrubber, SeedBundle, TriggerAction, WorkspacesConfig,
+    compute_baro_item_history, offline_world_state,
+};
+use warmon_network::{
+    CatalogSyncClient, Clock, NetworkHealth, SystemClock, WorldStateClient, parse_wiki_baro_trades,
+};
 use warmon_platform::ipc::{IpcCommand, IpcServerGuard, SingleInstanceAcquisition};
-use warmon_storage::DataPaths;
+use warmon_storage::{CacheDb, DataPaths, UserDb, load_toml_or_default, save_toml_atomic};
+
+pub use state::{
+    AlertsState, CatalogState, ConfigState, InventoryState, MarketState, NotificationHealth,
+    OverlayHealth, RunsState, TelemetryHealth, TelemetryState, WikiSearchMode, WikiSearchResult,
+    WorldState,
+};
+
+const SYNTHETIC_SEED_FALLBACK: &str =
+    include_str!("../../../tests/fixtures/seed/synthetic_seed.json");
+const WIKI_RESULT_CAP: usize = 200;
 
 /// Application runtime error type.
 #[derive(Debug, Error)]
@@ -35,7 +53,7 @@ pub struct AppBootConfig {
     pub safe_mode: bool,
 }
 
-/// Immutable status snapshot published via `tokio::sync::watch`.
+/// Legacy lightweight status snapshot (also mirrored into `TelemetryState` & `ConfigState`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppStatusSnapshot {
     pub data_dir: String,
@@ -48,7 +66,33 @@ pub struct AppStatusSnapshot {
 #[derive(Debug)]
 pub enum AppCommand {
     Trigger(TriggerAction),
-    Ping { reply: oneshot::Sender<bool> },
+    Ping {
+        reply: oneshot::Sender<bool>,
+    },
+    RefreshWorldState,
+    RefreshCatalog,
+    SyncBaroHistory,
+    SearchWiki {
+        mode: WikiSearchMode,
+        query: String,
+        source_kind: Option<String>,
+        hide_vaulted: bool,
+        reply: oneshot::Sender<WikiSearchResult>,
+    },
+    UpdateConfig(Box<AppConfig>),
+    UpdateOverlayConfig(Box<OverlayConfig>),
+    UpdateWorkspaces(Box<WorkspacesConfig>),
+    ToggleDailyPin {
+        key: String,
+        checked: bool,
+    },
+    ToggleArbiFavorite {
+        node_id: String,
+    },
+    SaveWikiSearch {
+        query: String,
+    },
+    SetWorldPollingActive(bool),
     Shutdown,
 }
 
@@ -60,11 +104,25 @@ pub enum AppEvent {
     Toast { title: String, body: String },
 }
 
+/// All 8 per-domain `tokio::sync::watch` receivers exposed on `AppHandle` (`ADR-0006`).
+#[derive(Clone)]
+pub struct SliceWatches {
+    pub inventory: watch::Receiver<Arc<InventoryState>>,
+    pub market: watch::Receiver<Arc<MarketState>>,
+    pub world: watch::Receiver<Arc<WorldState>>,
+    pub telemetry: watch::Receiver<Arc<TelemetryState>>,
+    pub runs: watch::Receiver<Arc<RunsState>>,
+    pub catalog: watch::Receiver<Arc<CatalogState>>,
+    pub alerts: watch::Receiver<Arc<AlertsState>>,
+    pub config: watch::Receiver<Arc<ConfigState>>,
+}
+
 /// Narrow 3-primitive Tokio-to-GPUI bridge (`ADR-0001`).
 pub struct AppHandle {
     runtime: Arc<tokio::runtime::Runtime>,
     cmd_tx: mpsc::UnboundedSender<AppCommand>,
     status_rx: watch::Receiver<Arc<AppStatusSnapshot>>,
+    slices: SliceWatches,
     events_rx: async_channel::Receiver<AppEvent>,
     _ipc_guard: Option<IpcServerGuard>,
 }
@@ -109,25 +167,194 @@ impl AppHandle {
     }
 
     fn boot_with_runtime(
-        config: &AppBootConfig,
+        boot_cfg: &AppBootConfig,
         runtime: Arc<tokio::runtime::Runtime>,
         ipc_guard: Option<IpcServerGuard>,
         ipc_rx: Option<mpsc::UnboundedReceiver<IpcCommand>>,
     ) -> Result<Self, AppError> {
-        let paths = DataPaths::new(&config.data_dir);
+        let paths = DataPaths::new(&boot_cfg.data_dir);
         paths.ensure_dirs()?;
 
+        let user_db = Arc::new(UserDb::open(paths.user_db())?);
+        let cache_db = Arc::new(CacheDb::open(paths.cache_db())?);
+
+        // Load TOML configs (in `--safe-mode`, boot with clean defaults without overwriting files).
+        let (app_cfg, overlay_cfg, workspaces_cfg) = if boot_cfg.safe_mode {
+            (
+                AppConfig::default(),
+                OverlayConfig::default(),
+                WorkspacesConfig::default(),
+            )
+        } else {
+            let (c, _) = load_toml_or_default::<AppConfig>(&paths.config_toml())?;
+            let (o, _) = load_toml_or_default::<OverlayConfig>(&paths.overlay_toml())?;
+            let (w, _) = load_toml_or_default::<WorkspacesConfig>(&paths.workspaces_toml())?;
+            (c, o, w)
+        };
+
+        // Hydrate offline baseline seed immediately if `cache.db` was newly built/wiped.
+        let hydrated_from_seed = if cache_db.was_rebuilt() {
+            hydrate_initial_seed(&paths, &cache_db, &user_db)?
+        } else {
+            false
+        };
+
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let now_ms = clock.now_ms();
         let scrubber = PrivacyScrubber::new(Vec::new(), Vec::new());
+        let data_dir_display = scrubber.scrub(&boot_cfg.data_dir.to_string_lossy());
+
+        let catalog_items = cache_db.load_catalog_items()?;
+        let catalog_relics = cache_db.load_catalog_relics()?;
+        let catalog_recipes = cache_db.load_catalog_recipes()?;
+        let saved_wiki_searches = user_db
+            .list_pins("wiki_saved_search")?
+            .into_iter()
+            .map(|(k, _, _)| k)
+            .collect();
+
+        let baro_visits = user_db.load_baro_visits()?;
+        let baro_history = compute_baro_item_history(&baro_visits, now_ms as i64);
+        let arbi_schedule = cache_db.load_arbi_schedule_range(0, i64::MAX)?;
+        let favorite_arbi_nodes: BTreeSet<String> = user_db
+            .list_pins("favorite_arbi_node")?
+            .into_iter()
+            .map(|(k, _, _)| k)
+            .collect();
+        let checked_dailies: BTreeSet<String> = user_db
+            .list_pins("daily_checklist")?
+            .into_iter()
+            .map(|(k, _, _)| k)
+            .collect();
+
+        let ocr_assets_ready = check_ocr_assets_present();
+        let mut overlay_warnings = Vec::new();
+        if !ocr_assets_ready {
+            overlay_warnings.push(
+                "OCR assets not staged locally — run `cargo xtask stage-assets` to enable ONNX OCR."
+                    .to_owned(),
+            );
+        }
+
+        let initial_inventory = Arc::new(InventoryState {
+            account_binding: user_db.get_account_binding()?,
+            last_sync_ms: None,
+            holdings: user_db.load_holdings()?,
+            rivens: user_db.load_rivens()?,
+            pending_recipes: user_db.load_pending_recipes()?,
+            syndicates: user_db.load_syndicates()?,
+            mastery_xp: user_db.load_mastery_xp()?,
+            currencies: user_db.load_currencies()?,
+        });
+
+        let initial_market = Arc::new(MarketState {
+            trades: user_db.load_trades()?,
+            daily_wealth: user_db.load_daily_wealth()?,
+            incomplete_bulk_intents: user_db.load_incomplete_bulk_sell_intents()?.len(),
+            ..Default::default()
+        });
+
+        let initial_world = Arc::new(WorldState {
+            snapshot: offline_world_state(now_ms),
+            arbi_schedule,
+            favorite_arbi_nodes,
+            baro_history,
+            checked_dailies,
+        });
+
+        let initial_telemetry = Arc::new(TelemetryState {
+            telemetry_health: TelemetryHealth {
+                game_running: false,
+                game_pid: None,
+                real_time_status: "IdleGameClosed".to_owned(),
+                memory_read_status: "OptedOut".to_owned(),
+                ee_log_path: app_cfg.ee_log_override.clone(),
+            },
+            network_health: NetworkHealth::default(),
+            overlay_health: OverlayHealth {
+                presentation_tier: default_presentation_tier().to_owned(),
+                capture_transport: default_capture_transport().to_owned(),
+                hotkey_backend: default_hotkey_backend().to_owned(),
+                ocr_assets_ready,
+                warnings: overlay_warnings,
+            },
+            last_trigger: None,
+        });
+
+        let initial_runs = Arc::new(RunsState {
+            mission_runs: user_db.load_mission_runs()?,
+            arbi_runs: user_db.load_arbi_runs()?,
+            pt_runs: user_db.load_pt_runs()?,
+        });
+
+        let initial_catalog = Arc::new(CatalogState {
+            item_count: catalog_items.len(),
+            relic_count: catalog_relics.len(),
+            recipe_count: catalog_recipes.len(),
+            hydrated_from_seed,
+            items: catalog_items,
+            relics: catalog_relics,
+            recipes: catalog_recipes,
+            saved_wiki_searches,
+        });
+
+        let notif_log = user_db.list_notifications()?;
+        let unread_count = notif_log.iter().filter(|n| !n.read).count();
+        let initial_alerts = Arc::new(AlertsState {
+            rules: user_db.list_market_alert_rules()?,
+            hits: Vec::new(),
+            notification_log: notif_log,
+            unread_count,
+            health: NotificationHealth {
+                native_backend: if cfg!(windows) {
+                    "WinRT (WarMon.Desktop)".to_owned()
+                } else {
+                    "D-Bus org.freedesktop.Notifications".to_owned()
+                },
+                audio_backend: "rodio (lazy)".to_owned(),
+                keyring_status: "Ready".to_owned(),
+                active_gate_state: "Active".to_owned(),
+                webhook_queue_depth: 0,
+            },
+        });
+
+        let initial_config = Arc::new(ConfigState {
+            safe_mode: boot_cfg.safe_mode,
+            data_dir_display: data_dir_display.clone(),
+            config: app_cfg,
+            overlay: overlay_cfg,
+            workspaces: workspaces_cfg,
+        });
+
         let initial_status = Arc::new(AppStatusSnapshot {
-            data_dir: scrubber.scrub(&config.data_dir.to_string_lossy()),
-            safe_mode: config.safe_mode,
+            data_dir: data_dir_display,
+            safe_mode: boot_cfg.safe_mode,
             network_health: NetworkHealth::default(),
             last_trigger: None,
         });
 
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<AppCommand>();
         let (status_tx, status_rx) = watch::channel(initial_status);
+        let (inv_tx, inv_rx) = watch::channel(initial_inventory);
+        let (mkt_tx, mkt_rx) = watch::channel(initial_market);
+        let (world_tx, world_rx) = watch::channel(initial_world);
+        let (tel_tx, tel_rx) = watch::channel(initial_telemetry);
+        let (runs_tx, runs_rx) = watch::channel(initial_runs);
+        let (cat_tx, cat_rx) = watch::channel(initial_catalog);
+        let (alerts_tx, alerts_rx) = watch::channel(initial_alerts);
+        let (cfg_tx, cfg_rx) = watch::channel(initial_config);
         let (events_tx, events_rx) = async_channel::bounded::<AppEvent>(128);
+
+        let slices = SliceWatches {
+            inventory: inv_rx,
+            market: mkt_rx,
+            world: world_rx,
+            telemetry: tel_rx,
+            runs: runs_rx,
+            catalog: cat_rx,
+            alerts: alerts_rx,
+            config: cfg_rx,
+        };
 
         // Forward incoming profile-scoped IPC commands into the orchestrator & event bus.
         if let Some(mut ipc_rx) = ipc_rx {
@@ -147,8 +374,15 @@ impl AppHandle {
             });
         }
 
+        let safe_mode = boot_cfg.safe_mode;
+        let world_client = WorldStateClient::with_defaults().ok();
+        let catalog_client = CatalogSyncClient::with_defaults().ok();
+
         // Core orchestrator loop.
         runtime.spawn(async move {
+            let _keep_alive = (&inv_tx, &mkt_tx, &runs_tx, &alerts_tx);
+            let mut world_poll_refs: usize = 0;
+
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
                     AppCommand::Trigger(action) => {
@@ -156,6 +390,11 @@ impl AppHandle {
                         let mut next = (**status_tx.borrow()).clone();
                         next.last_trigger = Some(action);
                         let _ = status_tx.send(Arc::new(next));
+
+                        let mut next_tel = (**tel_tx.borrow()).clone();
+                        next_tel.last_trigger = Some(action);
+                        let _ = tel_tx.send(Arc::new(next_tel));
+
                         if action == TriggerAction::FocusMainWindow {
                             let _ = events_tx.try_send(AppEvent::FocusMainWindow);
                         } else {
@@ -165,7 +404,171 @@ impl AppHandle {
                     AppCommand::Ping { reply } => {
                         let _ = reply.send(true);
                     }
-                    AppCommand::Shutdown => break,
+                    AppCommand::SetWorldPollingActive(active) => {
+                        if active {
+                            world_poll_refs = world_poll_refs.saturating_add(1);
+                        } else {
+                            world_poll_refs = world_poll_refs.saturating_sub(1);
+                        }
+                    }
+                    AppCommand::RefreshWorldState => {
+                        if let Some(ref client) = world_client {
+                            match client.fetch().await {
+                                Ok((snap, baro_visit)) => {
+                                    if let Some(visit) = baro_visit {
+                                        let _ = user_db.upsert_baro_visits(&[visit]);
+                                    }
+                                    let baro_visits =
+                                        user_db.load_baro_visits().unwrap_or_default();
+                                    let mut next = (**world_tx.borrow()).clone();
+                                    next.baro_history = compute_baro_item_history(
+                                        &baro_visits,
+                                        clock.now_ms() as i64,
+                                    );
+                                    next.snapshot = snap;
+                                    let _ = world_tx.send(Arc::new(next));
+
+                                    let mut tel = (**tel_tx.borrow()).clone();
+                                    tel.network_health.offline = false;
+                                    let _ = tel_tx.send(Arc::new(tel));
+                                }
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "world state refresh failed");
+                                    let mut tel = (**tel_tx.borrow()).clone();
+                                    tel.network_health.offline = true;
+                                    let _ = tel_tx.send(Arc::new(tel));
+                                }
+                            }
+                        }
+                    }
+                    AppCommand::RefreshCatalog => {
+                        if let Some(ref client) = catalog_client {
+                            if let Ok(Some((sched, _))) = client.fetch_arbi_schedule(None).await {
+                                let _ = cache_db.replace_arbi_schedule(&sched);
+                                let mut next_w = (**world_tx.borrow()).clone();
+                                next_w.arbi_schedule = sched;
+                                let _ = world_tx.send(Arc::new(next_w));
+                            }
+                            let mut tel = (**tel_tx.borrow()).clone();
+                            tel.network_health.last_catalog_sync_ms = Some(clock.now_ms());
+                            let _ = tel_tx.send(Arc::new(tel));
+                        }
+                    }
+                    AppCommand::SyncBaroHistory => {
+                        if let Some(ref client) = catalog_client
+                            && let Ok(raw) = client.fetch_wiki_raw("Baro_Ki'Teer/Trades").await
+                        {
+                            let parsed = parse_wiki_baro_trades(&raw);
+                            if !parsed.is_empty() {
+                                let _ = user_db.upsert_baro_visits(&parsed);
+                                let all = user_db.load_baro_visits().unwrap_or_default();
+                                let mut next = (**world_tx.borrow()).clone();
+                                next.baro_history =
+                                    compute_baro_item_history(&all, clock.now_ms() as i64);
+                                let _ = world_tx.send(Arc::new(next));
+                            }
+                        }
+                    }
+                    AppCommand::SearchWiki {
+                        mode,
+                        query,
+                        source_kind,
+                        hide_vaulted,
+                        reply,
+                    } => {
+                        let cache = Arc::clone(&cache_db);
+                        let res = tokio::task::spawn_blocking(move || {
+                            execute_wiki_search(
+                                &cache,
+                                mode,
+                                &query,
+                                source_kind.as_deref(),
+                                hide_vaulted,
+                            )
+                        })
+                        .await
+                        .unwrap_or_default();
+                        let _ = reply.send(res);
+                    }
+                    AppCommand::UpdateConfig(new_cfg) => {
+                        if !safe_mode {
+                            let _ = save_toml_atomic(&paths.config_toml(), new_cfg.as_ref());
+                        }
+                        let mut next = (**cfg_tx.borrow()).clone();
+                        next.config = *new_cfg;
+                        let _ = cfg_tx.send(Arc::new(next));
+                    }
+                    AppCommand::UpdateOverlayConfig(new_ov) => {
+                        if !safe_mode {
+                            let _ = save_toml_atomic(&paths.overlay_toml(), new_ov.as_ref());
+                        }
+                        let mut next = (**cfg_tx.borrow()).clone();
+                        next.overlay = *new_ov;
+                        let _ = cfg_tx.send(Arc::new(next));
+                    }
+                    AppCommand::UpdateWorkspaces(new_ws) => {
+                        if !safe_mode {
+                            let _ = save_toml_atomic(&paths.workspaces_toml(), new_ws.as_ref());
+                        }
+                        let mut next = (**cfg_tx.borrow()).clone();
+                        next.workspaces = *new_ws;
+                        let _ = cfg_tx.send(Arc::new(next));
+                    }
+                    AppCommand::ToggleDailyPin { key, checked } => {
+                        if checked {
+                            let _ = user_db.upsert_pin(
+                                "daily_checklist",
+                                &key,
+                                None,
+                                clock.now_ms() as i64,
+                            );
+                        } else {
+                            let _ = user_db.delete_pin("daily_checklist", &key);
+                        }
+                        let mut next = (**world_tx.borrow()).clone();
+                        if checked {
+                            next.checked_dailies.insert(key);
+                        } else {
+                            next.checked_dailies.remove(&key);
+                        }
+                        let _ = world_tx.send(Arc::new(next));
+                    }
+                    AppCommand::ToggleArbiFavorite { node_id } => {
+                        let mut next = (**world_tx.borrow()).clone();
+                        if next.favorite_arbi_nodes.contains(&node_id) {
+                            next.favorite_arbi_nodes.remove(&node_id);
+                            let _ = user_db.delete_pin("favorite_arbi_node", &node_id);
+                        } else {
+                            let _ = user_db.upsert_pin(
+                                "favorite_arbi_node",
+                                &node_id,
+                                None,
+                                clock.now_ms() as i64,
+                            );
+                            next.favorite_arbi_nodes.insert(node_id);
+                        }
+                        let _ = world_tx.send(Arc::new(next));
+                    }
+                    AppCommand::SaveWikiSearch { query } => {
+                        let trimmed = query.trim().to_owned();
+                        if !trimmed.is_empty() {
+                            let _ = user_db.upsert_pin(
+                                "wiki_saved_search",
+                                &trimmed,
+                                None,
+                                clock.now_ms() as i64,
+                            );
+                            let mut next = (**cat_tx.borrow()).clone();
+                            if !next.saved_wiki_searches.contains(&trimmed) {
+                                next.saved_wiki_searches.insert(0, trimmed);
+                            }
+                            let _ = cat_tx.send(Arc::new(next));
+                        }
+                    }
+                    AppCommand::Shutdown => {
+                        let _ = user_db.checkpoint_truncate();
+                        break;
+                    }
                 }
             }
         });
@@ -174,6 +577,7 @@ impl AppHandle {
             runtime,
             cmd_tx,
             status_rx,
+            slices,
             events_rx,
             _ipc_guard: ipc_guard,
         })
@@ -184,7 +588,12 @@ impl AppHandle {
         let _ = self.cmd_tx.send(cmd);
     }
 
-    /// Primitive 2: Subscribe to immutable `Arc` status snapshots.
+    /// Primitive 2a: Subscribe to all 8 domain slice snapshots.
+    pub fn slices(&self) -> SliceWatches {
+        self.slices.clone()
+    }
+
+    /// Primitive 2b: Subscribe to lightweight legacy status snapshot.
     pub fn status_watch(&self) -> watch::Receiver<Arc<AppStatusSnapshot>> {
         self.status_rx.clone()
     }
@@ -197,6 +606,141 @@ impl AppHandle {
     /// Access the underlying Tokio runtime handle (primarily for tests).
     pub fn tokio_handle(&self) -> &tokio::runtime::Handle {
         self.runtime.handle()
+    }
+}
+
+fn hydrate_initial_seed(
+    paths: &DataPaths,
+    cache_db: &CacheDb,
+    user_db: &UserDb,
+) -> Result<bool, AppError> {
+    let candidate_paths = [
+        paths.root().join("seed-baseline.zst"),
+        PathBuf::from(".cache/seed/seed-baseline.zst"),
+    ];
+    for path in candidate_paths {
+        if path.exists()
+            && let Ok(bytes) = std::fs::read(&path)
+            && let Ok(bundle) = cache_db.hydrate_from_zst(&bytes)
+        {
+            user_db.upsert_baro_visits(&bundle.baro_visits)?;
+            return Ok(true);
+        }
+    }
+
+    // Dev graceful fallback: hydrate from committed synthetic seed so offline boot works out of box.
+    if let Ok(bundle) = serde_json::from_str::<SeedBundle>(SYNTHETIC_SEED_FALLBACK) {
+        cache_db.hydrate_seed_bundle(&bundle)?;
+        user_db.upsert_baro_visits(&bundle.baro_visits)?;
+        return Ok(true);
+    }
+
+    Ok(false)
+}
+
+fn execute_wiki_search(
+    cache: &CacheDb,
+    mode: WikiSearchMode,
+    query: &str,
+    source_kind: Option<&str>,
+    hide_vaulted: bool,
+) -> WikiSearchResult {
+    let trimmed = query.trim();
+    if trimmed.len() < 2 && source_kind.is_none() {
+        return WikiSearchResult {
+            query: trimmed.to_owned(),
+            ..Default::default()
+        };
+    }
+
+    let fetch_limit = WIKI_RESULT_CAP + 1;
+    match mode {
+        WikiSearchMode::Item => {
+            let mut items = cache
+                .search_catalog(trimmed, fetch_limit)
+                .unwrap_or_default();
+            if hide_vaulted {
+                items.retain(|i| !i.vaulted);
+            }
+            let truncated = items.len() > WIKI_RESULT_CAP;
+            items.truncate(WIKI_RESULT_CAP);
+            let drops = cache
+                .search_drops(trimmed, source_kind, fetch_limit)
+                .unwrap_or_default();
+            WikiSearchResult {
+                query: trimmed.to_owned(),
+                items,
+                drops,
+                truncated,
+            }
+        }
+        WikiSearchMode::Place => {
+            let mut drops = cache
+                .search_drops(trimmed, source_kind, fetch_limit)
+                .unwrap_or_default();
+            let truncated = drops.len() > WIKI_RESULT_CAP;
+            drops.truncate(WIKI_RESULT_CAP);
+            WikiSearchResult {
+                query: trimmed.to_owned(),
+                items: Vec::new(),
+                drops,
+                truncated,
+            }
+        }
+        WikiSearchMode::Enemy => {
+            let mut drops = cache
+                .search_drops(trimmed, Some("Enemy"), fetch_limit)
+                .unwrap_or_default();
+            let truncated = drops.len() > WIKI_RESULT_CAP;
+            drops.truncate(WIKI_RESULT_CAP);
+            WikiSearchResult {
+                query: trimmed.to_owned(),
+                items: Vec::new(),
+                drops,
+                truncated,
+            }
+        }
+    }
+}
+
+fn check_ocr_assets_present() -> bool {
+    if std::env::var_os("ORT_DYLIB_PATH").is_some() {
+        return true;
+    }
+    Path::new(".cache/ocr-assets/manifest.json").exists()
+}
+
+fn default_presentation_tier() -> &'static str {
+    if cfg!(windows) {
+        "Win32Topmost"
+    } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        "WaylandLayerShell"
+    } else if std::env::var_os("DISPLAY").is_some() {
+        "X11ManagedOverlay"
+    } else {
+        "DegradedCompanion"
+    }
+}
+
+fn default_capture_transport() -> &'static str {
+    if cfg!(windows) {
+        "Win32BitBlt"
+    } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        "WaylandWlrScreencopy"
+    } else if std::env::var_os("DISPLAY").is_some() {
+        "X11Shm"
+    } else {
+        "Unavailable"
+    }
+}
+
+fn default_hotkey_backend() -> &'static str {
+    if cfg!(windows) {
+        "Win32GlobalHotkey"
+    } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        "CliSocketOnly"
+    } else {
+        "X11GlobalHotkey"
     }
 }
 
@@ -231,20 +775,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn headless_boot_dispatches_commands_and_publishes_events() {
+    fn headless_boot_hydrates_seed_searches_wiki_and_persists_pins() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let app = AppHandle::boot_headless(&AppBootConfig {
             data_dir: tmp.path().to_path_buf(),
-            safe_mode: true,
+            safe_mode: false,
         })
         .expect("boot headless");
 
-        assert!(app.status_watch().borrow().safe_mode);
+        let slices = app.slices();
+        assert!(slices.catalog.borrow().hydrated_from_seed);
+        assert!(slices.catalog.borrow().item_count >= 15);
+        assert_eq!(slices.world.borrow().snapshot.cycles.len(), 5);
+        assert_eq!(slices.world.borrow().baro_history.len(), 1);
 
         let (reply_tx, reply_rx) = oneshot::channel();
-        app.dispatch(AppCommand::Ping { reply: reply_tx });
-        let pong = app.tokio_handle().block_on(reply_rx).expect("pong");
-        assert!(pong);
+        app.dispatch(AppCommand::SearchWiki {
+            mode: WikiSearchMode::Item,
+            query: "Ash Prime".into(),
+            source_kind: None,
+            hide_vaulted: false,
+            reply: reply_tx,
+        });
+        let wiki_res = app.tokio_handle().block_on(reply_rx).expect("wiki reply");
+        assert!(wiki_res.items.iter().any(|h| h.name_en == "Ash Prime"));
+
+        app.dispatch(AppCommand::ToggleDailyPin {
+            key: "2026-12-13:sortie".into(),
+            checked: true,
+        });
+        let (ping_tx, ping_rx) = oneshot::channel();
+        app.dispatch(AppCommand::Ping { reply: ping_tx });
+        assert!(app.tokio_handle().block_on(ping_rx).expect("pong"));
+        assert!(
+            slices
+                .world
+                .borrow()
+                .checked_dailies
+                .contains("2026-12-13:sortie")
+        );
 
         app.dispatch(AppCommand::Trigger(TriggerAction::ScanRelicRewards));
         let ev = app

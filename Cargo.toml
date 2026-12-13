@@ -70,6 +70,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "gzi
 url = "2"
 
 # Utilities
+lzma-rs = "0.3"
 dirs = "6"
 clap = { version = "4", features = ["derive"] }
 
