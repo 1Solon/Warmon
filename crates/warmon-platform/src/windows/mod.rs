@@ -31,7 +31,7 @@ use windows::Win32::System::ProcessStatus::{
     EnumProcesses, K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, OpenProcess, PROCESS_MITIGATION_BINARY_SIGNATURE_POLICY,
+    CreateEventW, GetCurrentThread, OpenProcess, PROCESS_MITIGATION_BINARY_SIGNATURE_POLICY,
     PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ, ProcessSignaturePolicy,
     QueryFullProcessImageNameW, SetEvent, SetProcessMitigationPolicy, SetThreadPriority,
     THREAD_PRIORITY_HIGHEST, WaitForSingleObject,
@@ -349,7 +349,7 @@ fn run_dbwin_loop(stop: &AtomicBool, out: &Mutex<Vec<String>>, target_pid: Optio
     // SAFETY: Standard Win32 `DBWIN_*` kernel synchronization objects; thread priority raised so
     // `SetEvent(DBWIN_BUFFER_READY)` is always signaled immediately after copying the 4 KB buffer.
     unsafe {
-        let _ = SetThreadPriority(GetCurrentProcess(), THREAD_PRIORITY_HIGHEST);
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         let Ok(ready_ev) = CreateEventW(None, false, false, PCWSTR(ready_name.as_ptr())) else {
             return;
         };

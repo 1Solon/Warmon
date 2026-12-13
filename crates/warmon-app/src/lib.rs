@@ -1025,10 +1025,16 @@ fn hydrate_initial_seed(
     cache_db: &CacheDb,
     user_db: &UserDb,
 ) -> Result<bool, AppError> {
-    let candidate_paths = [
+    let mut candidate_paths = vec![
         paths.root().join("seed-baseline.zst"),
         PathBuf::from(".cache/seed/seed-baseline.zst"),
     ];
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        candidate_paths.push(exe_dir.join("assets/seed/seed-baseline.zst"));
+        candidate_paths.push(exe_dir.join("seed-baseline.zst"));
+    }
     for path in candidate_paths {
         if path.exists()
             && let Ok(bytes) = std::fs::read(&path)
@@ -1118,7 +1124,15 @@ fn check_ocr_assets_present() -> bool {
     if std::env::var_os("ORT_DYLIB_PATH").is_some() {
         return true;
     }
-    Path::new(".cache/ocr-assets/manifest.json").exists()
+    if Path::new(".cache/ocr-assets/manifest.json").exists() {
+        return true;
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        return exe_dir.join("assets/ocr-assets/manifest.json").exists();
+    }
+    false
 }
 
 fn default_presentation_tier() -> &'static str {
