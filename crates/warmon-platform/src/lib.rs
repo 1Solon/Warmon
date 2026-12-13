@@ -1,27 +1,36 @@
-//! Cross-platform background OS adapters (`#[cfg(windows)]` / `#[cfg(target_os = "linux")]`)
-//! and `test-support` in-memory fakes.
+//! Background OS adapters (`#[cfg(windows)]` / `#[cfg(target_os = "linux")]`) and `test-support` fakes.
 
 pub mod ipc;
+pub mod log_watcher;
+pub mod mem_scan;
+pub mod traits;
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod fakes;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(windows)]
 pub mod windows;
 
-#[cfg(any(test, feature = "test-support"))]
-pub mod fakes;
-
 use thiserror::Error;
 
-/// Platform adapter error type.
+pub use log_watcher::FileLogWatcher;
+pub use mem_scan::{extract_best_authz_token, extract_inventory_json_from_slice};
+pub use traits::{
+    DebugStreamSource, GameAuthToken, GameMemoryReader, GameProcessTracker, LogFileWatcher,
+    MemoryReadError, SecretStore,
+};
+
+/// Platform-layer error type.
 #[derive(Debug, Error)]
 pub enum PlatformError {
-    #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
     #[error("ipc error: {0}")]
     Ipc(String),
-    #[error("platform capability unavailable: {0}")]
-    Unavailable(String),
-    #[error("permission denied: {0}")]
-    PermissionDenied(String),
+    #[error("memory read error: {0}")]
+    Memory(#[from] MemoryReadError),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("unsupported on this platform: {0}")]
+    Unsupported(String),
 }

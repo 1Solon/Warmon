@@ -796,23 +796,62 @@ pub fn send_trigger_sync(data_dir: &Path, action: TriggerAction) -> Result<(), A
     Ok(())
 }
 
-/// Output structure for `warmon replay <path>` (extended with `TelemetryReducer` in M2.1).
+/// Output structure for `warmon replay <path>` driven by `warmon_domain::TelemetryReducer`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReplaySummary {
     pub path: String,
     pub lines_read: usize,
     pub events_emitted: usize,
+    pub events: Vec<warmon_domain::GameEvent>,
 }
 
-/// Headlessly replay a log or fixture file before GPUI initialization.
+/// Headlessly replay a `.log` or `.log.gz` file through `TelemetryReducer` before GPUI init.
 pub fn replay_file(path: &Path) -> Result<ReplaySummary, AppError> {
-    let raw = std::fs::read_to_string(path)?;
-    let lines_read = raw.lines().count();
+    use std::io::Read as _;
+    use warmon_domain::{TelemetryInput, TelemetryReducer};
+
+    let bytes = std::fs::read(path)?;
+    let raw = if path.extension().and_then(|e| e.to_str()) == Some("gz")
+        || (bytes.len() >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B)
+    {
+        let mut decoder = flate2::read::GzDecoder::new(bytes.as_slice());
+        let mut out = String::new();
+        decoder.read_to_string(&mut out)?;
+        out
+    } else {
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+
+    let mut reducer = TelemetryReducer::new();
+    let mut events = Vec::new();
+    let mut lines_read = 0usize;
+    let mut virtual_ms: u64 = 1_000;
+
+    for line in raw.split('\n') {
+        lines_read += 1;
+        let clean = line.strip_suffix('\r').unwrap_or(line);
+        let out = reducer.step(TelemetryInput::FileLine {
+            now_ms: virtual_ms,
+            line: clean.to_owned(),
+        });
+        events.extend(out.events);
+        if let Some(deadline) = out.next_deadline_ms {
+            virtual_ms = virtual_ms.max(deadline);
+            events.extend(
+                reducer
+                    .step(TelemetryInput::Tick { now_ms: virtual_ms })
+                    .events,
+            );
+        }
+        virtual_ms += 100;
+    }
+
     let scrubber = PrivacyScrubber::default();
     Ok(ReplaySummary {
         path: scrubber.scrub(&path.to_string_lossy()),
         lines_read,
-        events_emitted: 0,
+        events_emitted: events.len(),
+        events,
     })
 }
 

@@ -41,6 +41,9 @@ gpui = "=0.3.0"
 gpui_platform = "=0.3.0"
 gpui-kit = { git = "https://github.com/longbridge/gpui-kit.git", rev = "eb183b773db46013535c014f7204b028b5730694" }
 
+# OS bindings (unified version across workspace)
+windows = "0.62"
+
 # Error handling & logging
 thiserror = "2"
 anyhow = "1"
@@ -76,6 +79,7 @@ clap = { version = "4", features = ["derive"] }
 
 # Testing & verification
 tempfile = "3"
+insta = { version = "1", features = ["json", "redactions"] }
 proptest = "1"
 
 [workspace.lints.rust]

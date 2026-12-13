@@ -9,6 +9,7 @@ pub mod inventory;
 pub mod market;
 pub mod privacy;
 pub mod runs;
+pub mod telemetry;
 pub mod world;
 
 use serde::{Deserialize, Serialize};
@@ -37,6 +38,12 @@ pub use market::{
 pub use privacy::PrivacyScrubber;
 pub use runs::{
     ArbiRun, ImportBatch, MissionRun, MissionRunItem, NotificationLogEntry, ProfitTakerRun,
+};
+pub use telemetry::{
+    BootstrapContext, GameEvent, GameEventKind, MissionEndKind, ParsedTrade, ParsedTradeItem,
+    ReducerOutput, RivenSessionEvent, RunKind, RunUnavailableReason, TelemetryInput,
+    TelemetryReducer, TelemetrySource, parse_ee_cfg_ui_scale, passes_debug_line_gate,
+    strip_pua_and_mojibake,
 };
 pub use world::{
     ArchonHunt, BaroItemHistoryStats, BaroLiveItem, BaroLiveState, CircuitRotation, DarvoDeal,
