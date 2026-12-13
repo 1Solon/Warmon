@@ -1,0 +1,96 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/warmon-domain",
+    "crates/warmon-storage",
+    "crates/warmon-network",
+    "crates/warmon-ocr",
+    "crates/warmon-platform",
+    "crates/warmon-app",
+    "crates/warmon-ui",
+    "xtask",
+]
+default-members = [
+    "crates/warmon-domain",
+    "crates/warmon-storage",
+    "crates/warmon-network",
+    "crates/warmon-ocr",
+    "crates/warmon-platform",
+    "crates/warmon-app",
+    "crates/warmon-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/warmon-app/warmon"
+
+[workspace.dependencies]
+# Internal workspace crates
+warmon-domain = { path = "crates/warmon-domain" }
+warmon-storage = { path = "crates/warmon-storage" }
+warmon-network = { path = "crates/warmon-network" }
+warmon-ocr = { path = "crates/warmon-ocr" }
+warmon-platform = { path = "crates/warmon-platform" }
+warmon-app = { path = "crates/warmon-app" }
+
+# GPUI UI stack (strictly confined to warmon-ui; enforced by `cargo xtask check-deps`)
+gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
+gpui-kit = { git = "https://github.com/longbridge/gpui-kit.git", rev = "eb183b773db46013535c014f7204b028b5730694" }
+
+# Error handling & logging
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+
+# Serialization & formats
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
+# Async & concurrency
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs", "signal"] }
+async-channel = "2"
+
+# Storage & crypto
+rusqlite = { version = "0.41", features = ["bundled", "backup", "functions"] }
+sha2 = "0.10"
+hex = "0.4"
+
+# Networking
+reqwest = { version = "0.12", default-features = false, features = ["json", "gzip", "brotli", "deflate", "stream", "cookies"] }
+url = "2"
+
+# Utilities
+dirs = "6"
+clap = { version = "4", features = ["derive"] }
+
+# Testing & verification
+tempfile = "3"
+proptest = "1"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+dbg_macro = "deny"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_precision_loss = "allow"
+cast_possible_wrap = "allow"
+too_many_lines = "allow"
+struct_excessive_bools = "allow"
+similar_names = "allow"
+must_use_candidate = "allow"
+return_self_not_must_use = "allow"
+doc_markdown = "allow"

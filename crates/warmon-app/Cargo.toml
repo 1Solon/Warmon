@@ -1,0 +1,29 @@
+[package]
+name = "warmon-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+linux-pipewire = ["warmon-platform/linux-pipewire"]
+
+[dependencies]
+warmon-domain = { workspace = true }
+warmon-storage = { workspace = true }
+warmon-network = { workspace = true }
+warmon-ocr = { workspace = true }
+warmon-platform = { workspace = true }
+tokio = { workspace = true }
+async-channel = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

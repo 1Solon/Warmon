@@ -1,0 +1,42 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    ":semanticCommits"
+  ],
+  "automerge": false,
+  "prConcurrentLimit": 5,
+  "schedule": [
+    "before 6am on Monday"
+  ],
+  "lockFileMaintenance": {
+    "enabled": true
+  },
+  "packageRules": [
+    {
+      "groupName": "GPUI stack",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["gpui", "gpui_platform", "gpui-kit", "gpui-component"]
+    },
+    {
+      "groupName": "Windows crates",
+      "matchManagers": ["cargo"],
+      "matchPackagePatterns": ["^windows($|-)"]
+    },
+    {
+      "groupName": "ONNX Runtime (ort)",
+      "matchManagers": ["cargo"],
+      "matchPackagePatterns": ["^ort($|-)"]
+    },
+    {
+      "groupName": "Rust minor and patch updates",
+      "matchManagers": ["cargo"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "excludePackagePatterns": ["^gpui", "^windows($|-)", "^ort($|-)"]
+    },
+    {
+      "groupName": "GitHub Actions",
+      "matchManagers": ["github-actions"]
+    }
+  ]
+}
