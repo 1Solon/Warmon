@@ -1,5 +1,20 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<img src="assets/icon.svg" width="64" height="64" alt="WarMon">
 
 # WarMon
 
-Created in [T3 Code](https://t3.codes).
+**WarMon** is a standalone, clean-room Rust/GPUI desktop companion for Warframe targeting **Windows** and **Linux**.
+
+## Architecture & Specification
+
+The full architecture, domain language, subsystem specifications, and ordered implementation milestones are locked and ready for execution:
+
+- **[docs/SPEC.md](docs/SPEC.md)** — Master specification index, architectural invariants, asset packaging policy (`xtask`), and prototype salvage map.
+- **[docs/MILESTONES.md](docs/MILESTONES.md)** — Ordered 7-milestone (`M0`–`M6`) implementation plan with PR-sized sub-slices (`Mx.y`) and Windows+Linux parity gates.
+- **[docs/VERIFICATION_CHECKLIST.md](docs/VERIFICATION_CHECKLIST.md)** — Milestone-gated live-game manual verification checklist for Windows and Linux.
+- **[GLOSSARY.md](GLOSSARY.md)** — Canonical ubiquitous language for the WarMon domain.
+- **[docs/adr/](docs/adr/)** — Architecture Decision Records (`ADR-0001` through `ADR-0006`).
+- **[docs/spec/](docs/spec/)** — Detailed subsystem specifications (`01-workspace-architecture.md` through `12-testing-and-verification.md`).
+
+## Status
+
+Specification phase complete (`M0` workspace scaffolding is the next step — see [docs/MILESTONES.md](docs/MILESTONES.md#m0--workspace-scaffold-tooling-ci--asset-pipeline)).
