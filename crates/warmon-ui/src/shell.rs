@@ -11,11 +11,12 @@ use warmon_app::{AppCommand, AppEvent, AppHandle, WikiSearchMode, WikiSearchResu
 
 use crate::components::{InspectorTarget, pill_badge, render_inspector_body, section_card};
 use crate::i18n::{I18n, MsgKey};
-use crate::router::{Route, RouteHistory, SettingsCategory, WorldTab};
+use crate::router::{MarketTab, Route, RouteHistory, SettingsCategory, StatsTab, WorldTab};
 use crate::store::UiStore;
 use crate::theme::WarMonTheme;
 use crate::views::{
-    foundry, inventory, mastery, missions, settings, setup, syndicates, wiki, world,
+    foundry, inventory, market, market_analysis, mastery, missions, rivens, settings, setup, stats,
+    syndicates, wiki, world,
 };
 
 pub struct ShellRoot {
@@ -101,6 +102,11 @@ impl ShellRoot {
         let cfg = store.config.read(cx).snapshot().clone();
         let tel = store.telemetry.read(cx).snapshot().clone();
         let alerts = store.alerts.read(cx).snapshot().clone();
+        let mkt = store.market.read(cx).snapshot().clone();
+        let presence_pill = mkt
+            .presence
+            .as_ref()
+            .map_or_else(|| "WFM: Off".to_owned(), |p| format!("WFM: {:?}", p.status));
 
         let title = if cfg.safe_mode {
             self.i18n.t(MsgKey::AppSafeMode)
@@ -184,6 +190,28 @@ impl ShellRoot {
                             .child(pill_badge(
                                 self.i18n.t(MsgKey::CommandPaletteHint),
                                 theme.palette.muted,
+                                theme.palette.elevated,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("btn-wfm-presence")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.navigate(
+                                    Route::Market {
+                                        tab: MarketTab::Sell,
+                                    },
+                                    cx,
+                                );
+                            }))
+                            .child(pill_badge(
+                                presence_pill,
+                                if mkt.authenticated {
+                                    theme.palette.success
+                                } else {
+                                    theme.palette.muted
+                                },
                                 theme.palette.elevated,
                             )),
                     )
@@ -624,6 +652,106 @@ impl ShellRoot {
             Route::Syndicates => syndicates::render_syndicates_view(&inv_state, theme),
             Route::Missions => {
                 missions::render_missions_view(&runs_state, &cfg_state, theme, &self.i18n)
+            }
+            Route::Rivens => rivens::render_rivens_view(&inv_state, theme),
+            Route::Market { tab } => {
+                let tabs = [
+                    (MarketTab::Browse, "Browse"),
+                    (MarketTab::Sell, "Sell"),
+                    (MarketTab::Buy, "Buy"),
+                    (MarketTab::MyRivens, "My Rivens"),
+                    (MarketTab::Alerts, "Alerts"),
+                ];
+                let mut bar = div().flex().flex_row().gap(px(8.0));
+                for (t, lbl) in tabs {
+                    let active = t == tab;
+                    bar = bar.child(
+                        div()
+                            .id(format!("market-tab-{lbl}"))
+                            .cursor_pointer()
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(if active {
+                                theme.palette.primary.to_gpui_rgb()
+                            } else {
+                                theme.palette.elevated.to_gpui_rgb()
+                            })
+                            .text_color(if active {
+                                theme.palette.background.to_gpui_rgb()
+                            } else {
+                                theme.palette.foreground.to_gpui_rgb()
+                            })
+                            .text_xs()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.navigate(Route::Market { tab: t }, cx);
+                            }))
+                            .child(lbl),
+                    );
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(bar)
+                    .child(market::render_market_view(
+                        tab,
+                        &mkt_state,
+                        &inv_state,
+                        &catalog_state,
+                        &alerts_state,
+                        theme,
+                    ))
+                    .into_any_element()
+            }
+            Route::MarketAnalysis => {
+                market_analysis::render_market_analysis_view(&mkt_state, &inv_state, theme)
+            }
+            Route::Stats { tab } => {
+                let tabs = [
+                    (StatsTab::Tracking, "Tracking"),
+                    (StatsTab::Personal, "Personal"),
+                ];
+                let mut bar = div().flex().flex_row().gap(px(8.0));
+                for (t, lbl) in tabs {
+                    let active = t == tab;
+                    bar = bar.child(
+                        div()
+                            .id(format!("stats-tab-{lbl}"))
+                            .cursor_pointer()
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(if active {
+                                theme.palette.primary.to_gpui_rgb()
+                            } else {
+                                theme.palette.elevated.to_gpui_rgb()
+                            })
+                            .text_color(if active {
+                                theme.palette.background.to_gpui_rgb()
+                            } else {
+                                theme.palette.foreground.to_gpui_rgb()
+                            })
+                            .text_xs()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.navigate(Route::Stats { tab: t }, cx);
+                            }))
+                            .child(lbl),
+                    );
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(bar)
+                    .child(stats::render_stats_view(
+                        tab,
+                        &inv_state,
+                        &mkt_state,
+                        &runs_state,
+                        theme,
+                    ))
+                    .into_any_element()
             }
             other => section_card(theme, format!("{other:?}"))
                 .child(

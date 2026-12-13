@@ -10,9 +10,11 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot, watch};
 use warmon_domain::{
-    AccountBinding, AppConfig, MissionRun, OverlayConfig, PrivacyScrubber, SeedBundle,
-    TriggerAction, WorkspacesConfig, compute_baro_item_history, decode_inventory_payload,
-    diff_inventory_snapshots, offline_world_state,
+    AccountBinding, AppConfig, BulkSellIntent, MarketAlertRule, MissionRun, MyMarketOrder,
+    MyRivenContract, OverlayConfig, PresenceHold, PrivacyScrubber, SeedBundle, TradeOrderMatch,
+    TradeRecord, TriggerAction, WorkspacesConfig, compute_baro_item_history,
+    decode_inventory_payload, diff_inventory_snapshots, match_trade_to_orders, offline_world_state,
+    reconcile_in_flight_intents,
 };
 use warmon_network::{
     CatalogSyncClient, Clock, NetworkHealth, SystemClock, WorldStateClient, parse_wiki_baro_trades,
@@ -107,6 +109,28 @@ pub enum AppCommand {
         location: Option<String>,
         reply: oneshot::Sender<Result<Option<MissionRun>, String>>,
     },
+    SetMarketSession {
+        authenticated: bool,
+        market_slug: Option<String>,
+        presence: Option<PresenceHold>,
+        my_orders: Vec<MyMarketOrder>,
+        my_riven_contracts: Vec<MyRivenContract>,
+    },
+    RecordCompletedTrade {
+        trade: Box<TradeRecord>,
+        reply: oneshot::Sender<Result<Option<TradeOrderMatch>, String>>,
+    },
+    StageBulkSellBatch {
+        batch_id: String,
+        created_at_ms: i64,
+        intents: Vec<BulkSellIntent>,
+        reply: oneshot::Sender<Result<usize, String>>,
+    },
+    ReconcileBulkSellIntents {
+        remote_orders: Vec<MyMarketOrder>,
+        reply: oneshot::Sender<Result<(usize, usize), String>>,
+    },
+    UpsertMarketAlertRule(MarketAlertRule),
     SetWorldPollingActive(bool),
     Shutdown,
 }
@@ -408,7 +432,6 @@ impl AppHandle {
 
         // Core orchestrator loop.
         runtime.spawn(async move {
-            let _keep_alive = (&mkt_tx, &alerts_tx);
             let mut world_poll_refs: usize = 0;
             let mut latest_baseline: Option<warmon_domain::NormalizedInventory> = None;
 
@@ -696,6 +719,101 @@ impl AppHandle {
                             }
                         };
                         let _ = reply.send(res);
+                    }
+                    AppCommand::SetMarketSession {
+                        authenticated,
+                        market_slug,
+                        presence,
+                        my_orders,
+                        my_riven_contracts,
+                    } => {
+                        let mut next = (**mkt_tx.borrow()).clone();
+                        next.authenticated = authenticated;
+                        next.market_slug = market_slug;
+                        next.presence = presence;
+                        next.my_orders = my_orders;
+                        next.my_riven_contracts = my_riven_contracts;
+                        let _ = mkt_tx.send(Arc::new(next));
+                    }
+                    AppCommand::RecordCompletedTrade { trade, reply } => {
+                        let res = if let Err(e) = user_db.insert_trade(&trade) {
+                            Err(e.to_string())
+                        } else {
+                            let orders = mkt_tx.borrow().my_orders.clone();
+                            let rivens = mkt_tx.borrow().my_riven_contracts.clone();
+                            let matched = match_trade_to_orders(
+                                &trade,
+                                &orders,
+                                &rivens,
+                                clock.now_ms() as i64,
+                            );
+                            if let Some(ref m) = matched {
+                                let _ = user_db.record_trade_order_match(m);
+                            }
+                            let mut next = (**mkt_tx.borrow()).clone();
+                            next.trades = user_db.load_trades().unwrap_or(next.trades);
+                            let _ = mkt_tx.send(Arc::new(next));
+                            Ok(matched)
+                        };
+                        let _ = reply.send(res);
+                    }
+                    AppCommand::StageBulkSellBatch {
+                        batch_id,
+                        created_at_ms,
+                        intents,
+                        reply,
+                    } => {
+                        let count = intents.len();
+                        let res = user_db
+                            .create_bulk_sell_batch(&batch_id, created_at_ms, &intents)
+                            .map(|()| {
+                                let mut next = (**mkt_tx.borrow()).clone();
+                                next.incomplete_bulk_intents = user_db
+                                    .load_incomplete_bulk_sell_intents()
+                                    .map_or(next.incomplete_bulk_intents, |v| v.len());
+                                let _ = mkt_tx.send(Arc::new(next));
+                                count
+                            })
+                            .map_err(|e| e.to_string());
+                        let _ = reply.send(res);
+                    }
+                    AppCommand::ReconcileBulkSellIntents {
+                        remote_orders,
+                        reply,
+                    } => {
+                        let now = clock.now_ms() as i64;
+                        let res = user_db
+                            .load_incomplete_bulk_sell_intents()
+                            .map(|mut intents| {
+                                let reconciled =
+                                    reconcile_in_flight_intents(&mut intents, &remote_orders);
+                                for intent in &intents {
+                                    let _ = user_db.update_bulk_sell_intent_state(
+                                        &intent.id,
+                                        intent.state,
+                                        intent.wfm_order_id.as_deref(),
+                                        intent.error_text.as_deref(),
+                                        now,
+                                    );
+                                }
+                                let still_pending = user_db
+                                    .load_incomplete_bulk_sell_intents()
+                                    .map_or(0, |v| v.len());
+                                let mut next = (**mkt_tx.borrow()).clone();
+                                next.my_orders = remote_orders;
+                                next.incomplete_bulk_intents = still_pending;
+                                let _ = mkt_tx.send(Arc::new(next));
+                                (reconciled, still_pending)
+                            })
+                            .map_err(|e| e.to_string());
+                        let _ = reply.send(res);
+                    }
+                    AppCommand::UpsertMarketAlertRule(rule) => {
+                        if user_db.upsert_market_alert_rule(&rule).is_ok() {
+                            let mut next = (**alerts_tx.borrow()).clone();
+                            next.rules = user_db.list_market_alert_rules().unwrap_or(next.rules);
+                            let _ = alerts_tx.send(Arc::new(next));
+                        }
                     }
                     AppCommand::Shutdown => {
                         let _ = user_db.checkpoint_truncate();
@@ -1090,6 +1208,163 @@ mod tests {
         assert_eq!(run.endo_gained, 400);
         assert_eq!(run.items[0].quantity, 3);
         assert_eq!(app.slices().runs.borrow().mission_runs.len(), 1);
+
+        app.dispatch(AppCommand::Shutdown);
+    }
+
+    #[test]
+    fn headless_e2e_trade_match_and_bulk_sell_crash_reconciliation() {
+        use warmon_domain::{
+            MarketSlug, MarketVariant, OrderIntentState, TradeDirection, TradeItemLine,
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let app = AppHandle::boot_headless(&AppBootConfig {
+            data_dir: tmp.path().to_path_buf(),
+            safe_mode: false,
+        })
+        .expect("boot");
+
+        let ash_variant =
+            MarketVariant::new(MarketSlug::new("ash_prime_set").expect("slug"), None, None);
+        let loki_variant =
+            MarketVariant::new(MarketSlug::new("loki_prime_set").expect("slug"), None, None);
+
+        app.dispatch(AppCommand::SetMarketSession {
+            authenticated: true,
+            market_slug: Some("tenno_seller".into()),
+            presence: None,
+            my_orders: vec![MyMarketOrder {
+                order_id: "ord-ash-1".into(),
+                item_id: "item-ash".into(),
+                variant: ash_variant.clone(),
+                order_type: "sell".into(),
+                platinum: 80,
+                quantity: 2,
+                per_trade: Some(1),
+                amber_stars: None,
+                cyan_stars: None,
+                visible: true,
+                synced_at_ms: 1_000,
+            }],
+            my_riven_contracts: Vec::new(),
+        });
+
+        // 1. Completed trade matches the live sell order via 3-stage matcher and persists.
+        let trade = TradeRecord {
+            id: "tr-e2e-1".into(),
+            occurred_at_ms: 2_000,
+            trade_type: "sale".into(),
+            partner_name: Some("BuyerTenno".into()),
+            plat_gained: 80,
+            plat_spent: 0,
+            credits_tax: Some(40_000),
+            source: "live".into(),
+            source_record_id: Some("live-1".into()),
+            import_batch_id: None,
+            log_stamp: None,
+            notes: None,
+            edited_at_ms: None,
+            items: vec![TradeItemLine {
+                direction: TradeDirection::Given,
+                internal_path: None,
+                market_slug: Some(MarketSlug::new("ash_prime_set").expect("slug")),
+                item_name: "Ash Prime Set".into(),
+                quantity: 1,
+                mod_rank: -1,
+                subtype: String::new(),
+            }],
+        };
+        let (tx_t, rx_t) = oneshot::channel();
+        app.dispatch(AppCommand::RecordCompletedTrade {
+            trade: Box::new(trade),
+            reply: tx_t,
+        });
+        let matched = app
+            .tokio_handle()
+            .block_on(rx_t)
+            .expect("recv")
+            .expect("record trade")
+            .expect("stage1 match");
+        assert_eq!(matched.match_stage, "stage1_exact");
+        assert_eq!(matched.wfm_order_id.as_deref(), Some("ord-ash-1"));
+        assert_eq!(app.slices().market.borrow().trades.len(), 1);
+
+        // 2. Crash-safe BulkSellBatch: stage 1 `in_flight` + 1 `pending` intent, then reconcile
+        // against remote WFM orders (confirming the `in_flight` intent already landed remotely).
+        let (tx_b, rx_b) = oneshot::channel();
+        app.dispatch(AppCommand::StageBulkSellBatch {
+            batch_id: "batch-e2e-1".into(),
+            created_at_ms: 3_000,
+            intents: vec![
+                BulkSellIntent {
+                    id: "int-1".into(),
+                    batch_id: "batch-e2e-1".into(),
+                    variant: ash_variant.clone(),
+                    wfm_item_id: "item-ash".into(),
+                    action: "create_sell".into(),
+                    existing_order_id: None,
+                    target_platinum: 80,
+                    target_quantity: 2,
+                    per_trade: Some(1),
+                    visible: true,
+                    state: OrderIntentState::InFlight,
+                    wfm_order_id: None,
+                    error_text: None,
+                    updated_at_ms: 3_000,
+                },
+                BulkSellIntent {
+                    id: "int-2".into(),
+                    batch_id: "batch-e2e-1".into(),
+                    variant: loki_variant,
+                    wfm_item_id: "item-loki".into(),
+                    action: "create_sell".into(),
+                    existing_order_id: None,
+                    target_platinum: 120,
+                    target_quantity: 1,
+                    per_trade: Some(1),
+                    visible: true,
+                    state: OrderIntentState::Pending,
+                    wfm_order_id: None,
+                    error_text: None,
+                    updated_at_ms: 3_000,
+                },
+            ],
+            reply: tx_b,
+        });
+        assert_eq!(
+            app.tokio_handle()
+                .block_on(rx_b)
+                .expect("recv")
+                .expect("stage"),
+            2
+        );
+
+        let (tx_r, rx_r) = oneshot::channel();
+        app.dispatch(AppCommand::ReconcileBulkSellIntents {
+            remote_orders: vec![MyMarketOrder {
+                order_id: "ord-ash-1".into(),
+                item_id: "item-ash".into(),
+                variant: ash_variant,
+                order_type: "sell".into(),
+                platinum: 80,
+                quantity: 2,
+                per_trade: Some(1),
+                amber_stars: None,
+                cyan_stars: None,
+                visible: true,
+                synced_at_ms: 4_000,
+            }],
+            reply: tx_r,
+        });
+        let (reconciled, pending) = app
+            .tokio_handle()
+            .block_on(rx_r)
+            .expect("recv")
+            .expect("reconcile");
+        assert_eq!(reconciled, 1);
+        assert_eq!(pending, 1);
+        assert_eq!(app.slices().market.borrow().incomplete_bulk_intents, 1);
 
         app.dispatch(AppCommand::Shutdown);
     }

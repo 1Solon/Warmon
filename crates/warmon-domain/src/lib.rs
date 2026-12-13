@@ -10,8 +10,10 @@ pub mod inventory_codec;
 pub mod market;
 pub mod privacy;
 pub mod progression;
+pub mod riven;
 pub mod runs;
 pub mod telemetry;
+pub mod trading;
 pub mod world;
 
 use serde::{Deserialize, Serialize};
@@ -48,6 +50,11 @@ pub use progression::{
     compute_relic_completion_prob_dp, daily_syndicate_cap, evaluate_foundry_buildability,
     evaluate_safe_to_sell, plan_syndicate_goals, standing_step_cost,
 };
+pub use riven::{
+    RIVEN_ROLL_MAX_30BIT, RivenGrade, RollTier, classify_roll_tier, compute_riven_endo_dissolve,
+    compute_riven_jaccard, compute_riven_stat_value, decode_riven_roll_factor,
+    encode_riven_roll_factor, grade_riven_30bit, grade_riven_intensity,
+};
 pub use runs::{
     ArbiRun, ImportBatch, MissionRun, MissionRunItem, NotificationLogEntry, ProfitTakerRun,
 };
@@ -56,6 +63,10 @@ pub use telemetry::{
     ReducerOutput, RivenSessionEvent, RunKind, RunUnavailableReason, TelemetryInput,
     TelemetryReducer, TelemetrySource, parse_ee_cfg_ui_scale, passes_debug_line_gate,
     strip_pua_and_mojibake,
+};
+pub use trading::{
+    FifoPnlReport, OpenCostLot, RepriceStrategy, compute_fifo_pnl, compute_reprice_target,
+    effective_daily_trades, match_trade_to_orders, reconcile_in_flight_intents,
 };
 pub use world::{
     ArchonHunt, BaroItemHistoryStats, BaroLiveItem, BaroLiveState, CircuitRotation, DarvoDeal,

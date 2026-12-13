@@ -4,6 +4,8 @@
 pub mod catalog_sync;
 pub mod icon_cache;
 pub mod warframe_api;
+pub mod wfm_client;
+pub mod wfm_socket;
 pub mod world_state;
 
 use serde::{Deserialize, Serialize};
@@ -21,6 +23,12 @@ pub use icon_cache::{
 pub use warframe_api::{
     InventoryPollFailure, MAX_INVENTORY_HTTP_BYTES, MAX_PROFILE_HTTP_BYTES,
     PROFILE_MIN_INTERVAL_MS, WarframeApiClient, WarframeApiEndpoints, inventory_poll_backoff_ms,
+};
+pub use wfm_client::{RequestPriority, TokenRotationHook, WFM_BASE_URL, WfmAuthSession, WfmClient};
+pub use wfm_socket::{
+    WFM_WS_MAX_AUTH_STRIKES, WFM_WS_MAX_PAYLOAD, WFM_WS_PING_INTERVAL_SECS,
+    WFM_WS_STABLE_AUTH_RESET_SECS, WFM_WS_URL, WfmSocketBackoff, WfmSocketEvent,
+    encode_auth_signin_cmd, encode_status_set_cmd, parse_wfm_socket_frame, run_wfm_socket_once,
 };
 pub use world_state::{
     WorldStateClient, WorldStateEndpoints, extract_active_baro_visit, parse_de_date_ms,
@@ -363,6 +371,326 @@ mod tests {
         assert_eq!(icon.ext, "png");
         assert!(icon.path.exists());
         let _ = std::fs::remove_dir_all(&tmp);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn wfm_client_single_flight_jwt_rotation_429_fast_fail_turnstile_and_quirks() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomOrd};
+        use warmon_domain::{MarketSlug, MarketVariant};
+
+        let hit_count = Arc::new(AtomicUsize::new(0));
+        let hit_count_srv = Arc::clone(&hit_count);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&hit_count_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+                    let (status, extra_hdrs, ct, body) = if path
+                        .starts_with("/v2/orders/item/ash_prime_set/top")
+                    {
+                        hits.fetch_add(1, AtomOrd::SeqCst);
+                        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                        (
+                            200,
+                            "Authorization: JWT rotated-jwt-42\r\n",
+                            "application/json",
+                            r#"{"data":{"sell":[{"id":"o1","platinum":75,"quantity":2,"perTrade":1,"user":{"slug":"alice","status":"ingame"}}],"buy":[]}}"#.to_owned(),
+                        )
+                    } else if path == "/v1/items/ash_prime_set/statistics" {
+                        (
+                            200,
+                            "",
+                            "application/json",
+                            r#"{"payload":{"statistics_closed":{"90days":[
+                                {"datetime":"2026-01-01T00:00:00Z","volume":20,"median":70.0,"wa_price":71.0},
+                                {"datetime":"2026-01-02T00:00:00Z","volume":25,"median":72.0,"wa_price":72.5},
+                                {"datetime":"2026-01-03T00:00:00Z","volume":1,"median":9999.0,"wa_price":9999.0}
+                            ]}}}"#.to_owned(),
+                        )
+                    } else if path.starts_with("/v1/auctions/search") {
+                        hits.fetch_add(1, AtomOrd::SeqCst);
+                        (
+                            200,
+                            "",
+                            "application/json",
+                            r#"{"payload":{"auctions":[]}}"#.to_owned(),
+                        )
+                    } else if path == "/v1/auctions/create" {
+                        // Verify explicit `buyout_price: null` in request body.
+                        assert!(
+                            req.contains("\"buyout_price\":null"),
+                            "must serialize null buyout_price: {req}"
+                        );
+                        (
+                            200,
+                            "",
+                            "application/json",
+                            r#"{"payload":{"auction":{"id":"a1"}}}"#.to_owned(),
+                        )
+                    } else if path.starts_with("/v2/orders/item/cf_item/top") {
+                        (
+                            403,
+                            "cf-mitigated: challenge\r\n",
+                            "text/html",
+                            "<html>challenge</html>".to_owned(),
+                        )
+                    } else if path.starts_with("/v2/orders/item/rate_limit/top") {
+                        (
+                            429,
+                            "Retry-After: 45\r\n",
+                            "application/json",
+                            "{}".to_owned(),
+                        )
+                    } else {
+                        (404, "", "text/plain", "not found".to_owned())
+                    };
+                    let header = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: {ct}\r\n{extra_hdrs}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(body.as_bytes()).await;
+                });
+            }
+        });
+
+        let rotated_tokens = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let rot_clone = Arc::clone(&rotated_tokens);
+        let clock = Arc::new(FakeClock::new(100_000));
+        let client = WfmClient::new(
+            format!("http://{addr}"),
+            clock.clone(),
+            Some(Arc::new(move |tok| {
+                rot_clone.lock().expect("lock").push(tok);
+            })),
+        )
+        .expect("wfm client");
+        client
+            .set_session(Some(WfmAuthSession {
+                jwt: "initial-jwt".into(),
+                market_slug: "tenno".into(),
+                device_id: "dev1".into(),
+            }))
+            .await;
+
+        let ash = MarketVariant::new(MarketSlug::new("ash_prime_set").expect("slug"), None, None);
+        // Single-flight coalescing: two concurrent calls hit server only once + trigger JWT rotation.
+        let (r1, r2) = tokio::join!(
+            client.fetch_top_orders(&ash, RequestPriority::P1VisibleViewport),
+            client.fetch_top_orders(&ash, RequestPriority::P1VisibleViewport),
+        );
+        assert_eq!(r1.expect("r1").live_min_sell, Some(75));
+        assert_eq!(r2.expect("r2").live_min_sell, Some(75));
+        assert_eq!(
+            hit_count.load(AtomOrd::SeqCst),
+            1,
+            "single-flight must coalesce"
+        );
+        assert_eq!(
+            client.current_jwt().await.as_deref(),
+            Some("rotated-jwt-42")
+        );
+        assert_eq!(
+            rotated_tokens.lock().expect("lock").as_slice(),
+            ["rotated-jwt-42"]
+        );
+
+        // 10x-median outlier rejection on /v1/items/{slug}/statistics.
+        let stats = client.fetch_item_statistics(&ash).await.expect("stats");
+        assert_eq!(stats.len(), 2, "9999p fake-close outlier must be rejected");
+
+        // Explicit `buyout_price: null` on open-bid Riven auction creation.
+        let _ = client
+            .create_riven_contract("torid", 500, None, false)
+            .await
+            .expect("create riven");
+
+        // Riven 10-minute cache avoids second HTTP call.
+        clock.advance(2_000);
+        hit_count.store(0, AtomOrd::SeqCst);
+        let pos = vec!["critical_chance".to_owned()];
+        let _ = client
+            .search_riven_auctions("torid", &pos, Some("zoom"), "price_asc")
+            .await
+            .expect("riven 1");
+        let _ = client
+            .search_riven_auctions("torid", &pos, Some("zoom"), "price_asc")
+            .await
+            .expect("riven 2 cached");
+        assert_eq!(
+            hit_count.load(AtomOrd::SeqCst),
+            1,
+            "riven cache must serve second call"
+        );
+
+        // Cloudflare Turnstile detection.
+        clock.advance(2_000);
+        let cf_item = MarketVariant::new(MarketSlug::new("cf_item").expect("slug"), None, None);
+        assert!(matches!(
+            client
+                .fetch_top_orders(&cf_item, RequestPriority::P0OverlayOrMutation)
+                .await,
+            Err(NetworkError::CloudflareChallenge)
+        ));
+
+        // Global 429 gate + P0 fast-fail when Retry-After > 10s.
+        clock.advance(2_000);
+        let rl_item = MarketVariant::new(MarketSlug::new("rate_limit").expect("slug"), None, None);
+        assert!(matches!(
+            client
+                .fetch_top_orders(&rl_item, RequestPriority::P0OverlayOrMutation)
+                .await,
+            Err(NetworkError::RateLimited {
+                retry_after_ms: 45_000
+            })
+        ));
+        // Subsequent P0 call immediately fast-fails from the global 429 gate without waiting!
+        assert!(matches!(
+            client
+                .fetch_top_orders(&ash, RequestPriority::P0OverlayOrMutation)
+                .await,
+            Err(NetworkError::RateLimited { .. })
+        ));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn wfm_socket_negotiates_subprotocol_presence_hold_and_three_strike_auth() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        use warmon_domain::WfmStatus;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
+        let addr = listener.local_addr().expect("addr");
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let ws = tokio_tungstenite::accept_hdr_async(
+                stream,
+                |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                 mut resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                    assert_eq!(
+                        req.headers().get("sec-websocket-protocol").and_then(|v| v.to_str().ok()),
+                        Some("wfm")
+                    );
+                    assert_eq!(
+                        req.headers().get("origin").and_then(|v| v.to_str().ok()),
+                        Some("https://warframe.market")
+                    );
+                    resp.headers_mut().insert(
+                        "Sec-WebSocket-Protocol",
+                        tokio_tungstenite::tungstenite::http::HeaderValue::from_static("wfm"),
+                    );
+                    Ok(resp)
+                },
+            )
+            .await
+            .expect("handshake");
+
+            let (mut write, mut read) = ws.split();
+            // 1. Expect auth signIn.
+            let first = read.next().await.expect("msg").expect("ok");
+            assert!(
+                first
+                    .to_text()
+                    .expect("text")
+                    .contains("@wfm|cmd/auth/signIn")
+            );
+            write
+                .send(Message::Text(
+                    r#"{"route":"@wfm|cmd/auth/signIn:ok"}"#.into(),
+                ))
+                .await
+                .expect("send ok");
+
+            // 2. Expect Presence Hold status/set command.
+            let second = read.next().await.expect("msg2").expect("ok");
+            assert!(
+                second
+                    .to_text()
+                    .expect("text")
+                    .contains("@wfm|cmd/status/set")
+            );
+            write
+                .send(Message::Text(
+                    r#"{"route":"@wfm|cmd/status/set:ok","payload":{"status":"ingame","statusUntil":999999}}"#
+                        .into(),
+                ))
+                .await
+                .expect("send status");
+            write
+                .send(Message::Text(
+                    r#"{"route":"@wfm|event/messages/new","payload":{"sender":"BuyerTenno","message":"wtb ash"}}"#
+                        .into(),
+                ))
+                .await
+                .expect("send dm");
+            let _ = write.close().await;
+        });
+
+        let (out_tx, out_rx) = tokio::sync::mpsc::channel(8);
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel(16);
+        out_tx
+            .send(encode_status_set_cmd(WfmStatus::Ingame, Some(3600)))
+            .await
+            .expect("send cmd");
+
+        let mut backoff = WfmSocketBackoff::default();
+        run_wfm_socket_once(
+            &format!("ws://{addr}/socket"),
+            "jwt-123",
+            out_rx,
+            ev_tx,
+            &mut backoff,
+        )
+        .await
+        .expect("ws session");
+
+        let mut events = Vec::new();
+        while let Ok(ev) = ev_rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(events.contains(&WfmSocketEvent::Connected));
+        assert!(events.contains(&WfmSocketEvent::AuthSucceeded));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            WfmSocketEvent::PresenceUpdated(p) if p.status == WfmStatus::Ingame && p.expires_at_ms == Some(999_999)
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            WfmSocketEvent::DirectMessage { sender, .. } if sender == "BuyerTenno"
+        )));
+
+        // Verify backoff reset ONLY after 60s stable auth + 3-strike auth hard-stop.
+        let mut b = WfmSocketBackoff::default();
+        assert_eq!(b.next_delay_secs(), 1);
+        assert_eq!(b.next_delay_secs(), 2);
+        b.record_stable_session(30);
+        assert_eq!(b.next_delay_secs(), 4, "must NOT reset under 60s");
+        b.record_stable_session(60);
+        assert_eq!(b.next_delay_secs(), 1, "must reset at >= 60s");
+        assert!(!b.record_auth_error());
+        assert!(!b.record_auth_error());
+        assert!(
+            b.record_auth_error(),
+            "3rd consecutive auth error must hard-stop"
+        );
+
         server.abort();
     }
 }
