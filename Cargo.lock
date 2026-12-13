@@ -8909,6 +8909,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "toml 0.8.23",
+ "tracing",
  "tracing-subscriber",
  "warmon-app",
  "warmon-domain",

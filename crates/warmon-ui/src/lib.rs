@@ -33,8 +33,24 @@ pub fn run_gui(app_handle: Arc<AppHandle>) {
 
         let bounds = Bounds::centered(None, size(px(1200.0), px(780.0)), cx);
         let handle = Arc::clone(&app_handle);
+        let shutdown_handle = Arc::clone(&app_handle);
 
-        drop(cx.open_window(
+        cx.on_window_closed(move |cx, _window_id| {
+            if cx.windows().is_empty() {
+                let close_to_tray = cx
+                    .try_global::<UiStore>()
+                    .is_some_and(|s| s.config.read(cx).snapshot().config.close_to_tray);
+                if !close_to_tray {
+                    shutdown_handle.dispatch(warmon_app::AppCommand::Shutdown);
+                    cx.quit();
+                }
+            }
+        })
+        .detach();
+
+        // In `gpui 0.3.0`, `App::open_window` returns an async `Task` whose drop cancels
+        // window creation; always await it inside a detached foreground task.
+        let open_task = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
@@ -43,7 +59,16 @@ pub fn run_gui(app_handle: Arc<AppHandle>) {
                 window.set_window_title("WarMon");
                 cx.new(|cx| ShellRoot::new(handle, cx))
             },
-        ));
-        cx.activate(true);
+        );
+        cx.spawn(async move |cx| match open_task.await {
+            Ok(_) => {
+                cx.update(|cx| cx.activate(true));
+            }
+            Err(err) => {
+                tracing::error!(?err, "failed to open WarMon main window");
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
     });
 }
