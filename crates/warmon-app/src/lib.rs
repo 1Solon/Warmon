@@ -104,6 +104,19 @@ pub enum AppEvent {
     Toast { title: String, body: String },
 }
 
+/// Coalesced per-slice snapshot update bridged from `warmon-app` (Tokio) to `warmon-ui` (`smol`).
+#[derive(Debug, Clone)]
+pub enum SliceUpdate {
+    Inventory(Arc<InventoryState>),
+    Market(Arc<MarketState>),
+    World(Arc<WorldState>),
+    Telemetry(Arc<TelemetryState>),
+    Runs(Arc<RunsState>),
+    Catalog(Arc<CatalogState>),
+    Alerts(Arc<AlertsState>),
+    Config(Arc<ConfigState>),
+}
+
 /// All 8 per-domain `tokio::sync::watch` receivers exposed on `AppHandle` (`ADR-0006`).
 #[derive(Clone)]
 pub struct SliceWatches {
@@ -593,7 +606,24 @@ impl AppHandle {
         self.slices.clone()
     }
 
-    /// Primitive 2b: Subscribe to lightweight legacy status snapshot.
+    /// Primitive 2b: Bridge all 8 `tokio::sync::watch` slice streams into a single runtime-agnostic
+    /// `async_channel::Receiver<SliceUpdate>` so `warmon-ui` stays 100% Tokio-free (`ADR-0001`).
+    pub fn subscribe_slice_updates(&self) -> async_channel::Receiver<SliceUpdate> {
+        let (tx, rx) = async_channel::bounded::<SliceUpdate>(128);
+        let s = self.slices.clone();
+        let rt = self.runtime.handle();
+        spawn_watch_bridge(rt, s.inventory, tx.clone(), SliceUpdate::Inventory);
+        spawn_watch_bridge(rt, s.market, tx.clone(), SliceUpdate::Market);
+        spawn_watch_bridge(rt, s.world, tx.clone(), SliceUpdate::World);
+        spawn_watch_bridge(rt, s.telemetry, tx.clone(), SliceUpdate::Telemetry);
+        spawn_watch_bridge(rt, s.runs, tx.clone(), SliceUpdate::Runs);
+        spawn_watch_bridge(rt, s.catalog, tx.clone(), SliceUpdate::Catalog);
+        spawn_watch_bridge(rt, s.alerts, tx.clone(), SliceUpdate::Alerts);
+        spawn_watch_bridge(rt, s.config, tx, SliceUpdate::Config);
+        rx
+    }
+
+    /// Primitive 2c: Subscribe to lightweight legacy status snapshot.
     pub fn status_watch(&self) -> watch::Receiver<Arc<AppStatusSnapshot>> {
         self.status_rx.clone()
     }
@@ -607,6 +637,22 @@ impl AppHandle {
     pub fn tokio_handle(&self) -> &tokio::runtime::Handle {
         self.runtime.handle()
     }
+}
+
+fn spawn_watch_bridge<T: Send + Sync + 'static>(
+    rt: &tokio::runtime::Handle,
+    mut rx: watch::Receiver<Arc<T>>,
+    tx: async_channel::Sender<SliceUpdate>,
+    wrap: fn(Arc<T>) -> SliceUpdate,
+) {
+    rt.spawn(async move {
+        while rx.changed().await.is_ok() {
+            let snap = rx.borrow_and_update().clone();
+            if tx.send(wrap(snap)).await.is_err() {
+                break;
+            }
+        }
+    });
 }
 
 fn hydrate_initial_seed(

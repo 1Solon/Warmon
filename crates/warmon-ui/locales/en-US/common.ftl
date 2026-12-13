@@ -1,0 +1,19 @@
+# WarMon common UI strings (en-US)
+app-name = WarMon
+app-safe-mode = WarMon — Safe Mode
+action-refresh = Refresh
+action-save = Save
+action-cancel = Cancel
+action-close = Close
+action-back = Back
+action-next = Next
+action-finish = Finish
+action-reset-defaults = Reset Defaults
+action-search-placeholder = Search...
+command-palette-hint = Command Palette (Ctrl+K)
+status-online = Online
+status-offline = Offline
+status-ready = Ready
+count-plat = { $amount }p
+count-ducats = { $amount } Ducats
+count-items = { $count } items
