@@ -2,14 +2,48 @@
 //!
 //! This crate has zero IO, zero async, zero OS, and zero GPU dependencies.
 
+pub mod catalog;
+pub mod config;
 pub mod identifiers;
+pub mod inventory;
+pub mod market;
 pub mod privacy;
+pub mod runs;
+pub mod world;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use catalog::{
+    ArbiScheduleEntry, BaroVisit, BaroVisitItem, CatalogItem, CatalogRecipe, CatalogRelic,
+    DropSource, GameDataLocale, RecipeIngredient, RelicRefinement, RelicReward, RelicTier,
+    RivenAttributeMeta, RivenGoodRoll, RivenWeaponMeta, SeedBundle, WfmCatalogItem, WfmSetPart,
+};
+pub use config::{
+    AnchorCorner, AppConfig, ContentDensity, HotkeyConfig, LandingRoutePref, NotificationsConfig,
+    OverlayAnchor, OverlayConfig, OverlayRole, OverlayRoleConfig, PopoutWindowSpec, SoundMode,
+    SourceRoutePref, WebhookTargetMeta, WorkspaceLayout, WorkspacesConfig,
+};
 pub use identifiers::{InternalPath, MarketSlug, MarketVariant};
+pub use inventory::{
+    AccountBinding, CurrencyBalances, InventoryHolding, InventorySource, MasteryXpRecord,
+    NormalizedInventory, OwnedRiven, PendingRecipe, SyndicateStanding, decode_mongo_oid_ms,
+};
+pub use market::{
+    BulkSellIntent, DailyWealthSnapshot, MarketAlertHit, MarketAlertRule, MyMarketOrder,
+    MyRivenContract, OrderIntentState, PresenceHold, PriceHistoryDay, PriceSnapshot,
+    TradeDirection, TradeItemLine, TradeOrderMatch, TradeRecord, WfmOrderSummary, WfmStatus,
+};
 pub use privacy::PrivacyScrubber;
+pub use runs::{
+    ArbiRun, ImportBatch, MissionRun, MissionRunItem, NotificationLogEntry, ProfitTakerRun,
+};
+pub use world::{
+    ArchonHunt, BaroItemHistoryStats, BaroLiveItem, BaroLiveState, CircuitRotation, DarvoDeal,
+    Invasion, NightwaveAct, NightwaveState, PlanetaryCycle, ResurgenceState, SortieInfo,
+    SyndicateBounty, VendorWeaponOffering, VoidFissure, WorldStateSnapshot,
+    compute_baro_item_history, offline_world_state,
+};
 
 /// Domain-level error type.
 #[derive(Debug, Error)]

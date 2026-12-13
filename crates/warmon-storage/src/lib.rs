@@ -1,7 +1,15 @@
 //! Dual-SQLite (`user.db` + `cache.db`) storage, atomic TOML configs, and disk caches.
 
+pub mod cache_db;
+pub mod toml_config;
+pub mod user_db;
+
 use std::path::{Path, PathBuf};
 use thiserror::Error;
+
+pub use cache_db::{CACHE_SCHEMA_VERSION, CacheDb, CatalogSearchHit, DropSearchHit, SyncMeta};
+pub use toml_config::{load_toml_or_default, save_toml_atomic};
+pub use user_db::{CURRENT_USER_SCHEMA_VERSION, UserDb};
 
 /// Storage-layer error type.
 #[derive(Debug, Error)]
@@ -103,6 +111,10 @@ impl DataPaths {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use warmon_domain::{
+        AppConfig, ImportBatch, MarketSlug, MarketVariant, OverlayConfig, PriceHistoryDay,
+        SeedBundle, TradeDirection, TradeItemLine, TradeRecord, WorkspacesConfig,
+    };
 
     #[test]
     fn data_paths_creates_standard_layout() {
@@ -113,5 +125,181 @@ mod tests {
         assert!(paths.icon_cache_dir().is_dir());
         assert!(paths.runs_arbi_dir().is_dir());
         assert!(paths.runs_pt_dir().is_dir());
+    }
+
+    #[test]
+    fn atomic_toml_configs_round_trip_and_recover_from_corruption() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = DataPaths::new(tmp.path());
+
+        let cfg = AppConfig {
+            ui_scale: 1.25,
+            setup_completed: true,
+            ..Default::default()
+        };
+        save_toml_atomic(&paths.config_toml(), &cfg).expect("save config");
+        let (loaded, err): (AppConfig, _) =
+            load_toml_or_default(&paths.config_toml()).expect("load config");
+        assert!(err.is_none());
+        assert_eq!(loaded.ui_scale, 1.25);
+        assert!(loaded.setup_completed);
+
+        let ov = OverlayConfig::default();
+        save_toml_atomic(&paths.overlay_toml(), &ov).expect("save overlay");
+        let (loaded_ov, err): (OverlayConfig, _) =
+            load_toml_or_default(&paths.overlay_toml()).expect("load overlay");
+        assert!(err.is_none());
+        assert_eq!(loaded_ov.roles.len(), 6);
+
+        let ws = WorkspacesConfig::default();
+        save_toml_atomic(&paths.workspaces_toml(), &ws).expect("save workspaces");
+        let (loaded_ws, err): (WorkspacesConfig, _) =
+            load_toml_or_default(&paths.workspaces_toml()).expect("load workspaces");
+        assert!(err.is_none());
+        assert_eq!(loaded_ws.active_workspace, "Default");
+
+        // Corrupt TOML falls back cleanly without crashing and creates `.toml.corrupt` backup.
+        std::fs::write(paths.config_toml(), "not = [valid toml").expect("write corrupt");
+        let (fallback, warn): (AppConfig, _) =
+            load_toml_or_default(&paths.config_toml()).expect("fallback");
+        assert!(warn.is_some());
+        assert!(!fallback.setup_completed);
+        assert!(paths.config_toml().with_extension("toml.corrupt").exists());
+    }
+
+    #[test]
+    fn dual_sqlite_hydrates_synthetic_seed_runs_fts5_and_survives_cache_wipe() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = DataPaths::new(tmp.path());
+        paths.ensure_dirs().expect("dirs");
+
+        let user_db = UserDb::open(paths.user_db()).expect("open user.db");
+        assert_eq!(
+            user_db.schema_version().expect("ver"),
+            CURRENT_USER_SCHEMA_VERSION
+        );
+
+        let cache_db = CacheDb::open(paths.cache_db()).expect("open cache.db");
+        assert!(cache_db.was_rebuilt());
+
+        let seed_raw = include_str!("../../../tests/fixtures/seed/synthetic_seed.json");
+        let bundle: SeedBundle = serde_json::from_str(seed_raw).expect("parse synthetic seed");
+        cache_db
+            .hydrate_seed_bundle(&bundle)
+            .expect("hydrate cache.db");
+        user_db
+            .upsert_baro_visits(&bundle.baro_visits)
+            .expect("seed baro visits into user.db");
+
+        // Dual-locale FTS5 search on catalog_search_fts and drops_search_fts.
+        let hits = cache_db.search_catalog("Ash Prime", 20).expect("fts items");
+        assert!(hits.iter().any(|h| h.name_en == "Ash Prime"));
+        let drop_hits = cache_db
+            .search_drops("Serration", Some("Enemy"), 20)
+            .expect("fts drops");
+        assert_eq!(drop_hits.len(), 1);
+        assert_eq!(drop_hits[0].location, "Grineer Scorpion");
+
+        // Locally accrued >90d price history lives in user.db.
+        let variant =
+            MarketVariant::new(MarketSlug::new("ash_prime_set").expect("slug"), None, None);
+        user_db
+            .upsert_price_history_days(&[PriceHistoryDay {
+                variant: variant.clone(),
+                day_utc: "2024-01-01".into(),
+                volume: 42,
+                min_price: Some(90.0),
+                max_price: Some(120.0),
+                open_price: Some(100.0),
+                closed_price: Some(110.0),
+                avg_price: Some(105.0),
+                wa_price: Some(106.0),
+                median: Some(105.0),
+                donch_top: Some(120.0),
+                donch_bot: Some(90.0),
+            }])
+            .expect("upsert history");
+
+        // Corrupt cache.db -> automatic wipe-and-rebuild without losing user.db Baro or >90d history!
+        drop(cache_db);
+        std::fs::write(paths.cache_db(), b"corrupt sqlite bytes!").expect("corrupt cache");
+        let rebuilt = CacheDb::open(paths.cache_db()).expect("self-heal cache.db");
+        assert!(rebuilt.was_rebuilt());
+        assert_eq!(user_db.load_baro_visits().expect("baro").len(), 2);
+        assert_eq!(
+            user_db.load_price_history(&variant).expect("history").len(),
+            1
+        );
+    }
+
+    #[test]
+    fn import_batch_rollback_preserves_user_edited_trades() {
+        let user_db = UserDb::open_in_memory().expect("mem user.db");
+        user_db
+            .insert_import_batch(&ImportBatch {
+                id: "batch-1".into(),
+                kind: "gdpr".into(),
+                source_filename: "trades.csv".into(),
+                imported_at_ms: 1_000,
+                inserted_count: 2,
+                skipped_count: 0,
+                rolled_back_at_ms: None,
+            })
+            .expect("insert batch");
+
+        for (id, src_id) in [("t1", "s1"), ("t2", "s2")] {
+            user_db
+                .insert_trade(&TradeRecord {
+                    id: id.into(),
+                    occurred_at_ms: 2_000,
+                    trade_type: "sale".into(),
+                    partner_name: Some("TennoA".into()),
+                    plat_gained: 50,
+                    plat_spent: 0,
+                    credits_tax: Some(2_000),
+                    source: "gdpr".into(),
+                    source_record_id: Some(src_id.into()),
+                    import_batch_id: Some("batch-1".into()),
+                    log_stamp: None,
+                    notes: None,
+                    edited_at_ms: None,
+                    items: vec![TradeItemLine {
+                        direction: TradeDirection::Given,
+                        internal_path: None,
+                        market_slug: Some(MarketSlug::new("ash_prime_set").expect("slug")),
+                        item_name: "Ash Prime Set".into(),
+                        quantity: 1,
+                        mod_rank: -1,
+                        subtype: String::new(),
+                    }],
+                })
+                .expect("insert trade");
+        }
+
+        // User edits t1 -> must be preserved on rollback while untouched t2 is deleted.
+        user_db
+            .update_trade_notes_and_edit_stamp("t1", Some("kept note"), 3_000)
+            .expect("edit t1");
+        let (deleted, preserved) = user_db
+            .rollback_import_batch("batch-1", 4_000)
+            .expect("rollback");
+        assert_eq!(deleted, 1);
+        assert_eq!(preserved, 1);
+        let remaining = user_db.load_trades().expect("trades");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "t1");
+    }
+
+    #[test]
+    fn icon_cache_lru_evicts_oldest_past_budget() {
+        let cache = CacheDb::open_in_memory().expect("mem cache");
+        let ev1 = cache
+            .record_icon_and_evict("k1", "h1", "png", 60, 100, 100)
+            .expect("rec1");
+        assert_eq!(ev1.len(), 0);
+        let ev2 = cache
+            .record_icon_and_evict("k2", "h2", "png", 60, 200, 100)
+            .expect("rec2");
+        assert_eq!(ev2, vec![("h1".to_owned(), "png".to_owned())]);
     }
 }
