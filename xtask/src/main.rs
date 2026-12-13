@@ -1,5 +1,13 @@
 //! WarMon developer & CI automation (`cargo xtask <command>`).
 
+mod assets;
+mod canary;
+mod check;
+mod seed;
+
+use std::path::PathBuf;
+
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 #[derive(Debug, Parser)]
@@ -28,6 +36,9 @@ enum XtaskCommand {
         /// Fail hard if any staged asset is missing or fails SHA-256 verification.
         #[arg(long)]
         verify_only: bool,
+        /// Use the offline synthetic seed fixture when building `seed-baseline.zst`.
+        #[arg(long)]
+        synthetic: bool,
     },
     /// Run the real-ORT (+ Windows WinRT) golden OCR accuracy & latency suite.
     TestOcr,
@@ -35,29 +46,40 @@ enum XtaskCommand {
     CheckUpstreamSchemas,
 }
 
-fn main() {
+pub(crate) fn workspace_root() -> PathBuf {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    manifest_dir
+        .parent()
+        .map_or_else(|| PathBuf::from("."), PathBuf::from)
+}
+
+fn main() -> Result<()> {
     let cli = XtaskCli::parse();
+    let root = workspace_root();
     match cli.command {
-        XtaskCommand::Check => {
-            println!("xtask check stub — completed in M0.2");
+        XtaskCommand::Check => check::run_check(&root),
+        XtaskCommand::CheckDeps => check::run_check_deps(&root),
+        XtaskCommand::FetchOcrAssets => assets::fetch_ocr_assets(&root),
+        XtaskCommand::BuildSeed { synthetic } => seed::build_seed(&root, synthetic),
+        XtaskCommand::StageAssets {
+            verify_only,
+            synthetic,
+        } => {
+            if verify_only {
+                assets::verify_ocr_assets(&root)?;
+                seed::verify_seed(&root)?;
+                println!("[xtask] All staged OCR and seed assets passed SHA-256 verification.");
+                Ok(())
+            } else {
+                assets::fetch_ocr_assets(&root)?;
+                seed::build_seed(&root, synthetic)?;
+                assets::verify_ocr_assets(&root)?;
+                seed::verify_seed(&root)?;
+                println!("[xtask] Staged and verified all OCR and seed assets.");
+                Ok(())
+            }
         }
-        XtaskCommand::CheckDeps => {
-            println!("xtask check-deps stub — completed in M0.2");
-        }
-        XtaskCommand::FetchOcrAssets => {
-            println!("xtask fetch-ocr-assets stub — completed in M0.2");
-        }
-        XtaskCommand::BuildSeed { .. } => {
-            println!("xtask build-seed stub — completed in M0.2");
-        }
-        XtaskCommand::StageAssets { .. } => {
-            println!("xtask stage-assets stub — completed in M0.2");
-        }
-        XtaskCommand::TestOcr => {
-            println!("xtask test-ocr stub — completed in M0.2");
-        }
-        XtaskCommand::CheckUpstreamSchemas => {
-            println!("xtask check-upstream-schemas stub — completed in M0.2");
-        }
+        XtaskCommand::TestOcr => assets::run_test_ocr(&root),
+        XtaskCommand::CheckUpstreamSchemas => canary::check_upstream_schemas(),
     }
 }

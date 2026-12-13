@@ -1,0 +1,422 @@
+{
+  "schema_version": 1,
+  "generated_at_ms": 1735689600000,
+  "kind": "synthetic",
+  "catalog_items": [
+    {
+      "internal_path": "/Lotus/Powersuits/Ash/AshPrime",
+      "category": "Warframe",
+      "name_en": "Ash Prime",
+      "localized_names": { "en": "Ash Prime", "fr": "Ash Prime", "de": "Ash Prime" },
+      "mastery_req": 0,
+      "tradable": false,
+      "vaulted": true,
+      "ducats": null,
+      "max_rank": 30,
+      "texture_path": "/Lotus/Interface/Icons/StoreIcons/Warframes/AshPrime.png",
+      "extra": { "health": 455, "shield": 365, "armor": 185, "energy": 150, "sprint_speed": 1.2, "is_prime": true }
+    },
+    {
+      "internal_path": "/Lotus/Types/Recipes/WarframeRecipes/AshPrimeBlueprint",
+      "category": "PrimePart",
+      "name_en": "Ash Prime Blueprint",
+      "localized_names": { "en": "Ash Prime Blueprint" },
+      "mastery_req": 0,
+      "tradable": true,
+      "vaulted": true,
+      "ducats": 45,
+      "max_rank": null,
+      "texture_path": "/Lotus/Interface/Icons/StoreIcons/Warframes/AshPrime.png",
+      "extra": { "part_type": "Blueprint" }
+    },
+    {
+      "internal_path": "/Lotus/Types/Recipes/WarframeRecipes/AshPrimeChassisBlueprint",
+      "category": "PrimePart",
+      "name_en": "Ash Prime Chassis Blueprint",
+      "localized_names": { "en": "Ash Prime Chassis Blueprint" },
+      "mastery_req": 0,
+      "tradable": true,
+      "vaulted": true,
+      "ducats": 15,
+      "max_rank": null,
+      "texture_path": "/Lotus/Interface/Icons/StoreIcons/Warframes/AshPrime.png",
+      "extra": { "part_type": "Chassis" }
+    },
+    {
+      "internal_path": "/Lotus/Types/Recipes/WarframeRecipes/AshPrimeHelmetBlueprint",
+      "category": "PrimePart",
+      "name_en": "Ash Prime Neuroptics Blueprint",
+      "localized_names": { "en": "Ash Prime Neuroptics Blueprint" },
+      "mastery_req": 0,
+      "tradable": true,
+      "vaulted": true,
+      "ducats": 45,
+      "max_rank": null,
+      "texture_path": "/Lotus/Interface/Icons/StoreIcons/Warframes/AshPrime.png",
+      "extra": { "part_type": "Neuroptics" }
+    },
+    {
+      "internal_path": "/Lotus/Types/Recipes/WarframeRecipes/AshPrimeSystemsBlueprint",
+      "category": "PrimePart",
+      "name_en": "Ash Prime Systems Blueprint",
+      "localized_names": { "en": "Ash Prime Systems Blueprint" },
+      "mastery_req": 0,
+      "tradable": true,
+      "vaulted": true,
+      "ducats": 100,
+      "max_rank": null,
+      "texture_path": "/Lotus/Interface/Icons/StoreIcons/Warframes/AshPrime.png",
+      "extra": { "part_type": "Systems" }
+    },
+    {
+      "internal_path": "/Lotus/Powersuits/Excalibur/Excalibur",
+      "category": "Warframe",
+      "name_en": "Excalibur",
+      "localized_names": { "en": "Excalibur" },
+      "mastery_req": 0,
+      "tradable": false,
+      "vaulted": false,
+      "ducats": null,
+      "max_rank": 30,
+      "texture_path": "/Lotus/Interface/Icons/StoreIcons/Warframes/Excalibur.png",
+      "extra": { "is_base_warframe": true, "helminth_ability": "Radial Blind" }
+    },
+    {
+      "internal_path": "/Lotus/Weapons/Tenno/Rifle/PrimeBraton/PrimeBraton",
+      "category": "Primary",
+      "name_en": "Braton Prime",
+      "localized_names": { "en": "Braton Prime" },
+      "mastery_req": 8,
+      "tradable": false,
+      "vaulted": false,
+      "ducats": null,
+      "max_rank": 30,
+      "texture_path": "/Lotus/Interface/Icons/StoreIcons/Weapons/PrimaryWeapons/PrimeBraton.png",
+      "extra": { "disposition": 1.35, "is_prime": true, "has_incarnon": true }
+    },
+    {
+      "internal_path": "/Lotus/Types/Recipes/Weapons/PrimeBratonBlueprint",
+      "category": "PrimePart",
+      "name_en": "Braton Prime Blueprint",
+      "localized_names": { "en": "Braton Prime Blueprint" },
+      "mastery_req": 8,
+      "tradable": true,
+      "vaulted": false,
+      "ducats": 25,
+      "max_rank": null,
+      "texture_path": null,
+      "extra": { "part_type": "Blueprint" }
+    },
+    {
+      "internal_path": "/Lotus/Types/Recipes/Weapons/WeaponParts/PrimeBratonBarrel",
+      "category": "PrimePart",
+      "name_en": "Braton Prime Barrel",
+      "localized_names": { "en": "Braton Prime Barrel" },
+      "mastery_req": 8,
+      "tradable": true,
+      "vaulted": false,
+      "ducats": 15,
+      "max_rank": null,
+      "texture_path": null,
+      "extra": { "part_type": "Barrel" }
+    },
+    {
+      "internal_path": "/Lotus/Types/Recipes/Weapons/WeaponParts/PrimeBratonReceiver",
+      "category": "PrimePart",
+      "name_en": "Braton Prime Receiver",
+      "localized_names": { "en": "Braton Prime Receiver" },
+      "mastery_req": 8,
+      "tradable": true,
+      "vaulted": false,
+      "ducats": 45,
+      "max_rank": null,
+      "texture_path": null,
+      "extra": { "part_type": "Receiver" }
+    },
+    {
+      "internal_path": "/Lotus/Types/Recipes/Weapons/WeaponParts/PrimeBratonStock",
+      "category": "PrimePart",
+      "name_en": "Braton Prime Stock",
+      "localized_names": { "en": "Braton Prime Stock" },
+      "mastery_req": 8,
+      "tradable": true,
+      "vaulted": false,
+      "ducats": 15,
+      "max_rank": null,
+      "texture_path": null,
+      "extra": { "part_type": "Stock" }
+    },
+    {
+      "internal_path": "/Lotus/Types/Recipes/Components/FormaBlueprint",
+      "category": "Misc",
+      "name_en": "Forma Blueprint",
+      "localized_names": { "en": "Forma Blueprint" },
+      "mastery_req": 0,
+      "tradable": false,
+      "vaulted": false,
+      "ducats": 0,
+      "max_rank": null,
+      "texture_path": null,
+      "extra": {}
+    },
+    {
+      "internal_path": "/Lotus/Types/Items/MiscItems/OrokinCell",
+      "category": "Resource",
+      "name_en": "Orokin Cell",
+      "localized_names": { "en": "Orokin Cell" },
+      "mastery_req": 0,
+      "tradable": false,
+      "vaulted": false,
+      "ducats": null,
+      "max_rank": null,
+      "texture_path": null,
+      "extra": {}
+    },
+    {
+      "internal_path": "/Lotus/Types/Items/MiscItems/AlloyPlate",
+      "category": "Resource",
+      "name_en": "Alloy Plate",
+      "localized_names": { "en": "Alloy Plate" },
+      "mastery_req": 0,
+      "tradable": false,
+      "vaulted": false,
+      "ducats": null,
+      "max_rank": null,
+      "texture_path": null,
+      "extra": {}
+    },
+    {
+      "internal_path": "/Lotus/Upgrades/Mods/Rifle/WeaponDamageAmountMod",
+      "category": "Mod",
+      "name_en": "Serration",
+      "localized_names": { "en": "Serration" },
+      "mastery_req": 0,
+      "tradable": true,
+      "vaulted": false,
+      "ducats": null,
+      "max_rank": 10,
+      "texture_path": null,
+      "extra": { "polarity": "AP_ATTACK", "rarity": "Uncommon" }
+    },
+    {
+      "internal_path": "/Lotus/Upgrades/CosmeticEnhancers/Utility/GainingEnergyOnEnergyPickup",
+      "category": "Arcane",
+      "name_en": "Arcane Energize",
+      "localized_names": { "en": "Arcane Energize" },
+      "mastery_req": 0,
+      "tradable": true,
+      "vaulted": false,
+      "ducats": null,
+      "max_rank": 5,
+      "texture_path": null,
+      "extra": { "rarity": "Legendary" }
+    },
+    {
+      "internal_path": "/Lotus/Types/Game/Projections/T1VoidProjectionAshPrime",
+      "category": "Relic",
+      "name_en": "Lith A1 Relic",
+      "localized_names": { "en": "Lith A1 Relic" },
+      "mastery_req": 0,
+      "tradable": true,
+      "vaulted": true,
+      "ducats": null,
+      "max_rank": null,
+      "texture_path": null,
+      "extra": { "tier": "Lith", "code": "A1" }
+    },
+    {
+      "internal_path": "/Lotus/Types/Game/Projections/T2VoidProjectionBratonPrime",
+      "category": "Relic",
+      "name_en": "Meso B1 Relic",
+      "localized_names": { "en": "Meso B1 Relic" },
+      "mastery_req": 0,
+      "tradable": true,
+      "vaulted": false,
+      "ducats": null,
+      "max_rank": null,
+      "texture_path": null,
+      "extra": { "tier": "Meso", "code": "B1" }
+    },
+    {
+      "internal_path": "/Lotus/Types/Game/Projections/T5VoidProjectionRequiemI",
+      "category": "Relic",
+      "name_en": "Requiem I Relic",
+      "localized_names": { "en": "Requiem I Relic" },
+      "mastery_req": 0,
+      "tradable": true,
+      "vaulted": false,
+      "ducats": null,
+      "max_rank": null,
+      "texture_path": null,
+      "extra": { "tier": "Requiem", "code": "I" }
+    },
+    {
+      "internal_path": "/Lotus/Upgrades/Mods/Rifle/Expert/WeaponCritDamageModExpert",
+      "category": "Mod",
+      "name_en": "Primed Target Cracker",
+      "localized_names": { "en": "Primed Target Cracker" },
+      "mastery_req": 0,
+      "tradable": true,
+      "vaulted": false,
+      "ducats": null,
+      "max_rank": 10,
+      "texture_path": null,
+      "extra": { "rarity": "Legendary", "baro_item": true }
+    }
+  ],
+  "catalog_recipes": [
+    {
+      "recipe_path": "/Lotus/Types/Recipes/WarframeRecipes/AshPrimeBlueprint",
+      "result_path": "/Lotus/Powersuits/Ash/AshPrime",
+      "result_count": 1,
+      "build_time_sec": 259200,
+      "build_price": 25000,
+      "ingredients": [
+        { "ingredient_path": "/Lotus/Types/Recipes/WarframeRecipes/AshPrimeChassisBlueprint", "count": 1 },
+        { "ingredient_path": "/Lotus/Types/Recipes/WarframeRecipes/AshPrimeHelmetBlueprint", "count": 1 },
+        { "ingredient_path": "/Lotus/Types/Recipes/WarframeRecipes/AshPrimeSystemsBlueprint", "count": 1 },
+        { "ingredient_path": "/Lotus/Types/Items/MiscItems/OrokinCell", "count": 3 }
+      ]
+    },
+    {
+      "recipe_path": "/Lotus/Types/Recipes/Weapons/PrimeBratonBlueprint",
+      "result_path": "/Lotus/Weapons/Tenno/Rifle/PrimeBraton/PrimeBraton",
+      "result_count": 1,
+      "build_time_sec": 43200,
+      "build_price": 15000,
+      "ingredients": [
+        { "ingredient_path": "/Lotus/Types/Recipes/Weapons/WeaponParts/PrimeBratonBarrel", "count": 1 },
+        { "ingredient_path": "/Lotus/Types/Recipes/Weapons/WeaponParts/PrimeBratonReceiver", "count": 1 },
+        { "ingredient_path": "/Lotus/Types/Recipes/Weapons/WeaponParts/PrimeBratonStock", "count": 1 },
+        { "ingredient_path": "/Lotus/Types/Items/MiscItems/OrokinCell", "count": 10 }
+      ]
+    }
+  ],
+  "catalog_relics": [
+    {
+      "relic_path": "/Lotus/Types/Game/Projections/T1VoidProjectionAshPrime",
+      "tier": "Lith",
+      "code": "A1",
+      "name_en": "Lith A1 Relic",
+      "market_slug": "lith_a1_relic",
+      "vaulted": true,
+      "rewards": [
+        { "reward_name": "Ash Prime Chassis Blueprint", "reward_internal_path": "/Lotus/Types/Recipes/WarframeRecipes/AshPrimeChassisBlueprint", "reward_market_slug": "ash_prime_chassis_blueprint", "rarity": "Common", "chance_intact": 0.2533, "ducats": 15 },
+        { "reward_name": "Braton Prime Barrel", "reward_internal_path": "/Lotus/Types/Recipes/Weapons/WeaponParts/PrimeBratonBarrel", "reward_market_slug": "braton_prime_barrel", "rarity": "Common", "chance_intact": 0.2533, "ducats": 15 },
+        { "reward_name": "Forma Blueprint", "reward_internal_path": "/Lotus/Types/Recipes/Components/FormaBlueprint", "reward_market_slug": null, "rarity": "Common", "chance_intact": 0.2533, "ducats": 0 },
+        { "reward_name": "Ash Prime Blueprint", "reward_internal_path": "/Lotus/Types/Recipes/WarframeRecipes/AshPrimeBlueprint", "reward_market_slug": "ash_prime_blueprint", "rarity": "Uncommon", "chance_intact": 0.11, "ducats": 45 },
+        { "reward_name": "Ash Prime Neuroptics Blueprint", "reward_internal_path": "/Lotus/Types/Recipes/WarframeRecipes/AshPrimeHelmetBlueprint", "reward_market_slug": "ash_prime_neuroptics_blueprint", "rarity": "Uncommon", "chance_intact": 0.11, "ducats": 45 },
+        { "reward_name": "Ash Prime Systems Blueprint", "reward_internal_path": "/Lotus/Types/Recipes/WarframeRecipes/AshPrimeSystemsBlueprint", "reward_market_slug": "ash_prime_systems_blueprint", "rarity": "Rare", "chance_intact": 0.02, "ducats": 100 }
+      ]
+    },
+    {
+      "relic_path": "/Lotus/Types/Game/Projections/T2VoidProjectionBratonPrime",
+      "tier": "Meso",
+      "code": "B1",
+      "name_en": "Meso B1 Relic",
+      "market_slug": "meso_b1_relic",
+      "vaulted": false,
+      "rewards": [
+        { "reward_name": "Braton Prime Stock", "reward_internal_path": "/Lotus/Types/Recipes/Weapons/WeaponParts/PrimeBratonStock", "reward_market_slug": "braton_prime_stock", "rarity": "Common", "chance_intact": 0.2533, "ducats": 15 },
+        { "reward_name": "Braton Prime Barrel", "reward_internal_path": "/Lotus/Types/Recipes/Weapons/WeaponParts/PrimeBratonBarrel", "reward_market_slug": "braton_prime_barrel", "rarity": "Common", "chance_intact": 0.2533, "ducats": 15 },
+        { "reward_name": "Forma Blueprint", "reward_internal_path": "/Lotus/Types/Recipes/Components/FormaBlueprint", "reward_market_slug": null, "rarity": "Common", "chance_intact": 0.2533, "ducats": 0 },
+        { "reward_name": "Braton Prime Blueprint", "reward_internal_path": "/Lotus/Types/Recipes/Weapons/PrimeBratonBlueprint", "reward_market_slug": "braton_prime_blueprint", "rarity": "Uncommon", "chance_intact": 0.11, "ducats": 25 },
+        { "reward_name": "Braton Prime Receiver", "reward_internal_path": "/Lotus/Types/Recipes/Weapons/WeaponParts/PrimeBratonReceiver", "reward_market_slug": "braton_prime_receiver", "rarity": "Uncommon", "chance_intact": 0.11, "ducats": 45 },
+        { "reward_name": "Ash Prime Systems Blueprint", "reward_internal_path": "/Lotus/Types/Recipes/WarframeRecipes/AshPrimeSystemsBlueprint", "reward_market_slug": "ash_prime_systems_blueprint", "rarity": "Rare", "chance_intact": 0.02, "ducats": 100 }
+      ]
+    },
+    {
+      "relic_path": "/Lotus/Types/Game/Projections/T5VoidProjectionRequiemI",
+      "tier": "Requiem",
+      "code": "I",
+      "name_en": "Requiem I Relic",
+      "market_slug": "requiem_i_relic",
+      "vaulted": false,
+      "rewards": [
+        { "reward_name": "Amber Ayatan Star", "reward_internal_path": null, "reward_market_slug": "amber_ayatan_star", "rarity": "Common", "chance_intact": 0.2533, "ducats": null },
+        { "reward_name": "1200 Kuva", "reward_internal_path": null, "reward_market_slug": null, "rarity": "Common", "chance_intact": 0.2533, "ducats": null },
+        { "reward_name": "Riven Sliver", "reward_internal_path": null, "reward_market_slug": null, "rarity": "Common", "chance_intact": 0.2533, "ducats": null },
+        { "reward_name": "Lohk", "reward_internal_path": null, "reward_market_slug": "lohk", "rarity": "Uncommon", "chance_intact": 0.11, "ducats": null },
+        { "reward_name": "Xata", "reward_internal_path": null, "reward_market_slug": "xata", "rarity": "Uncommon", "chance_intact": 0.11, "ducats": null },
+        { "reward_name": "Exilus Weapon Adapter Blueprint", "reward_internal_path": null, "reward_market_slug": null, "rarity": "Rare", "chance_intact": 0.02, "ducats": null }
+      ]
+    }
+  ],
+  "catalog_drops": [
+    { "item_name": "Meso B1 Relic", "internal_path": "/Lotus/Types/Game/Projections/T2VoidProjectionBratonPrime", "source_kind": "Mission", "location": "Void/Ukko (Capture)", "rotation": null, "rarity": "Uncommon", "chance": 0.125 },
+    { "item_name": "Serration", "internal_path": "/Lotus/Upgrades/Mods/Rifle/WeaponDamageAmountMod", "source_kind": "Enemy", "location": "Grineer Scorpion", "rotation": null, "rarity": "Uncommon", "chance": 0.025 },
+    { "item_name": "Orokin Cell", "internal_path": "/Lotus/Types/Items/MiscItems/OrokinCell", "source_kind": "Mission", "location": "Saturn/Helene (Defense)", "rotation": "A", "rarity": "Common", "chance": 0.15 },
+    { "item_name": "Arcane Energize", "internal_path": "/Lotus/Upgrades/CosmeticEnhancers/Utility/GainingEnergyOnEnergyPickup", "source_kind": "Enemy", "location": "Eidolon Hydrolyst", "rotation": null, "rarity": "Rare", "chance": 0.05 }
+  ],
+  "catalog_riven_weapons": [
+    { "slug": "braton", "internal_path": "/Lotus/Weapons/Tenno/Rifle/Braton", "weapon_group": "primary", "riven_type": "rifle", "disposition": 1.35, "extra": { "variants": ["Braton", "MK1-Braton", "Braton Vandal", "Braton Prime"] } },
+    { "slug": "soma", "internal_path": "/Lotus/Weapons/Tenno/Rifle/Soma", "weapon_group": "primary", "riven_type": "rifle", "disposition": 1.15, "extra": { "variants": ["Soma", "Soma Prime"] } },
+    { "slug": "torid", "internal_path": "/Lotus/Weapons/ClanTech/Bio/Torid", "weapon_group": "primary", "riven_type": "rifle", "disposition": 1.3, "extra": { "variants": ["Torid"] } }
+  ],
+  "catalog_riven_attributes": [
+    { "url_name": "critical_chance", "effect": "Critical Chance", "positive_only": false, "negative_only": false, "exclusive_to": null, "extra": { "unit": "%", "tag": "WeaponCritChanceMod", "base_value": 1.5 } },
+    { "url_name": "critical_damage", "effect": "Critical Damage", "positive_only": false, "negative_only": false, "exclusive_to": null, "extra": { "unit": "%", "tag": "WeaponCritDamageMod", "base_value": 1.2 } },
+    { "url_name": "multishot", "effect": "Multishot", "positive_only": false, "negative_only": false, "exclusive_to": ["rifle", "shotgun", "pistol", "kitgun", "archgun"], "extra": { "unit": "%", "tag": "WeaponFireIterationsMod", "base_value": 0.9 } },
+    { "url_name": "base_damage_/_melee_damage", "effect": "Damage", "positive_only": false, "negative_only": false, "exclusive_to": null, "extra": { "unit": "%", "tag": "WeaponDamageAmountMod", "base_value": 1.65 } },
+    { "url_name": "heat_damage", "effect": "Heat", "positive_only": true, "negative_only": false, "exclusive_to": null, "extra": { "unit": "%", "tag": "WeaponFireDamageMod", "base_value": 0.9 } },
+    { "url_name": "zoom", "effect": "Zoom", "positive_only": false, "negative_only": false, "exclusive_to": ["rifle", "shotgun", "pistol", "kitgun", "archgun"], "extra": { "unit": "%", "tag": "WeaponZoomMod", "base_value": 0.6 } }
+  ],
+  "catalog_riven_good_rolls": [
+    { "weapon_key": "torid", "mandatory": ["critical_chance", "critical_damage"], "optional": ["multishot", "base_damage_/_melee_damage", "heat_damage"], "accepted_bad": ["zoom"], "updated_at_ms": 1735689600000 },
+    { "weapon_key": "braton", "mandatory": ["critical_chance", "critical_damage"], "optional": ["multishot", "base_damage_/_melee_damage"], "accepted_bad": ["zoom"], "updated_at_ms": 1735689600000 }
+  ],
+  "arbi_schedule": [
+    { "epoch_sec": 1735689600, "node_id": "SolNode181" },
+    { "epoch_sec": 1735693200, "node_id": "SolNode42" },
+    { "epoch_sec": 1735696800, "node_id": "SolNode706" }
+  ],
+  "wfm_items": [
+    { "item_id": "wfm_ash_prime_set", "slug": "ash_prime_set", "internal_path": "/Lotus/Powersuits/Ash/AshPrime", "tags": ["warframe", "prime", "set"], "ducats": 205, "trading_tax": 8000, "tradable": true, "set_root": true, "max_rank": null, "subtypes": [] },
+    { "item_id": "wfm_ash_prime_bp", "slug": "ash_prime_blueprint", "internal_path": "/Lotus/Types/Recipes/WarframeRecipes/AshPrimeBlueprint", "tags": ["warframe", "prime", "blueprint"], "ducats": 45, "trading_tax": 2000, "tradable": true, "set_root": false, "max_rank": null, "subtypes": [] },
+    { "item_id": "wfm_ash_prime_chassis", "slug": "ash_prime_chassis_blueprint", "internal_path": "/Lotus/Types/Recipes/WarframeRecipes/AshPrimeChassisBlueprint", "tags": ["warframe", "prime", "blueprint"], "ducats": 15, "trading_tax": 2000, "tradable": true, "set_root": false, "max_rank": null, "subtypes": [] },
+    { "item_id": "wfm_ash_prime_neuro", "slug": "ash_prime_neuroptics_blueprint", "internal_path": "/Lotus/Types/Recipes/WarframeRecipes/AshPrimeHelmetBlueprint", "tags": ["warframe", "prime", "blueprint"], "ducats": 45, "trading_tax": 2000, "tradable": true, "set_root": false, "max_rank": null, "subtypes": [] },
+    { "item_id": "wfm_ash_prime_systems", "slug": "ash_prime_systems_blueprint", "internal_path": "/Lotus/Types/Recipes/WarframeRecipes/AshPrimeSystemsBlueprint", "tags": ["warframe", "prime", "blueprint"], "ducats": 100, "trading_tax": 2000, "tradable": true, "set_root": false, "max_rank": null, "subtypes": [] },
+    { "item_id": "wfm_braton_prime_set", "slug": "braton_prime_set", "internal_path": "/Lotus/Weapons/Tenno/Rifle/PrimeBraton/PrimeBraton", "tags": ["weapon", "prime", "set"], "ducats": 100, "trading_tax": 4000, "tradable": true, "set_root": true, "max_rank": null, "subtypes": [] },
+    { "item_id": "wfm_braton_prime_bp", "slug": "braton_prime_blueprint", "internal_path": "/Lotus/Types/Recipes/Weapons/PrimeBratonBlueprint", "tags": ["weapon", "prime", "blueprint"], "ducats": 25, "trading_tax": 2000, "tradable": true, "set_root": false, "max_rank": null, "subtypes": [] },
+    { "item_id": "wfm_braton_prime_barrel", "slug": "braton_prime_barrel", "internal_path": "/Lotus/Types/Recipes/Weapons/WeaponParts/PrimeBratonBarrel", "tags": ["weapon", "prime", "component"], "ducats": 15, "trading_tax": 2000, "tradable": true, "set_root": false, "max_rank": null, "subtypes": [] },
+    { "item_id": "wfm_braton_prime_receiver", "slug": "braton_prime_receiver", "internal_path": "/Lotus/Types/Recipes/Weapons/WeaponParts/PrimeBratonReceiver", "tags": ["weapon", "prime", "component"], "ducats": 45, "trading_tax": 2000, "tradable": true, "set_root": false, "max_rank": null, "subtypes": [] },
+    { "item_id": "wfm_braton_prime_stock", "slug": "braton_prime_stock", "internal_path": "/Lotus/Types/Recipes/Weapons/WeaponParts/PrimeBratonStock", "tags": ["weapon", "prime", "component"], "ducats": 15, "trading_tax": 2000, "tradable": true, "set_root": false, "max_rank": null, "subtypes": [] },
+    { "item_id": "wfm_serration", "slug": "serration", "internal_path": "/Lotus/Upgrades/Mods/Rifle/WeaponDamageAmountMod", "tags": ["mod", "rifle"], "ducats": null, "trading_tax": 4000, "tradable": true, "set_root": false, "max_rank": 10, "subtypes": [] },
+    { "item_id": "wfm_arcane_energize", "slug": "arcane_energize", "internal_path": "/Lotus/Upgrades/CosmeticEnhancers/Utility/GainingEnergyOnEnergyPickup", "tags": ["arcane_enhancement"], "ducats": null, "trading_tax": 100000, "tradable": true, "set_root": false, "max_rank": 5, "subtypes": [] },
+    { "item_id": "wfm_lith_a1", "slug": "lith_a1_relic", "internal_path": "/Lotus/Types/Game/Projections/T1VoidProjectionAshPrime", "tags": ["relic"], "ducats": null, "trading_tax": 2000, "tradable": true, "set_root": false, "max_rank": null, "subtypes": ["intact", "exceptional", "flawless", "radiant"] },
+    { "item_id": "wfm_meso_b1", "slug": "meso_b1_relic", "internal_path": "/Lotus/Types/Game/Projections/T2VoidProjectionBratonPrime", "tags": ["relic"], "ducats": null, "trading_tax": 2000, "tradable": true, "set_root": false, "max_rank": null, "subtypes": ["intact", "exceptional", "flawless", "radiant"] },
+    { "item_id": "wfm_primed_target_cracker", "slug": "primed_target_cracker", "internal_path": "/Lotus/Upgrades/Mods/Rifle/Expert/WeaponCritDamageModExpert", "tags": ["mod", "legendary"], "ducats": null, "trading_tax": 1000000, "tradable": true, "set_root": false, "max_rank": 10, "subtypes": [] }
+  ],
+  "wfm_item_sets": [
+    { "set_slug": "ash_prime_set", "part_slug": "ash_prime_blueprint", "quantity_in_set": 1 },
+    { "set_slug": "ash_prime_set", "part_slug": "ash_prime_chassis_blueprint", "quantity_in_set": 1 },
+    { "set_slug": "ash_prime_set", "part_slug": "ash_prime_neuroptics_blueprint", "quantity_in_set": 1 },
+    { "set_slug": "ash_prime_set", "part_slug": "ash_prime_systems_blueprint", "quantity_in_set": 1 },
+    { "set_slug": "braton_prime_set", "part_slug": "braton_prime_blueprint", "quantity_in_set": 1 },
+    { "set_slug": "braton_prime_set", "part_slug": "braton_prime_barrel", "quantity_in_set": 1 },
+    { "set_slug": "braton_prime_set", "part_slug": "braton_prime_receiver", "quantity_in_set": 1 },
+    { "set_slug": "braton_prime_set", "part_slug": "braton_prime_stock", "quantity_in_set": 1 }
+  ],
+  "baro_visits": [
+    {
+      "visit_id": "baro-2025-11-14",
+      "arrived_at_ms": 1763125200000,
+      "departed_at_ms": 1763298000000,
+      "relay_location": "Kronia Relay (Saturn)",
+      "source": "seed",
+      "items": [
+        { "internal_path": "/Lotus/Upgrades/Mods/Rifle/Expert/WeaponCritDamageModExpert", "item_name": "Primed Target Cracker", "ducats": 400, "credits": 150000 }
+      ]
+    },
+    {
+      "visit_id": "baro-2025-11-28",
+      "arrived_at_ms": 1764334800000,
+      "departed_at_ms": 1764507600000,
+      "relay_location": "Larunda Relay (Mercury)",
+      "source": "seed",
+      "items": [
+        { "internal_path": "/Lotus/Upgrades/Mods/Rifle/Expert/WeaponCritDamageModExpert", "item_name": "Primed Target Cracker", "ducats": 400, "credits": 150000 }
+      ]
+    }
+  ]
+}

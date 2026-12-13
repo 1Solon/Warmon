@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  headless-check:
+    name: Headless Check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+      - name: Run cargo xtask check
+        run: cargo xtask check
+
+  ui-check:
+    name: UI Check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux GUI dev dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq pkg-config libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libvulkan-dev libasound2-dev libpipewire-0.3-dev libclang-dev
+      - name: Clippy warmon-ui
+        run: cargo clippy -p warmon-ui --all-targets -- -D warnings
+      - name: Verify linux-pipewire optionality (--no-default-features)
+        if: runner.os == 'Linux'
+        run: cargo check -p warmon-ui --no-default-features
+      - name: Test warmon-ui (pure unit & non-GPU gpui::test)
+        run: cargo test -p warmon-ui --lib
+
+  ocr-golden:
+    name: OCR Golden (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Cache OCR assets
+        uses: actions/cache@v4
+        with:
+          path: .cache/ocr-assets
+          key: ocr-assets-${{ runner.os }}-v1.24.3-ppocrv4
+      - name: Fetch and verify OCR assets
+        run: cargo xtask fetch-ocr-assets
+      - name: Run OCR golden verification
+        run: cargo xtask test-ocr
