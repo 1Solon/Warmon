@@ -207,62 +207,72 @@ fn normalize_inventory_value(val: &Value) -> NormalizedInventory {
                     .and_then(Value::as_i64)
                     .map(|v| v as i32);
 
-                // Extract Rivens separately if `UpgradeFingerprint` is present on an Upgrade.
+                // Extract Rivens separately ONLY when the upgrade is an actual Riven Mod
+                // (Warframe puts all leveled regular mods in `Upgrades` with `{"lvl":N}`!).
                 if field == "Upgrades"
                     && let Some(fp) = item.get("UpgradeFingerprint").and_then(Value::as_str)
                 {
-                    let seed_u64_text = serde_json::from_str::<Value>(fp)
-                        .ok()
-                        .and_then(|v| v.get("seed").cloned())
-                        .map(|s| s.to_string().trim_matches('"').to_owned());
                     let fp_val = serde_json::from_str::<Value>(fp).ok();
-                    let compat = fp_val
-                        .as_ref()
-                        .and_then(|v| v.get("compat").and_then(Value::as_str))
-                        .map(InternalPath::normalize_lossy);
-                    let rerolls = fp_val
-                        .as_ref()
-                        .and_then(|v| v.get("rerolls").and_then(Value::as_i64))
-                        .unwrap_or(0) as i32;
-                    let mod_rank = fp_val
-                        .as_ref()
-                        .and_then(|v| v.get("lvl").and_then(Value::as_i64))
-                        .unwrap_or(0) as i32;
-                    let is_veiled = fp_val
-                        .as_ref()
-                        .is_some_and(|v| v.get("challenge").is_some());
-                    rivens.push(OwnedRiven {
-                        item_oid: oid.clone(),
-                        internal_path: path.clone(),
-                        compat_path: compat,
-                        weapon_slug: None,
-                        polarity: fp_val
+                    let is_riven = path.as_str().contains("/Randomized/")
+                        || path.as_str().contains("Riven")
+                        || fp_val.as_ref().is_some_and(|v| {
+                            v.get("compat").is_some()
+                                || v.get("buffs").is_some()
+                                || v.get("challenge").is_some()
+                        });
+                    if is_riven {
+                        let seed_u64_text = fp_val
                             .as_ref()
-                            .and_then(|v| v.get("pol").and_then(Value::as_str))
-                            .map(ToOwned::to_owned),
-                        mastery_req: fp_val
+                            .and_then(|v| v.get("seed").cloned())
+                            .map(|s| s.to_string().trim_matches('"').to_owned());
+                        let compat = fp_val
                             .as_ref()
-                            .and_then(|v| v.get("lvlReq").and_then(Value::as_i64))
-                            .map(|v| v as i32),
-                        rerolls,
-                        mod_rank,
-                        is_veiled,
-                        challenge_json: fp_val
+                            .and_then(|v| v.get("compat").and_then(Value::as_str))
+                            .map(InternalPath::normalize_lossy);
+                        let rerolls = fp_val
                             .as_ref()
-                            .and_then(|v| v.get("challenge"))
-                            .map(Value::to_string),
-                        fingerprint_raw: Some(fp.to_owned()),
-                        buffs_json: fp_val
+                            .and_then(|v| v.get("rerolls").and_then(Value::as_i64))
+                            .unwrap_or(0) as i32;
+                        let mod_rank = fp_val
                             .as_ref()
-                            .and_then(|v| v.get("buffs"))
-                            .map(Value::to_string),
-                        curse_json: fp_val
+                            .and_then(|v| v.get("lvl").and_then(Value::as_i64))
+                            .unwrap_or(0) as i32;
+                        let is_veiled = fp_val
                             .as_ref()
-                            .and_then(|v| v.get("curses"))
-                            .map(Value::to_string),
-                        seed_u64_text,
-                        extra: Value::Null,
-                    });
+                            .is_some_and(|v| v.get("challenge").is_some());
+                        rivens.push(OwnedRiven {
+                            item_oid: oid.clone(),
+                            internal_path: path.clone(),
+                            compat_path: compat,
+                            weapon_slug: None,
+                            polarity: fp_val
+                                .as_ref()
+                                .and_then(|v| v.get("pol").and_then(Value::as_str))
+                                .map(ToOwned::to_owned),
+                            mastery_req: fp_val
+                                .as_ref()
+                                .and_then(|v| v.get("lvlReq").and_then(Value::as_i64))
+                                .map(|v| v as i32),
+                            rerolls,
+                            mod_rank,
+                            is_veiled,
+                            challenge_json: fp_val
+                                .as_ref()
+                                .and_then(|v| v.get("challenge"))
+                                .map(Value::to_string),
+                            fingerprint_raw: Some(fp.to_owned()),
+                            buffs_json: fp_val
+                                .as_ref()
+                                .and_then(|v| v.get("buffs"))
+                                .map(Value::to_string),
+                            curse_json: fp_val
+                                .as_ref()
+                                .and_then(|v| v.get("curses"))
+                                .map(Value::to_string),
+                            seed_u64_text,
+                            extra: Value::Null,
+                        });
+                    }
                 }
 
                 let mod_rank = item
@@ -337,7 +347,7 @@ fn normalize_inventory_value(val: &Value) -> NormalizedInventory {
                 .collect()
         });
 
-    // Mastery XP.
+    // Mastery XP (Warframes/Companions/Archwings/Mechs require 900k affinity for Rank 30; weapons 450k).
     let mastery_xp = val
         .get("XPInfo")
         .and_then(Value::as_array)
@@ -346,10 +356,16 @@ fn normalize_inventory_value(val: &Value) -> NormalizedInventory {
                 .filter_map(|x| {
                     let raw = x.get("ItemType").and_then(Value::as_str)?;
                     let xp = x.get("XP").and_then(Value::as_i64).unwrap_or(0);
+                    let path = InternalPath::normalize_lossy(raw);
+                    let req = if is_6k_mastery_path(path.as_str()) {
+                        900_000
+                    } else {
+                        450_000
+                    };
                     Some(MasteryXpRecord {
-                        internal_path: InternalPath::normalize_lossy(raw),
+                        internal_path: path,
                         xp,
-                        mastered: xp >= 450_000,
+                        mastered: xp >= req,
                         helminth_subsumed: false,
                         gilded: false,
                     })
@@ -385,6 +401,18 @@ fn normalize_inventory_value(val: &Value) -> NormalizedInventory {
         mastery_xp,
         currencies,
     }
+}
+
+fn is_6k_mastery_path(path: &str) -> bool {
+    path.contains("/Powersuits/")
+        || path.contains("/Sentinels/SentinelPowersuits/")
+        || path.contains("/KubrowPet/")
+        || path.contains("/CatbrowPet/")
+        || path.contains("/MoaPet/")
+        || path.contains("/ZanukaPet/")
+        || path.contains("/InfestedPredator/")
+        || path.contains("/Hoverboard/")
+        || path.contains("/EntratiMech/")
 }
 
 fn find_misc_count(holdings: &[InventoryHolding], needle: &str) -> i64 {
@@ -615,5 +643,19 @@ mod tests {
         assert_eq!(run.endo_gained, 400);
         assert_eq!(run.items.len(), 1);
         assert_eq!(run.items[0].quantity, 3);
+    }
+
+    #[test]
+    fn leveled_regular_mods_are_not_classified_as_rivens() {
+        let raw = br#"{
+            "Upgrades": [
+                {"ItemType":"/Lotus/Upgrades/Mods/Warframe/AvatarShieldMaxMod","ItemId":{"$oid":"507f1f77bcf86cd799439011"},"UpgradeFingerprint":"{\"lvl\":10}"},
+                {"ItemType":"/Lotus/Upgrades/Mods/Randomized/LotusRifleRandomModRare","ItemId":{"$oid":"507f1f77bcf86cd799439012"},"UpgradeFingerprint":"{\"compat\":\"/Lotus/Weapons/Tenno/Rifle/LotusRifle\",\"lim\":123,\"lvl\":8,\"lvlReq\":12,\"rerolls\":4,\"pol\":\"AP_ATTACK\",\"buffs\":[{\"Tag\":\"WeaponCritChanceMod\",\"Value\":0.8}]}"}
+            ]
+        }"#;
+        let (_, inv) = decode_inventory_payload(raw, false).expect("decode");
+        assert_eq!(inv.holdings.len(), 2);
+        assert_eq!(inv.rivens.len(), 1, "only real Rivens belong in inv.rivens");
+        assert_eq!(inv.rivens[0].rerolls, 4);
     }
 }

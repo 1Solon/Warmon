@@ -128,79 +128,88 @@ fn render_world_sections(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(8.0))
                 .flex_1()
                 .min_w(px(184.0))
-                .p(px(12.0))
                 .rounded(px(9.0))
                 .bg(theme.bg_deep().to_gpui_rgb())
                 .border_1()
                 .border_color(theme.hairline_border())
-                .border_t_2()
-                .border_color(col.with_alpha(0.80))
                 .hover(|s| {
                     s.bg(theme.palette.elevated.to_gpui_rgb())
                         .border_color(theme.strong_border())
                 })
+                .overflow_hidden()
+                .child(div().h(px(2.0)).w_full().bg(col.with_alpha(0.85)))
                 .child(
                     div()
                         .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
+                        .flex_col()
                         .gap(px(8.0))
+                        .p(px(12.0))
                         .child(
                             div()
                                 .flex()
                                 .flex_row()
                                 .items_center()
+                                .justify_between()
                                 .gap(px(8.0))
                                 .child(
                                     div()
                                         .flex()
+                                        .flex_row()
                                         .items_center()
-                                        .justify_center()
-                                        .size(px(36.0))
-                                        .rounded(px(8.0))
-                                        .bg(theme.palette.surface.to_gpui_rgb())
-                                        .border_1()
-                                        .border_color(theme.hairline_border())
-                                        .child(game_icon(
-                                            catalog,
-                                            world_cycle_icon_key(&c.label),
-                                            cycle_icon(&c.state),
-                                            26.0,
-                                            col,
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(1.0))
+                                        .gap(px(8.0))
                                         .child(
                                             div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(theme.palette.foreground.to_gpui_rgb())
-                                                .child(c.label.clone()),
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .size(px(36.0))
+                                                .rounded(px(8.0))
+                                                .bg(theme.palette.surface.to_gpui_rgb())
+                                                .border_1()
+                                                .border_color(theme.hairline_border())
+                                                .child(game_icon(
+                                                    catalog,
+                                                    world_cycle_icon_key(&c.label),
+                                                    cycle_icon(&c.state),
+                                                    26.0,
+                                                    col,
+                                                )),
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
-                                                .text_color(theme.palette.muted.to_gpui_rgb())
-                                                .child(format!("Next: {}", c.next_state)),
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(1.0))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(
+                                                            theme.palette.foreground.to_gpui_rgb(),
+                                                        )
+                                                        .child(c.label.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(
+                                                            theme.palette.muted.to_gpui_rgb(),
+                                                        )
+                                                        .child(format!("Next: {}", c.next_state)),
+                                                ),
                                         ),
-                                ),
+                                )
+                                .child(status_pill(c.state.clone(), col)),
                         )
-                        .child(status_pill(c.state.clone(), col)),
-                )
-                .child(
-                    div()
-                        .text_xl()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme.palette.foreground.to_gpui_rgb())
-                        .child(format_countdown(c.expiry_ms, now_sec)),
+                        .child(
+                            div()
+                                .text_xl()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme.palette.foreground.to_gpui_rgb())
+                                .child(format_countdown(c.expiry_ms, now_sec)),
+                        ),
                 ),
         );
     }
@@ -355,9 +364,14 @@ fn render_world_sections(
     }
     filter_bar = filter_bar.child(era_chips).child(mode_chips);
 
-    let filtered_fissures: Vec<_> = snap
+    let active_fissures: Vec<_> = snap
         .fissures
         .iter()
+        .filter(|f| f.expiry_ms / 1_000 > now_sec)
+        .collect();
+    let filtered_fissures: Vec<_> = active_fissures
+        .iter()
+        .copied()
         .filter(|f| {
             view_state
                 .fissure_era
@@ -376,9 +390,9 @@ fn render_world_sections(
         "Void Fissures",
         Some(status_pill(
             format!(
-                "{} shown / {} total",
+                "{} shown / {} live",
                 filtered_fissures.len(),
-                snap.fissures.len()
+                active_fissures.len()
             ),
             theme.palette.primary,
         )),
@@ -389,7 +403,7 @@ fn render_world_sections(
         fissures_panel = fissures_panel.child(empty_state(
             IconName::Flame,
             "No Matching Void Fissures",
-            if snap.fissures.is_empty() {
+            if active_fissures.is_empty() {
                 i18n.t(MsgKey::WorldNoFissures)
             } else {
                 "Try clearing the Era or Steel Path filter."
@@ -400,94 +414,104 @@ fn render_world_sections(
         let mut fissure_grid = div().flex().flex_row().flex_wrap().gap(px(9.0)).p(px(12.0));
         for f in &filtered_fissures {
             let t_col = tier_color(&f.tier, theme);
+            let node_line = if f.faction.is_empty() {
+                f.node.clone()
+            } else {
+                format!("{} · {}", f.node, f.faction)
+            };
             fissure_grid = fissure_grid.child(
                 div()
                     .flex()
                     .flex_col()
-                    .justify_between()
-                    .gap(px(8.0))
                     .w(px(252.0))
-                    .p(px(11.0))
                     .rounded(px(9.0))
                     .bg(theme.bg_deep().to_gpui_rgb())
                     .border_1()
                     .border_color(theme.hairline_border())
-                    .border_l_2()
-                    .border_color(t_col.with_alpha(0.75))
                     .hover(|s| {
                         s.bg(theme.palette.elevated.to_gpui_rgb())
                             .border_color(theme.strong_border())
                     })
+                    .overflow_hidden()
+                    .child(div().h(px(2.0)).w_full().bg(t_col.with_alpha(0.80)))
                     .child(
                         div()
                             .flex()
-                            .flex_row()
-                            .items_center()
+                            .flex_col()
                             .justify_between()
-                            .gap(px(6.0))
+                            .gap(px(8.0))
+                            .p(px(11.0))
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
                                     .items_center()
+                                    .justify_between()
                                     .gap(px(6.0))
-                                    .child(game_icon(
-                                        catalog,
-                                        relic_era_icon_key(&f.tier),
-                                        IconName::Sparkles,
-                                        22.0,
-                                        t_col,
-                                    ))
-                                    .child(status_pill(f.tier.clone(), t_col)),
-                            )
-                            .child(if f.steel_path {
-                                status_pill("Steel Path", theme.semantic.presence_ingame)
-                            } else if f.is_storm {
-                                status_pill("Void Storm", theme.palette.accent)
-                            } else {
-                                status_pill("Normal", theme.palette.muted)
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme.palette.foreground.to_gpui_rgb())
-                                    .child(f.mission_type.clone()),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(game_icon(
+                                                catalog,
+                                                relic_era_icon_key(&f.tier),
+                                                IconName::Sparkles,
+                                                22.0,
+                                                t_col,
+                                            ))
+                                            .child(status_pill(f.tier.clone(), t_col)),
+                                    )
+                                    .child(if f.steel_path {
+                                        status_pill("Steel Path", theme.semantic.presence_ingame)
+                                    } else if f.is_storm {
+                                        status_pill("Void Storm", theme.palette.accent)
+                                    } else {
+                                        status_pill("Normal", theme.palette.muted)
+                                    }),
                             )
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(theme.palette.muted.to_gpui_rgb())
-                                    .child(format!("{} · {}", f.node, f.faction)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .pt(px(6.0))
-                            .border_t_1()
-                            .border_color(theme.hairline_border())
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.palette.muted.to_gpui_rgb())
-                                    .child("Expires in"),
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme.palette.foreground.to_gpui_rgb())
+                                            .child(f.mission_type.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.palette.muted.to_gpui_rgb())
+                                            .child(node_line),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme.palette.accent.to_gpui_rgb())
-                                    .child(format_countdown(f.expiry_ms, now_sec)),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .pt(px(6.0))
+                                    .border_t_1()
+                                    .border_color(theme.hairline_border())
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.palette.muted.to_gpui_rgb())
+                                            .child("Expires in"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme.palette.accent.to_gpui_rgb())
+                                            .child(format_countdown(f.expiry_ms, now_sec)),
+                                    ),
                             ),
                     ),
             );

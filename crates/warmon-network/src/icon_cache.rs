@@ -96,7 +96,7 @@ pub const OFFICIAL_WARFRAME_UI_ICONS: &[(&str, &str)] = &[
     ),
     (
         "nav_market",
-        "https://wiki.warframe.com/w/Special:FilePath/MarketIcon.png",
+        "https://wiki.warframe.com/w/Special:FilePath/Platinum64.png",
     ),
     (
         "nav_market_analysis",

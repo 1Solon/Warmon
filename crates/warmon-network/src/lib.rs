@@ -266,6 +266,7 @@ mod tests {
                 de_worldstate_url: format!("{base}/worldState.php"),
                 bounty_cycle_url: format!("{base}/bounty-404"),
                 warframestat_base: format!("{base}/wfstat"),
+                sol_nodes_url: String::new(),
             },
             clock.clone(),
         )
@@ -312,6 +313,7 @@ mod tests {
                 de_worldstate_url: format!("{fb_base}/worldState.php"),
                 bounty_cycle_url: format!("{fb_base}/bounty-404"),
                 warframestat_base: format!("{fb_base}/wfstat"),
+                sol_nodes_url: String::new(),
             },
             clock,
         )

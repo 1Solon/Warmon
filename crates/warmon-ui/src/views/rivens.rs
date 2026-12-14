@@ -351,13 +351,17 @@ pub fn render_rivens_view(
                             .bg(theme.palette.surface.to_gpui_rgb())
                             .border_1()
                             .border_color(theme.semantic.presence_ingame.with_alpha(0.30))
-                            .border_t_2()
-                            .border_color(theme.semantic.presence_ingame.with_alpha(0.85))
                             .hover(|s| {
                                 s.bg(theme.palette.elevated.to_gpui_rgb())
                                     .border_color(theme.semantic.presence_ingame.with_alpha(0.75))
                             })
                             .overflow_hidden()
+                            .child(
+                                div()
+                                    .h(px(2.0))
+                                    .w_full()
+                                    .bg(theme.semantic.presence_ingame.with_alpha(0.85)),
+                            )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.open_inspector(
                                     InspectorTarget::RivenDetail {

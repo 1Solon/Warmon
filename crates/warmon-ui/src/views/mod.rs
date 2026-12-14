@@ -51,7 +51,7 @@ impl Default for InventoryViewState {
             safe_to_sell_only: false,
             vaulted_only: false,
             tradable_only: false,
-            sort_col: InventorySortCol::Quantity,
+            sort_col: InventorySortCol::Ducats,
             sort_desc: true,
             visible_limit: 120,
         }

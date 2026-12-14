@@ -14,7 +14,8 @@ use warmon_app::{CatalogState, InventoryState};
 use warmon_domain::MasteryXpRecord;
 
 use crate::components::{
-    InspectorTarget, category_accent, empty_state, format_compact, format_int, game_icon,
+    InspectorTarget, category_accent, compute_mastery_summary, empty_state,
+    equipment_rank_from_affinity, format_compact, format_int, game_icon, is_6k_mastery_item,
     item_artwork, progress_bar, section_panel, status_pill, table_row_shell, ui_icon,
 };
 use crate::i18n::{I18n, MsgKey};
@@ -32,15 +33,6 @@ const MASTERY_CATEGORIES: [Option<&str>; 6] = [
     Some("Companion"),
 ];
 
-fn mr_xp_threshold(rank: i32) -> i64 {
-    let r = i64::from(rank.max(0));
-    if r <= 30 {
-        2_500 * r * r
-    } else {
-        2_250_000 + (r - 30) * 147_500
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn render_mastery_view(
     inv: &InventoryState,
@@ -51,29 +43,18 @@ pub fn render_mastery_view(
     i18n: &I18n,
     cx: &mut Context<ShellRoot>,
 ) -> (AnyElement, Vec<String>) {
-    let mastered_count = inv.mastery_xp.iter().filter(|m| m.mastered).count();
+    let summary = compute_mastery_summary(inv, catalog);
+    let mastered_count = summary.mastered_count;
     let subsumed_count = inv
         .mastery_xp
         .iter()
         .filter(|m| m.helminth_subsumed)
         .count();
-    let total_xp: i64 = inv.mastery_xp.iter().map(|m| m.xp).sum();
-    let est_mr = if total_xp >= 2_250_000 {
-        30 + ((total_xp - 2_250_000) / 147_500) as i32
-    } else {
-        ((total_xp as f64) / 2_500.0).sqrt().floor() as i32
-    };
-    let cur_floor = mr_xp_threshold(est_mr);
-    let next_ceil = mr_xp_threshold(est_mr + 1);
-    let span = (next_ceil - cur_floor).max(1);
-    let progress = ((total_xp - cur_floor).max(0) as f32 / span as f32).clamp(0.0, 1.0);
-    let xp_needed = (next_ceil - total_xp).max(0);
-
-    let mr_label = if est_mr > 30 {
-        format!("LR {}", est_mr - 30)
-    } else {
-        format!("MR {est_mr}")
-    };
+    let est_mr = summary.rank;
+    let total_xp = summary.total_mr_xp;
+    let progress = summary.progress;
+    let xp_needed = summary.xp_needed;
+    let mr_label = summary.label;
 
     let xp_by_path: HashMap<&str, &MasteryXpRecord> = inv
         .mastery_xp
@@ -711,10 +692,14 @@ pub fn render_mastery_view(
                                     .child(
                                         div()
                                             .text_color(theme.palette.muted.to_gpui_rgb())
-                                            .child(if *xp > 0 {
-                                                format_compact(*xp)
+                                            .child(if *mastered {
+                                                "Rank 30".to_owned()
                                             } else {
-                                                "0".to_owned()
+                                                let eq_rank = equipment_rank_from_affinity(
+                                                    *xp,
+                                                    is_6k_mastery_item(path_str, cat),
+                                                );
+                                                format!("Rank {eq_rank}/30")
                                             }),
                                     ),
                             ),

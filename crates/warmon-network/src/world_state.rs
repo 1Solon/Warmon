@@ -6,10 +6,12 @@
 //! - Section fallback: `api.warframestat.us/pc` ONLY when DE fails or omits a section
 //! - Live Baro `VoidTraders` -> `BaroVisit` extraction for `user.db::baro_visits` accrual
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
+use tokio::sync::RwLock;
 use warmon_domain::{
     ArchonHunt, BaroLiveItem, BaroLiveState, BaroVisit, BaroVisitItem, DarvoDeal, InternalPath,
     Invasion, NightwaveAct, NightwaveState, SortieInfo, SyndicateBounty, VoidFissure,
@@ -24,6 +26,7 @@ pub struct WorldStateEndpoints {
     pub de_worldstate_url: String,
     pub bounty_cycle_url: String,
     pub warframestat_base: String,
+    pub sol_nodes_url: String,
 }
 
 impl Default for WorldStateEndpoints {
@@ -32,6 +35,9 @@ impl Default for WorldStateEndpoints {
             de_worldstate_url: "https://api.warframe.com/cdn/worldState.php".to_owned(),
             bounty_cycle_url: "https://oracle.browse.wf/bounty-cycle".to_owned(),
             warframestat_base: "https://api.warframestat.us/pc".to_owned(),
+            sol_nodes_url:
+                "https://cdn.jsdelivr.net/npm/warframe-worldstate-data@latest/data/solNodes.json"
+                    .to_owned(),
         }
     }
 }
@@ -51,11 +57,14 @@ pub fn world_state_poll_interval_ms(
     }
 }
 
+type SolNodeMap = HashMap<String, (String, String)>;
+
 #[derive(Clone)]
 pub struct WorldStateClient {
     http: reqwest::Client,
     endpoints: WorldStateEndpoints,
     clock: Arc<dyn Clock>,
+    sol_nodes: Arc<RwLock<Option<SolNodeMap>>>,
 }
 
 impl WorldStateClient {
@@ -71,6 +80,7 @@ impl WorldStateClient {
             http,
             endpoints,
             clock,
+            sol_nodes: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -87,7 +97,8 @@ impl WorldStateClient {
         match self.fetch_de_raw().await {
             Ok(doc) => {
                 "de-worldstate".clone_into(&mut snap.source);
-                merge_de_worldstate(&mut snap, &doc, now_ms);
+                let sol_nodes = self.load_sol_nodes_cached().await;
+                merge_de_worldstate(&mut snap, &doc, now_ms, &sol_nodes);
             }
             Err(err) => {
                 tracing::warn!(error = %err, "DE worldState.php failed; attempting warframestat.us fallback");
@@ -105,6 +116,35 @@ impl WorldStateClient {
 
         let baro_visit = extract_active_baro_visit(snap.baro.as_ref());
         Ok((snap, baro_visit))
+    }
+
+    async fn load_sol_nodes_cached(&self) -> HashMap<String, (String, String)> {
+        if let Some(existing) = self.sol_nodes.read().await.as_ref() {
+            return existing.clone();
+        }
+        let mut parsed_map = HashMap::new();
+        if !self.endpoints.sol_nodes_url.is_empty()
+            && let Ok(resp) = self.http.get(&self.endpoints.sol_nodes_url).send().await
+            && resp.status().is_success()
+            && let Ok(doc) = resp.json::<Value>().await
+            && let Some(obj) = doc.as_object()
+        {
+            for (k, v) in obj {
+                let Some(name) = v.get("value").and_then(Value::as_str) else {
+                    continue;
+                };
+                let enemy = v
+                    .get("enemy")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                parsed_map.insert(k.clone(), (name.to_owned(), enemy));
+            }
+        }
+        if !parsed_map.is_empty() {
+            *self.sol_nodes.write().await = Some(parsed_map.clone());
+        }
+        parsed_map
     }
 
     async fn fetch_de_raw(&self) -> Result<Value, NetworkError> {
@@ -294,7 +334,12 @@ pub fn parse_de_date_ms(val: Option<&Value>) -> Option<u64> {
     v.as_u64()
 }
 
-fn merge_de_worldstate(snap: &mut WorldStateSnapshot, doc: &Value, now_ms: u64) {
+fn merge_de_worldstate(
+    snap: &mut WorldStateSnapshot,
+    doc: &Value,
+    now_ms: u64,
+    sol_nodes: &HashMap<String, (String, String)>,
+) {
     // 1. Void Fissures (`ActiveMissions` + `VoidStorms`).
     let mut fissures = Vec::new();
     if let Some(arr) = doc.get("ActiveMissions").and_then(Value::as_array) {
@@ -308,24 +353,22 @@ fn merge_de_worldstate(snap: &mut WorldStateSnapshot, doc: &Value, now_ms: u64) 
                 .and_then(Value::as_str)
                 .unwrap_or("VoidT1");
             let tier = map_void_tier(tier_raw);
+            let raw_node = m.get("Node").and_then(Value::as_str).unwrap_or("Unknown");
+            let (node_display, faction_display) = resolve_de_node(raw_node, sol_nodes);
+            let raw_mt = m
+                .get("MissionType")
+                .and_then(Value::as_str)
+                .unwrap_or("Unknown");
             fissures.push(VoidFissure {
                 id: m
                     .pointer("/_id/$oid")
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned(),
-                node: m
-                    .get("Node")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Unknown")
-                    .to_owned(),
+                node: node_display,
                 planet: String::new(),
-                mission_type: m
-                    .get("MissionType")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Unknown")
-                    .to_owned(),
-                faction: String::new(),
+                mission_type: humanize_de_mission_type(raw_mt),
+                faction: faction_display,
                 tier: tier.to_owned(),
                 steel_path: m.get("Hard").and_then(Value::as_bool).unwrap_or(false),
                 is_storm: false,
@@ -344,20 +387,18 @@ fn merge_de_worldstate(snap: &mut WorldStateSnapshot, doc: &Value, now_ms: u64) 
                 .get("ActiveMissionTier")
                 .and_then(Value::as_str)
                 .unwrap_or("VoidT1");
+            let raw_node = s.get("Node").and_then(Value::as_str).unwrap_or("Railjack");
+            let (node_display, faction_display) = resolve_de_node(raw_node, sol_nodes);
             fissures.push(VoidFissure {
                 id: s
                     .pointer("/_id/$oid")
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned(),
-                node: s
-                    .get("Node")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Railjack")
-                    .to_owned(),
+                node: node_display,
                 planet: "Proxima".to_owned(),
                 mission_type: "Void Storm".to_owned(),
-                faction: String::new(),
+                faction: faction_display,
                 tier: map_void_tier(tier_raw).to_owned(),
                 steel_path: false,
                 is_storm: true,
@@ -377,11 +418,8 @@ fn merge_de_worldstate(snap: &mut WorldStateSnapshot, doc: &Value, now_ms: u64) 
         let activation_ms = parse_de_date_ms(vt.get("Activation")).unwrap_or(0);
         let expiry_ms = parse_de_date_ms(vt.get("Expiry")).unwrap_or(0);
         let active = now_ms >= activation_ms && now_ms < expiry_ms;
-        let location = vt
-            .get("Node")
-            .and_then(Value::as_str)
-            .unwrap_or("Relay")
-            .to_owned();
+        let raw_loc = vt.get("Node").and_then(Value::as_str).unwrap_or("Relay");
+        let (location, _) = resolve_de_node(raw_loc, sol_nodes);
         let inventory = vt
             .get("Manifest")
             .and_then(Value::as_array)
@@ -522,11 +560,11 @@ fn merge_de_worldstate(snap: &mut WorldStateSnapshot, doc: &Value, now_ms: u64) 
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_owned(),
-                    node: v
-                        .get("Node")
-                        .and_then(Value::as_str)
-                        .unwrap_or("Unknown")
-                        .to_owned(),
+                    node: resolve_de_node(
+                        v.get("Node").and_then(Value::as_str).unwrap_or("Unknown"),
+                        sol_nodes,
+                    )
+                    .0,
                     planet: String::new(),
                     description: v
                         .get("LocTag")
@@ -671,6 +709,71 @@ fn map_void_tier(raw: &str) -> &'static str {
         "VoidT6" => "Omnia",
         _ => "Lith",
     }
+}
+
+/// Humanize DE internal `MT_*` mission type codes into official Warframe mission names.
+pub fn humanize_de_mission_type(raw: &str) -> String {
+    match raw {
+        "MT_SURVIVAL" => "Survival".to_owned(),
+        "MT_DEFENSE" => "Defense".to_owned(),
+        "MT_MOBILE_DEFENSE" => "Mobile Defense".to_owned(),
+        "MT_CAPTURE" => "Capture".to_owned(),
+        "MT_EXTERMINATION" => "Exterminate".to_owned(),
+        "MT_SABOTAGE" => "Sabotage".to_owned(),
+        "MT_RESCUE" => "Rescue".to_owned(),
+        "MT_INTEL" => "Spy".to_owned(),
+        "MT_TERRITORY" => "Interception".to_owned(),
+        "MT_EXCAVATE" => "Excavation".to_owned(),
+        "MT_ARTIFACT" => "Disruption".to_owned(),
+        "MT_ASSASSINATION" => "Assassination".to_owned(),
+        "MT_HIVE" => "Hive".to_owned(),
+        "MT_RETRIEVAL" | "MT_CONVOY_DEFENSE" => "Hijack".to_owned(),
+        "MT_EVACUATION" => "Defection".to_owned(),
+        "MT_ASSAULT" => "Assault".to_owned(),
+        "MT_PURIFY" => "Infested Salvage".to_owned(),
+        "MT_CORRUPTION" => "Void Flood".to_owned(),
+        "MT_VOID_CASCADE" => "Void Cascade".to_owned(),
+        "MT_ARMAGEDDON" => "Void Armageddon".to_owned(),
+        "MT_ALCHEMY" => "Alchemy".to_owned(),
+        "MT_SHRINE_DEFENSE" => "Shrine Defense".to_owned(),
+        "MT_ARENA" => "Arena".to_owned(),
+        "MT_RACE" => "Rush".to_owned(),
+        "MT_LANDSCAPE" => "Free Roam".to_owned(),
+        other => other
+            .strip_prefix("MT_")
+            .unwrap_or(other)
+            .split('_')
+            .filter(|w| !w.is_empty())
+            .map(|w| {
+                let low = w.to_ascii_lowercase();
+                let mut ch = low.chars();
+                match ch.next() {
+                    Some(first) => format!("{}{}", first.to_ascii_uppercase(), ch.as_str()),
+                    None => String::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
+}
+
+fn resolve_de_node(raw: &str, sol_nodes: &HashMap<String, (String, String)>) -> (String, String) {
+    if let Some((name, enemy)) = sol_nodes.get(raw) {
+        return (name.clone(), enemy.clone());
+    }
+    let fallback = match raw {
+        "MercuryHUB" => "Larunda Relay (Mercury)".to_owned(),
+        "VenusHUB" => "Vesper Relay (Venus)".to_owned(),
+        "EarthHUB" => "Strata Relay (Earth)".to_owned(),
+        "SaturnHUB" => "Kronia Relay (Saturn)".to_owned(),
+        "EuropaHUB" => "Leonov Relay (Europa)".to_owned(),
+        "PlutoHUB" => "Orcus Relay (Pluto)".to_owned(),
+        "ErisHUB" => "Kuiper Relay (Eris)".to_owned(),
+        "TauNode155" => "Perita Defense (1999)".to_owned(),
+        "TauNode156" => "Höllvania (1999)".to_owned(),
+        other => other.to_owned(),
+    };
+    (fallback, String::new())
 }
 
 /// Convert an active live Baro Ki'Teer manifest into a persistent `BaroVisit` for `user.db`.

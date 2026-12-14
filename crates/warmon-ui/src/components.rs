@@ -6,7 +6,7 @@ use gpui::{
     StyledImage, div, img, px, svg,
 };
 use gpui_kit::assets::IconName;
-use warmon_app::CatalogState;
+use warmon_app::{CatalogState, InventoryState};
 use warmon_domain::{CatalogItem, CatalogRelic, InternalPath};
 
 use crate::image_cache::WarMonImageCache;
@@ -78,6 +78,88 @@ pub fn polarity_icon_key(raw: &str) -> Option<&'static str> {
         "ap_ward" | "unairu" => Some("pol_unairu"),
         "ap_umbra" | "umbra" => Some("pol_umbra"),
         _ => None,
+    }
+}
+
+/// True Mastery Rank summary computed from per-item capped Mastery XP (never unbounded affinity!).
+#[derive(Debug, Clone)]
+pub struct MasterySummary {
+    pub rank: i32,
+    pub label: String,
+    pub total_mr_xp: i64,
+    pub cur_floor: i64,
+    pub next_ceil: i64,
+    pub progress: f32,
+    pub xp_needed: i64,
+    pub mastered_count: usize,
+}
+
+pub fn is_6k_mastery_item(path: &str, category: &str) -> bool {
+    matches!(category, "Warframe" | "Companion")
+        || path.contains("/Powersuits/")
+        || path.contains("/Sentinels/SentinelPowersuits/")
+        || path.contains("/KubrowPet/")
+        || path.contains("/CatbrowPet/")
+        || path.contains("/MoaPet/")
+        || path.contains("/ZanukaPet/")
+        || path.contains("/InfestedPredator/")
+        || path.contains("/Hoverboard/")
+        || path.contains("/EntratiMech/")
+}
+
+pub fn equipment_rank_from_affinity(xp: i64, is_6k: bool) -> i32 {
+    let divisor = if is_6k { 1_000.0 } else { 500.0 };
+    ((xp.max(0) as f64 / divisor).sqrt().floor() as i32).clamp(0, 30)
+}
+
+pub fn mr_xp_threshold(rank: i32) -> i64 {
+    let r = i64::from(rank.max(0));
+    if r <= 30 {
+        2_500 * r * r
+    } else {
+        2_250_000 + (r - 30) * 147_500
+    }
+}
+
+pub fn compute_mastery_summary(inv: &InventoryState, catalog: &CatalogState) -> MasterySummary {
+    let mut total_mr_xp = 0i64;
+    let mut mastered_count = 0usize;
+    for rec in &inv.mastery_xp {
+        let cat = catalog
+            .lookup_item(rec.internal_path.as_str())
+            .map_or("", |i| i.category.as_str());
+        let is_6k = is_6k_mastery_item(rec.internal_path.as_str(), cat);
+        let rank = i64::from(equipment_rank_from_affinity(rec.xp, is_6k));
+        let per_rank = if is_6k { 200 } else { 100 };
+        total_mr_xp += rank * per_rank;
+        if rank >= 30 || rec.mastered {
+            mastered_count += 1;
+        }
+    }
+    let rank = if total_mr_xp >= 2_250_000 {
+        30 + ((total_mr_xp - 2_250_000) / 147_500) as i32
+    } else {
+        ((total_mr_xp as f64) / 2_500.0).sqrt().floor() as i32
+    };
+    let cur_floor = mr_xp_threshold(rank);
+    let next_ceil = mr_xp_threshold(rank + 1);
+    let span = (next_ceil - cur_floor).max(1);
+    let progress = ((total_mr_xp - cur_floor).max(0) as f32 / span as f32).clamp(0.0, 1.0);
+    let xp_needed = (next_ceil - total_mr_xp).max(0);
+    let label = if rank > 30 {
+        format!("LR {}", rank - 30)
+    } else {
+        format!("MR {rank}")
+    };
+    MasterySummary {
+        rank,
+        label,
+        total_mr_xp,
+        cur_floor,
+        next_ceil,
+        progress,
+        xp_needed,
+        mastered_count,
     }
 }
 

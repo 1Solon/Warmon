@@ -208,8 +208,19 @@ pub fn render_foundry_view(
                 continue;
             }
             let path_str = p.internal_path.as_str();
-            if catalog.local_icon_for(path_str).is_none() {
-                missing_icons.push(path_str.to_owned());
+            let art_path_str = if catalog.local_icon_for(path_str).is_some() {
+                path_str
+            } else if let Some(rec) = catalog
+                .recipes
+                .iter()
+                .find(|r| r.recipe_path == p.internal_path)
+            {
+                rec.result_path.as_str()
+            } else {
+                path_str
+            };
+            if catalog.local_icon_for(art_path_str).is_none() {
+                missing_icons.push(art_path_str.to_owned());
             }
             let name = catalog.display_name_for(path_str);
             let inspect_path = p.internal_path.clone();
@@ -223,7 +234,7 @@ pub fn render_foundry_view(
                     .flex_row()
                     .items_center()
                     .gap(px(10.0))
-                    .w(px(248.0))
+                    .w(px(268.0))
                     .p(px(10.0))
                     .rounded(px(9.0))
                     .bg(theme.bg_deep().to_gpui_rgb())
@@ -237,6 +248,7 @@ pub fn render_foundry_view(
                         s.bg(theme.palette.elevated.to_gpui_rgb())
                             .border_color(theme.strong_border())
                     })
+                    .overflow_hidden()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_inspector(
                             InspectorTarget::ItemDetail {
@@ -246,10 +258,18 @@ pub fn render_foundry_view(
                             cx,
                         );
                     }))
-                    .child(item_artwork(catalog, path_str, "Blueprint", 46.0, theme))
+                    .child(item_artwork(
+                        catalog,
+                        art_path_str,
+                        "Blueprint",
+                        46.0,
+                        theme,
+                    ))
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
                             .flex()
                             .flex_col()
                             .gap(px(5.0))
@@ -260,14 +280,14 @@ pub fn render_foundry_view(
                                     .text_color(theme.palette.foreground.to_gpui_rgb())
                                     .child(name),
                             )
-                            .child(if ready {
+                            .child(div().flex().child(if ready {
                                 status_pill(i18n.t(MsgKey::FoundryClaimable), theme.palette.success)
                             } else {
                                 status_pill(
                                     format_countdown(p.completion_at_ms as u64, now_sec),
                                     theme.palette.accent,
                                 )
-                            }),
+                            })),
                     ),
             );
         }

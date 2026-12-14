@@ -157,17 +157,24 @@ pub fn render_inventory_view(
             }
             let ducats = cat_item.and_then(|i| i.ducats).unwrap_or(0);
             let vaulted = cat_item.is_some_and(|i| i.vaulted);
-            let tradable = cat_item.is_some_and(|i| i.tradable);
-            let eval = evaluate_safe_to_sell(
-                &rules,
-                &SafeToSellItemInput {
-                    owned_total: h.quantity,
-                    equipped_count: i64::from(h.equipped),
-                    leveled_count: if h.mod_rank > 0 { h.quantity } else { 0 },
-                    ..Default::default()
-                },
-            );
-            if view_state.safe_to_sell_only && eval.sellable <= 0 {
+            let tradable = cat_item.is_some_and(|i| i.tradable)
+                || ducats > 0
+                || matches!(category.as_str(), "PrimePart" | "Mod" | "Arcane" | "Relic");
+            let sellable = if tradable {
+                evaluate_safe_to_sell(
+                    &rules,
+                    &SafeToSellItemInput {
+                        owned_total: h.quantity,
+                        equipped_count: i64::from(h.equipped),
+                        leveled_count: if h.mod_rank > 0 { h.quantity } else { 0 },
+                        ..Default::default()
+                    },
+                )
+                .sellable
+            } else {
+                0
+            };
+            if view_state.safe_to_sell_only && sellable <= 0 {
                 return None;
             }
             if view_state.vaulted_only && !vaulted {
@@ -182,7 +189,7 @@ pub fn render_inventory_view(
                 category,
                 ducats,
                 vaulted,
-                sellable: eval.sellable,
+                sellable,
             })
         })
         .collect();
@@ -195,7 +202,10 @@ pub fn render_inventory_view(
                 .cmp(&b.display_name.to_ascii_lowercase()),
             InventorySortCol::Category => a.category.cmp(&b.category),
             InventorySortCol::Quantity => a.holding.quantity.cmp(&b.holding.quantity),
-            InventorySortCol::Ducats => a.ducats.cmp(&b.ducats),
+            InventorySortCol::Ducats => a
+                .ducats
+                .cmp(&b.ducats)
+                .then_with(|| a.holding.quantity.cmp(&b.holding.quantity)),
             InventorySortCol::Sellable => a.sellable.cmp(&b.sellable),
         };
         if view_state.sort_desc {

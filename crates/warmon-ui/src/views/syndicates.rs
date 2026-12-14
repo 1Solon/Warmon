@@ -11,8 +11,8 @@ use warmon_app::{CatalogState, InventoryState};
 use warmon_domain::{SyndicateGoalInput, daily_syndicate_cap, plan_syndicate_goals};
 
 use crate::components::{
-    format_int, game_icon, kpi_card, kpi_card_with_icon, page_header_with_icon, progress_bar,
-    section_panel, status_pill,
+    compute_mastery_summary, format_int, game_icon, kpi_card, kpi_card_with_icon,
+    page_header_with_icon, progress_bar, section_panel, status_pill,
 };
 use crate::theme::WarMonTheme;
 
@@ -121,8 +121,8 @@ pub fn render_syndicates_view(
     catalog: &CatalogState,
     theme: &WarMonTheme,
 ) -> AnyElement {
-    let total_xp: i64 = inv.mastery_xp.iter().map(|m| m.xp).sum();
-    let est_mr = (((total_xp as f64) / 2_500.0).sqrt().floor() as i32).clamp(1, 34);
+    let mastery = compute_mastery_summary(inv, catalog);
+    let est_mr = mastery.rank.clamp(1, 35);
     let daily_cap = daily_syndicate_cap(est_mr);
 
     let mut goals = Vec::new();

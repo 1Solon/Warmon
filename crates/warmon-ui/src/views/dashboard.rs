@@ -10,9 +10,9 @@ use warmon_app::{CatalogState, ConfigState, InventoryState, MarketState, RunsSta
 use warmon_domain::{InventorySource, compute_pt_sum_of_best};
 
 use crate::components::{
-    empty_state, format_compact, format_countdown, format_int, game_icon, item_artwork,
-    kpi_card_with_icon, page_header_with_icon, progress_bar, relic_era_icon_key, section_panel,
-    status_pill, ui_icon, world_cycle_icon_key,
+    compute_mastery_summary, empty_state, format_compact, format_countdown, format_int, game_icon,
+    item_artwork, kpi_card_with_icon, page_header_with_icon, progress_bar, relic_era_icon_key,
+    section_panel, status_pill, ui_icon, world_cycle_icon_key,
 };
 use crate::platform_window::detect_presentation_tier;
 use crate::theme::{HexColor, WarMonTheme};
@@ -86,18 +86,13 @@ pub fn render_dashboard_view(
 ) -> AnyElement {
     let has_inventory =
         cfg.config.inventory_source != InventorySource::None || !inv.holdings.is_empty();
-    let mastered_count = inv.mastery_xp.iter().filter(|m| m.mastered).count();
-    let total_xp: i64 = inv.mastery_xp.iter().map(|m| m.xp).sum();
-    let est_mr = if total_xp >= 2_250_000 {
-        30 + ((total_xp - 2_250_000) / 147_500) as i32
-    } else {
-        ((total_xp as f64) / 2_500.0).sqrt().floor() as i32
-    };
-    let mr_label = if est_mr > 30 {
-        format!("LR {}", est_mr - 30)
-    } else {
-        format!("MR {est_mr}")
-    };
+    let mastery = compute_mastery_summary(inv, catalog);
+    let live_fissures: Vec<_> = world
+        .snapshot
+        .fissures
+        .iter()
+        .filter(|f| f.expiry_ms / 1_000 > now_sec)
+        .collect();
     let ready_builds = inv
         .pending_recipes
         .iter()
@@ -218,15 +213,16 @@ pub fn render_dashboard_view(
             ),
             "MASTERY RANK",
             if has_inventory {
-                mr_label
+                mastery.label.clone()
             } else {
                 "—".to_owned()
             },
             if has_inventory {
                 format!(
-                    "{mastered_count} / {} mastered · {} XP",
+                    "{} / {} mastered · {} MR XP",
+                    mastery.mastered_count,
                     inv.mastery_xp.len(),
-                    format_compact(total_xp)
+                    format_compact(mastery.total_mr_xp)
                 )
             } else {
                 "Awaiting inventory snapshot".to_owned()
@@ -243,7 +239,7 @@ pub fn render_dashboard_view(
                 theme.palette.success,
             ),
             "LIVE OPERATIONS",
-            format!("{} Fissures", world.snapshot.fissures.len()),
+            format!("{} Fissures", live_fissures.len()),
             format!(
                 "{ready_builds} Foundry ready · {} crafting",
                 inv.pending_recipes.len()
@@ -265,79 +261,84 @@ pub fn render_dashboard_view(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(8.0))
                 .flex_1()
                 .min_w(px(172.0))
-                .p(px(12.0))
                 .rounded(px(9.0))
                 .bg(theme.bg_deep().to_gpui_rgb())
                 .border_1()
                 .border_color(theme.hairline_border())
-                .border_t_2()
-                .border_color(st_color.with_alpha(0.75))
                 .hover(|s| {
                     s.bg(theme.palette.elevated.to_gpui_rgb())
                         .border_color(theme.strong_border())
                 })
+                .overflow_hidden()
+                .child(div().h(px(2.0)).w_full().bg(st_color.with_alpha(0.85)))
                 .child(
                     div()
                         .flex()
-                        .flex_row()
-                        .justify_between()
-                        .items_center()
+                        .flex_col()
                         .gap(px(8.0))
+                        .p(px(12.0))
                         .child(
                             div()
                                 .flex()
                                 .flex_row()
+                                .justify_between()
                                 .items_center()
                                 .gap(px(8.0))
                                 .child(
                                     div()
                                         .flex()
+                                        .flex_row()
                                         .items_center()
-                                        .justify_center()
-                                        .size(px(30.0))
-                                        .rounded(px(7.0))
-                                        .bg(theme.palette.surface.to_gpui_rgb())
-                                        .border_1()
-                                        .border_color(theme.hairline_border())
-                                        .child(game_icon(
-                                            catalog,
-                                            world_cycle_icon_key(&cyc.label),
-                                            IconName::Globe,
-                                            20.0,
-                                            st_color,
-                                        )),
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .size(px(30.0))
+                                                .rounded(px(7.0))
+                                                .bg(theme.palette.surface.to_gpui_rgb())
+                                                .border_1()
+                                                .border_color(theme.hairline_border())
+                                                .child(game_icon(
+                                                    catalog,
+                                                    world_cycle_icon_key(&cyc.label),
+                                                    IconName::Globe,
+                                                    20.0,
+                                                    st_color,
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.palette.foreground.to_gpui_rgb())
+                                                .child(cyc.label.clone()),
+                                        ),
+                                )
+                                .child(status_pill(cyc.state.clone(), st_color)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_baseline()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_lg()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme.palette.foreground.to_gpui_rgb())
+                                        .child(format_countdown(cyc.expiry_ms, now_sec)),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.palette.foreground.to_gpui_rgb())
-                                        .child(cyc.label.clone()),
+                                        .text_color(theme.palette.muted.to_gpui_rgb())
+                                        .child(format!("→ {}", cyc.next_state)),
                                 ),
-                        )
-                        .child(status_pill(cyc.state.clone(), st_color)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_baseline()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_lg()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme.palette.foreground.to_gpui_rgb())
-                                .child(format_countdown(cyc.expiry_ms, now_sec)),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.palette.muted.to_gpui_rgb())
-                                .child(format!("→ {}", cyc.next_state)),
                         ),
                 ),
         );
@@ -358,7 +359,7 @@ pub fn render_dashboard_view(
 
     // Panel 2: Active Void Fissures (WFHelper compact fissure mini-cards grid).
     let mut fissures_body = div().flex().flex_row().flex_wrap().gap(px(8.0)).p(px(12.0));
-    if world.snapshot.fissures.is_empty() {
+    if live_fissures.is_empty() {
         fissures_body = div().child(empty_state(
             IconName::Flame,
             "No Active Fissures Loaded",
@@ -366,8 +367,13 @@ pub fn render_dashboard_view(
             theme,
         ));
     } else {
-        for f in world.snapshot.fissures.iter().take(8) {
+        for f in live_fissures.iter().take(8) {
             let t_col = fissure_tier_color(&f.tier, theme);
+            let node_line = if f.faction.is_empty() {
+                f.node.clone()
+            } else {
+                format!("{} · {}", f.node, f.faction)
+            };
             fissures_body = fissures_body.child(
                 div()
                     .flex()
@@ -392,6 +398,8 @@ pub fn render_dashboard_view(
                             .flex_row()
                             .items_center()
                             .gap(px(8.0))
+                            .min_w_0()
+                            .flex_1()
                             .child(game_icon(
                                 catalog,
                                 relic_era_icon_key(&f.tier),
@@ -404,6 +412,9 @@ pub fn render_dashboard_view(
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.0))
+                                    .min_w_0()
+                                    .flex_1()
+                                    .overflow_hidden()
                                     .child(
                                         div()
                                             .flex()
@@ -429,7 +440,7 @@ pub fn render_dashboard_view(
                                         div()
                                             .text_xs()
                                             .text_color(theme.palette.muted.to_gpui_rgb())
-                                            .child(format!("{} · {}", f.node, f.faction)),
+                                            .child(node_line),
                                     ),
                             ),
                     )
@@ -438,6 +449,7 @@ pub fn render_dashboard_view(
                             .flex()
                             .flex_col()
                             .items_end()
+                            .flex_shrink_0()
                             .gap(px(2.0))
                             .child(status_pill(f.tier.clone(), t_col))
                             .child(
@@ -456,7 +468,7 @@ pub fn render_dashboard_view(
         IconName::Flame,
         "Active Void Fissures",
         Some(status_pill(
-            format!("{} live", world.snapshot.fissures.len()),
+            format!("{} live", live_fissures.len()),
             theme.palette.primary,
         )),
     )
@@ -491,8 +503,8 @@ pub fn render_dashboard_view(
                     .justify_between()
                     .gap(px(8.0))
                     .flex_1()
-                    .min_w(px(210.0))
-                    .p(px(8.0))
+                    .min_w(px(236.0))
+                    .p(px(9.0))
                     .rounded(px(8.0))
                     .bg(theme.bg_deep().to_gpui_rgb())
                     .border_1()
@@ -501,12 +513,16 @@ pub fn render_dashboard_view(
                     } else {
                         theme.hairline_border()
                     })
+                    .overflow_hidden()
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap(px(8.0))
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
                             .child(item_artwork(
                                 catalog,
                                 p.internal_path.as_str(),
@@ -516,20 +532,23 @@ pub fn render_dashboard_view(
                             ))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.palette.foreground.to_gpui_rgb())
                                     .child(name),
                             ),
                     )
-                    .child(if ready {
+                    .child(div().flex_shrink_0().child(if ready {
                         status_pill("Claimable", theme.palette.success)
                     } else {
                         status_pill(
                             format_countdown(p.completion_at_ms as u64, now_sec),
                             theme.palette.accent,
                         )
-                    }),
+                    })),
             );
         }
         foundry_body = foundry_body.child(build_grid);
@@ -618,7 +637,7 @@ pub fn render_dashboard_view(
     let mastery_ratio = if inv.mastery_xp.is_empty() {
         0.0
     } else {
-        mastered_count as f32 / inv.mastery_xp.len() as f32
+        mastery.mastered_count as f32 / inv.mastery_xp.len() as f32
     };
     let bottom_row = div()
         .flex()

@@ -10,8 +10,8 @@ use warmon_app::{CatalogState, InventoryState, MarketState, RunsState};
 use warmon_domain::effective_daily_trades;
 
 use crate::components::{
-    empty_state, format_compact, format_int, game_icon, item_artwork, kpi_card, kpi_card_with_icon,
-    progress_bar, section_panel, status_pill, table_row_shell,
+    compute_mastery_summary, empty_state, format_compact, format_int, game_icon, item_artwork,
+    kpi_card, kpi_card_with_icon, progress_bar, section_panel, status_pill, table_row_shell,
 };
 use crate::router::StatsTab;
 use crate::theme::WarMonTheme;
@@ -169,8 +169,7 @@ pub fn render_stats_view(
             root = root.child(history);
         }
         StatsTab::Personal => {
-            let total_xp: i64 = inv.mastery_xp.iter().map(|m| m.xp).sum();
-            let mr = ((total_xp as f64) / 2_500.0).sqrt().floor() as i32;
+            let mastery = compute_mastery_summary(inv, catalog);
             let equipped: Vec<_> = inv.holdings.iter().filter(|h| h.equipped).collect();
 
             let kpis = div()
@@ -181,10 +180,10 @@ pub fn render_stats_view(
                 .child(kpi_card(
                     IconName::Award,
                     "MASTERY RANK",
-                    format!("MR {mr}"),
+                    mastery.label,
                     format!(
-                        "{} XP across {} items",
-                        format_compact(total_xp),
+                        "{} MR XP across {} items",
+                        format_compact(mastery.total_mr_xp),
                         inv.mastery_xp.len()
                     ),
                     theme.palette.primary,
