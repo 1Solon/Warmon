@@ -22,7 +22,7 @@ Specification phase complete (`M0` workspace scaffolding is the next step — se
 ## Credits
 
 - Digital Extremes' Public Export, the official [Warframe Wiki](https://wiki.warframe.com) and [browse.wf](https://browse.wf): item data and game icons
-- [WFHelper](https://github.com/WFHelper/wfhelper) (MIT): the **Sidebar** nav icons, bundled as-is (see `crates/warmon-ui/assets/nav/NOTICE.md`)
+- [WFHelper](https://github.com/WFHelper/wfhelper): the **Sidebar** nav icons, taken from WFHelper and resized for WarMon. WFHelper's code is MIT-licensed, but the icon artwork is Warframe interface art owned by Digital Extremes and is not covered by that licence (see `crates/warmon-ui/assets/nav/NOTICE.md`)
 - [warframe.market](https://warframe.market): prices and order data
 
 ## Disclaimer

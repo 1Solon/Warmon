@@ -61,6 +61,11 @@ impl NavEntry {
         }
     }
 
+    /// Whether the entry sits in the scrolling list; Settings is pinned below it instead.
+    pub fn is_listed(self) -> bool {
+        self != Self::Settings
+    }
+
     pub fn from_id(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|entry| entry.id() == id)
     }
@@ -116,6 +121,14 @@ impl Default for SidebarState {
 }
 
 impl SidebarState {
+    /// A state with `width` clamped to the expanded range, e.g. after reading a hand-edited file.
+    pub fn new(collapsed: bool, width: u16) -> Self {
+        Self {
+            collapsed,
+            width: clamp_width(f32::from(width)),
+        }
+    }
+
     pub fn size(self) -> SidebarSize {
         if self.collapsed {
             SidebarSize::Rail

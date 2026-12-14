@@ -10,4 +10,4 @@ The **Sidebar** matches WFHelper's look, so its **Nav Entry** icons are WFHelper
 ## Consequences
 
 - The Sidebar is an explicit exception to the style guide's "fetch official icons at runtime" rule, and to SPEC Principle 5's permissive-licence wording, which covers WarMon's own code and assets, not credited Warframe fan art.
-- If Digital Extremes ever asks for the art to be removed, deleting `assets/nav/` and pointing `nav_look` at `NavIcon::Game`/`NavIcon::Lucide` restores the runtime-fetched icons without touching anything else.
+- If Digital Extremes ever asks for the art to be removed: delete `crates/warmon-ui/assets/nav/`, empty the `NAV_ICONS` list in `assets.rs` (its `include_bytes!` would otherwise fail the build), point the `nav_look` entries at `NavIcon::Game`/`NavIcon::Lucide` (adding `OFFICIAL_WARFRAME_UI_ICONS` keys as needed), and drop the two bundled-icon tests in `nav.rs`. Nothing outside `warmon-ui` changes.

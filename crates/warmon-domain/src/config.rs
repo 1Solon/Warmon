@@ -545,18 +545,13 @@ fn default_sidebar_order() -> Vec<String> {
 
 /// **Nav Entries** that appear in the list, in default order (Settings is pinned below it).
 fn listed_nav_entries() -> impl Iterator<Item = NavEntry> {
-    NavEntry::ALL
-        .into_iter()
-        .filter(|&e| e != NavEntry::Settings)
+    NavEntry::ALL.into_iter().filter(|e| e.is_listed())
 }
 
 impl WorkspaceLayout {
     /// The saved **Sidebar** state, with the width clamped in case the file was edited by hand.
     pub fn sidebar_state(&self) -> SidebarState {
-        SidebarState {
-            collapsed: self.sidebar_collapsed,
-            width: self.sidebar_width,
-        }
+        SidebarState::new(self.sidebar_collapsed, self.sidebar_width)
     }
 
     /// Write the **Sidebar** back: its state, plus its order in current form (a never-customised
@@ -586,7 +581,7 @@ impl WorkspaceLayout {
         let known_saved = saved
             .iter()
             .filter_map(|id| NavEntry::from_id(id))
-            .filter(|&e| e != NavEntry::Settings);
+            .filter(|e| e.is_listed());
 
         let mut entries = Vec::with_capacity(NavEntry::ALL.len());
         for entry in known_saved.chain(listed_nav_entries()) {
@@ -727,23 +722,7 @@ mod tests {
 
     #[test]
     fn workspace_saved_with_the_previous_default_order_gets_the_new_default() {
-        let previous_default = layout_with_order(&[
-            "dashboard",
-            "inventory",
-            "foundry",
-            "mastery",
-            "relics",
-            "rivens",
-            "market",
-            "market_analysis",
-            "world",
-            "syndicates",
-            "missions",
-            "run_analysis",
-            "stats",
-            "wiki",
-            "settings",
-        ]);
+        let previous_default = layout_with_order(&PREVIOUS_DEFAULT_SIDEBAR_ORDER);
         assert_eq!(
             previous_default.nav_entries(),
             WorkspaceLayout::default().nav_entries()
@@ -823,5 +802,16 @@ mod tests {
             layout.sidebar_order,
             vec!["wiki".to_owned(), "market".to_owned()]
         );
+    }
+
+    #[test]
+    fn a_hand_edited_width_is_clamped_before_it_can_be_saved_back() {
+        let mut layout = WorkspaceLayout {
+            sidebar_width: 5000,
+            ..WorkspaceLayout::default()
+        };
+        assert_eq!(layout.sidebar_state().width, 400);
+        layout.set_sidebar_state(layout.sidebar_state().toggled());
+        assert_eq!(layout.sidebar_width, 400);
     }
 }
