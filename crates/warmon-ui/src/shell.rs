@@ -1320,8 +1320,8 @@ impl ShellRoot {
                     .flex()
                     .flex_col()
                     .gap(px(14.0))
-                    .child(page_header(
-                        IconName::BookOpen,
+                    .child(page_header_with_icon(
+                        nav_icon(&catalog_state, NavEntry::Wiki, 22.0, theme.palette.primary),
                         "Offline Wiki & Drop Tables",
                         "Instant local FTS5 search across items, relics, mission rotations, and enemy drops",
                         None,

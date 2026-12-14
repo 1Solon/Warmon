@@ -8,23 +8,20 @@ use gpui_kit::assets::IconName;
 use warmon_app::CatalogState;
 use warmon_domain::NavEntry;
 
-use crate::components::{game_icon, ui_icon};
+use crate::components::game_icon;
 use crate::i18n::MsgKey;
 use crate::theme::HexColor;
 
 /// Where a **Nav Entry**'s icon comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavIcon {
-    /// WFHelper art compiled into the app (`assets/nav`, see its `NOTICE.md`).
-    Bundled {
-        asset_path: &'static str,
-    },
+    /// Warframe UI art compiled into the app (`assets/nav`, see its `NOTICE.md`).
+    Bundled { asset_path: &'static str },
     /// A cached official game icon, with a Lucide glyph until it is on disk.
     Game {
         key: &'static str,
         fallback: IconName,
     },
-    Lucide(IconName),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -37,7 +34,9 @@ pub fn nav_look(entry: NavEntry) -> NavLook {
     let (label, icon) = match entry {
         NavEntry::Dashboard => (
             MsgKey::NavDashboard,
-            NavIcon::Lucide(IconName::LayoutDashboard),
+            NavIcon::Bundled {
+                asset_path: "nav/dashboard.png",
+            },
         ),
         NavEntry::Inventory => (
             MsgKey::NavInventory,
@@ -94,7 +93,12 @@ pub fn nav_look(entry: NavEntry) -> NavLook {
                 asset_path: "nav/relics.png",
             },
         ),
-        NavEntry::Wiki => (MsgKey::NavWiki, NavIcon::Lucide(IconName::BookOpen)),
+        NavEntry::Wiki => (
+            MsgKey::NavWiki,
+            NavIcon::Bundled {
+                asset_path: "nav/wiki.png",
+            },
+        ),
         NavEntry::Rivens => (
             MsgKey::NavRivens,
             NavIcon::Bundled {
@@ -124,7 +128,7 @@ pub fn nav_look(entry: NavEntry) -> NavLook {
     NavLook { label, icon }
 }
 
-/// Render a **Nav Entry**'s icon. `color` tints the Lucide and fallback glyphs only; bundled
+/// Render a **Nav Entry**'s icon. `color` tints the fallback glyph only; bundled
 /// art is drawn as-is, like WFHelper.
 pub fn nav_icon(
     catalog: &CatalogState,
@@ -139,7 +143,6 @@ pub fn nav_icon(
             .object_fit(gpui::ObjectFit::Contain)
             .into_any_element(),
         NavIcon::Game { key, fallback } => game_icon(catalog, key, fallback, size_px, color),
-        NavIcon::Lucide(name) => ui_icon(name, size_px, color),
     }
 }
 
@@ -170,20 +173,15 @@ mod tests {
                 bundled += 1;
             }
         }
-        assert_eq!(bundled, 11);
+        assert_eq!(bundled, 13);
     }
 
     #[test]
-    fn wfhelpers_hand_made_entries_keep_warmon_icons() {
-        for entry in [
-            NavEntry::Dashboard,
-            NavEntry::Syndicates,
-            NavEntry::Missions,
-            NavEntry::Wiki,
-        ] {
+    fn runtime_cached_entries_keep_game_icons() {
+        for entry in [NavEntry::Syndicates, NavEntry::Missions] {
             assert!(
-                !matches!(nav_look(entry).icon, NavIcon::Bundled { .. }),
-                "{entry:?} should keep WarMon's icon"
+                matches!(nav_look(entry).icon, NavIcon::Game { .. }),
+                "{entry:?} should use a runtime-cached game icon"
             );
         }
     }

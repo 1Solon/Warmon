@@ -16,6 +16,7 @@ macro_rules! nav_asset {
 }
 
 const NAV_ICONS: &[(&str, &[u8])] = &[
+    nav_asset!("dashboard.png"),
     nav_asset!("inventory.png"),
     nav_asset!("foundry.png"),
     nav_asset!("mastery.png"),
@@ -24,6 +25,7 @@ const NAV_ICONS: &[(&str, &[u8])] = &[
     nav_asset!("market.png"),
     nav_asset!("market_analysis.png"),
     nav_asset!("relics.png"),
+    nav_asset!("wiki.png"),
     nav_asset!("rivens.png"),
     nav_asset!("run_analysis.png"),
     nav_asset!("settings.png"),
