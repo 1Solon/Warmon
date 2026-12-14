@@ -478,7 +478,7 @@ pub const SIDEBAR_WIDTH_MIN: u16 = 160;
 /// Widest expanded **Sidebar** width in px.
 pub const SIDEBAR_WIDTH_MAX: u16 = 400;
 /// Expanded **Sidebar** width in px for a fresh **Workspace**, and after a reset.
-pub const SIDEBAR_WIDTH_DEFAULT: u16 = 232;
+pub const SIDEBAR_WIDTH_DEFAULT: u16 = 300;
 
 /// Where a **Sidebar** resize drag lands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -792,7 +792,7 @@ mod tests {
         let layout: WorkspaceLayout =
             serde_json::from_str(r#"{"name":"Farming","sidebar_collapsed":false}"#)
                 .expect("old workspace parses");
-        assert_eq!(layout.expanded_sidebar_width(), 232);
+        assert_eq!(layout.expanded_sidebar_width(), 300);
     }
 
     #[test]

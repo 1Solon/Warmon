@@ -6,11 +6,13 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use gpui::StyledImage as _;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, AppContext, Context, CursorStyle, DragMoveEvent, Entity, FontWeight,
-    ImgResourceLoader, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
-    Render, Resource, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+    ImgResourceLoader, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ObjectFit,
+    ParentElement, Render, Resource, StatefulInteractiveElement, Styled, Subscription, Window, div,
+    img, px,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -20,6 +22,7 @@ use warmon_domain::{
     SidebarDrag, WorkspacesConfig, sidebar_drag_outcome,
 };
 
+use crate::assets::nav_icon_path;
 use crate::components::{
     InspectorTarget, format_compact, format_int, game_icon, page_header, page_header_with_icon,
     render_inspector_body, status_pill, ui_icon,
@@ -1019,8 +1022,8 @@ impl ShellRoot {
             .items_center()
             .when(rail, Styled::justify_center)
             .gap(px(12.0))
-            .px(px(12.0))
-            .py(px(8.0))
+            .px(px(14.0))
+            .py(px(10.0))
             .rounded(px(7.0))
             .hover(|s| s.bg(theme.bg_hover().to_gpui_rgb()))
             .on_click(cx.listener(|this, _, _, cx| {
@@ -1033,13 +1036,13 @@ impl ShellRoot {
                 } else {
                     IconName::PanelLeftClose
                 },
-                20.0,
+                24.0,
                 theme.palette.muted,
             ));
         if !rail {
             collapse_btn = collapse_btn.child(
                 div()
-                    .text_sm()
+                    .text_base()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.palette.muted.to_gpui_rgb())
                     .child(self.i18n.t(MsgKey::NavCollapse).to_owned()),
@@ -2152,8 +2155,8 @@ fn nav_entry_row(
         .items_center()
         .when(rail, Styled::justify_center)
         .gap(px(12.0))
-        .px(px(12.0))
-        .py(px(9.0))
+        .px(px(14.0))
+        .py(px(10.0))
         .rounded(px(7.0))
         .when(is_active, |d| d.bg(accent.with_alpha(0.15)))
         .when(!is_active, |d| {
@@ -2162,7 +2165,7 @@ fn nav_entry_row(
         .child(sidebar_icon_el(
             cat,
             id,
-            22.0,
+            24.0,
             if is_active {
                 accent
             } else {
@@ -2184,7 +2187,7 @@ fn nav_entry_row(
     if !rail {
         row = row.child(
             div()
-                .text_sm()
+                .text_base()
                 .font_weight(if is_active {
                     FontWeight::SEMIBOLD
                 } else {
@@ -2201,36 +2204,24 @@ fn nav_entry_row(
     row
 }
 
-/// Cached official game icon key for a **Nav Entry**, when it has one.
+/// Cached official game icon key for the **Nav Entries** that keep WarMon's own icon.
 fn sidebar_game_icon_key(id: &str) -> Option<&'static str> {
     match id {
-        "inventory" => Some("nav_inventory"),
-        "foundry" => Some("nav_foundry"),
-        "mastery" => Some("nav_mastery"),
-        "relics" => Some("nav_relics"),
-        "rivens" => Some("nav_rivens"),
-        "market" => Some("nav_market"),
-        "market_analysis" => Some("nav_market_analysis"),
-        "world" => Some("nav_world"),
         "syndicates" => Some("nav_syndicates"),
         "missions" => Some("nav_missions"),
-        "run_analysis" => Some("nav_run_analysis"),
-        "stats" => Some("nav_stats"),
         _ => None,
     }
 }
 
-/// Start decoding the disk-cached **Nav Entry** icons so the **Sidebar** paints them on its
-/// first frame instead of a blank square.
+/// Decode the bundled **Nav Entry** icons up front so the **Sidebar** paints them on its first
+/// frame instead of a blank square.
 fn predecode_sidebar_icons(cx: &mut Context<ShellRoot>) {
-    let cat = cx.global::<UiStore>().catalog.read(cx).snapshot().clone();
-    for key in DEFAULT_SIDEBAR_ORDER
+    for path in DEFAULT_SIDEBAR_ORDER
         .iter()
-        .filter_map(|&id| sidebar_game_icon_key(id))
+        .chain(std::iter::once(&"settings"))
+        .filter_map(|&id| nav_icon_path(id))
     {
-        if let Some(path) = cat.ui_icon_for(key) {
-            let _ = cx.fetch_asset::<ImgResourceLoader>(&Resource::Path(path.as_path().into()));
-        }
+        let _ = cx.fetch_asset::<ImgResourceLoader>(&Resource::Embedded(path.into()));
     }
 }
 
@@ -2240,6 +2231,13 @@ fn sidebar_icon_el(
     size_px: f32,
     fallback_color: crate::theme::HexColor,
 ) -> AnyElement {
+    if let Some(path) = nav_icon_path(id) {
+        return img(path)
+            .flex_shrink_0()
+            .size(px(size_px))
+            .object_fit(ObjectFit::Contain)
+            .into_any_element();
+    }
     if let Some(k) = sidebar_game_icon_key(id) {
         return game_icon(catalog, k, sidebar_icon(id), size_px, fallback_color);
     }

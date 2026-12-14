@@ -1,5 +1,6 @@
 //! WarMon GPUI desktop shell, 17 views, 6 overlay roles, theming, Fluent i18n, and CLI dispatch.
 
+pub mod assets;
 pub mod cli;
 pub mod components;
 pub mod i18n;
@@ -30,7 +31,7 @@ pub fn run_gui(app_handle: Arc<AppHandle>) {
 /// Launch the GPUI desktop application optionally opening directly to `initial_route`.
 pub fn run_gui_with_route(app_handle: Arc<AppHandle>, initial_route: Option<Route>) {
     gpui_platform::application()
-        .with_assets(gpui_kit::assets::AllAssets)
+        .with_assets(crate::assets::WarMonAssets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             cx.set_quit_mode(QuitMode::Explicit);
