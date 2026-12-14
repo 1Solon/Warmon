@@ -211,7 +211,7 @@ impl WindowsMemoryReader {
                             Some(&mut read_len),
                         )
                     };
-                    if ok.is_ok() && read_len > 0 {
+                    if (ok.is_ok() || read_len > 0) && read_len > 0 {
                         buf.truncate(read_len);
                         if buf.windows(10).any(|w| w == b"accountId=") {
                             chunks.push(buf);

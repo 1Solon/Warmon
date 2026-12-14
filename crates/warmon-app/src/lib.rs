@@ -14,17 +14,19 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot, watch};
 use warmon_domain::{
-    AccountBinding, AppConfig, ArbiRun, BulkSellIntent, MarketAlertRule, MissionRun, MyMarketOrder,
-    MyRivenContract, NotificationLogEntry, OverlayConfig, OverlayEffect, OverlayInput,
-    OverlayOrchestrator, OverlayRole, OverlaySnapshot, PresenceHold, PrivacyScrubber,
+    AccountBinding, AppConfig, ArbiRun, BulkSellIntent, InventorySource, MarketAlertRule,
+    MissionRun, MyMarketOrder, MyRivenContract, NotificationLogEntry, OverlayConfig, OverlayEffect,
+    OverlayInput, OverlayOrchestrator, OverlayRole, OverlaySnapshot, PresenceHold, PrivacyScrubber,
     ProfitTakerRun, SeedBundle, TradeOrderMatch, TradeRecord, TriggerAction, WorkspacesConfig,
     compute_baro_item_history, decode_inventory_payload, diff_inventory_snapshots,
     match_trade_to_orders, offline_world_state, reconcile_in_flight_intents,
 };
 use warmon_network::{
-    CatalogSyncClient, Clock, NetworkHealth, SystemClock, WorldStateClient, parse_wiki_baro_trades,
+    CatalogSyncClient, Clock, NetworkHealth, SystemClock, WarframeApiClient, WorldStateClient,
+    parse_wiki_baro_trades,
 };
 use warmon_platform::ipc::{IpcCommand, IpcServerGuard, SingleInstanceAcquisition};
+use warmon_platform::{GameAuthToken, GameMemoryReader, GameProcessTracker, MemoryReadError};
 use warmon_storage::{CacheDb, DataPaths, UserDb, load_toml_or_default, save_toml_atomic};
 
 pub use state::{
@@ -88,6 +90,8 @@ pub enum AppCommand {
         reply: oneshot::Sender<WikiSearchResult>,
     },
     UpdateConfig(Box<AppConfig>),
+    SetInventorySource(InventorySource),
+    SyncInventoryNow,
     UpdateOverlayConfig(Box<OverlayConfig>),
     UpdateWorkspaces(Box<WorkspacesConfig>),
     ToggleDailyPin {
@@ -212,7 +216,7 @@ impl AppHandle {
                 .build()
                 .map_err(|e| AppError::Runtime(e.to_string()))?,
         );
-        Self::boot_with_runtime(config, runtime, None, None)
+        Self::boot_with_runtime(config, runtime, None, None, false)
     }
 
     /// Boot the application runtime with profile-scoped single-instance IPC locking.
@@ -235,7 +239,7 @@ impl AppHandle {
         match acquisition {
             SingleInstanceAcquisition::SecondaryFocused => Ok(None),
             SingleInstanceAcquisition::Primary { guard, rx } => {
-                let handle = Self::boot_with_runtime(config, runtime, Some(guard), Some(rx))?;
+                let handle = Self::boot_with_runtime(config, runtime, Some(guard), Some(rx), true)?;
                 Ok(Some(handle))
             }
         }
@@ -246,6 +250,7 @@ impl AppHandle {
         runtime: Arc<tokio::runtime::Runtime>,
         ipc_guard: Option<IpcServerGuard>,
         ipc_rx: Option<mpsc::UnboundedReceiver<IpcCommand>>,
+        enable_live_loops: bool,
     ) -> Result<Self, AppError> {
         let paths = DataPaths::new(&boot_cfg.data_dir);
         paths.ensure_dirs()?;
@@ -453,12 +458,79 @@ impl AppHandle {
         let safe_mode = boot_cfg.safe_mode;
         let world_client = WorldStateClient::with_defaults().ok();
         let catalog_client = CatalogSyncClient::with_defaults().ok();
+        let wf_api_client = WarframeApiClient::with_defaults().ok();
+        let process_tracker: Arc<dyn GameProcessTracker> = default_process_tracker();
+        let memory_reader: Arc<dyn GameMemoryReader> = default_memory_reader();
+
+        if enable_live_loops {
+            let cmd_tx_boot = cmd_tx.clone();
+            runtime.spawn(async move {
+                let _ = cmd_tx_boot.send(AppCommand::RefreshWorldState);
+                let _ = cmd_tx_boot.send(AppCommand::SyncInventoryNow);
+            });
+
+            // Background process-presence & periodic inventory sync ticker (every 5s).
+            let cmd_tx_tick = cmd_tx.clone();
+            let tel_tx_tick = tel_tx.clone();
+            let cfg_rx_tick = cfg_tx.subscribe();
+            let tracker_tick = Arc::clone(&process_tracker);
+            runtime.spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+                let mut last_pid: Option<u32> = None;
+                let mut ticks_since_sync: u32 = 0;
+                loop {
+                    interval.tick().await;
+                    let tracker = Arc::clone(&tracker_tick);
+                    let ee_override = cfg_rx_tick.borrow().config.ee_log_override.clone();
+                    let (pid, ee_path) = tokio::task::spawn_blocking(move || {
+                        let p = tracker.find_warframe_pid();
+                        let log =
+                            tracker.discover_ee_log_path(ee_override.as_deref().map(Path::new));
+                        (p, log.map(|pb| pb.to_string_lossy().into_owned()))
+                    })
+                    .await
+                    .unwrap_or((None, None));
+
+                    let pid_changed = pid != last_pid;
+                    last_pid = pid;
+
+                    let mut tel = (**tel_tx_tick.borrow()).clone();
+                    let new_running = pid.is_some();
+                    let new_rt = if new_running {
+                        "GameRunning"
+                    } else {
+                        "IdleGameClosed"
+                    };
+                    if tel.telemetry_health.game_running != new_running
+                        || tel.telemetry_health.game_pid != pid
+                        || tel.telemetry_health.ee_log_path != ee_path
+                    {
+                        tel.telemetry_health.game_running = new_running;
+                        tel.telemetry_health.game_pid = pid;
+                        tel.telemetry_health.ee_log_path = ee_path;
+                        new_rt.clone_into(&mut tel.telemetry_health.real_time_status);
+                        let _ = tel_tx_tick.send(Arc::new(tel));
+                    }
+
+                    let src = cfg_rx_tick.borrow().config.inventory_source;
+                    ticks_since_sync = ticks_since_sync.saturating_add(1);
+                    if src != InventorySource::None
+                        && ((pid_changed && pid.is_some()) || ticks_since_sync >= 120)
+                    {
+                        ticks_since_sync = 0;
+                        let _ = cmd_tx_tick.send(AppCommand::SyncInventoryNow);
+                    }
+                }
+            });
+        }
 
         // Core orchestrator loop.
         runtime.spawn(async move {
             let mut world_poll_refs: usize = 0;
             let mut latest_baseline: Option<warmon_domain::NormalizedInventory> = None;
             let mut overlay_orch = OverlayOrchestrator::new();
+            // Strictly RAM-only PID-scoped Warframe auth token (never written to disk/keyring/logs).
+            let mut cached_auth: Option<GameAuthToken> = None;
 
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
@@ -574,6 +646,61 @@ impl AppHandle {
                         let mut next = (**cfg_tx.borrow()).clone();
                         next.config = *new_cfg;
                         let _ = cfg_tx.send(Arc::new(next));
+                    }
+                    AppCommand::SetInventorySource(source) => {
+                        let mut next = (**cfg_tx.borrow()).clone();
+                        next.config.inventory_source = source;
+                        if !safe_mode {
+                            let _ = save_toml_atomic(&paths.config_toml(), &next.config);
+                        }
+                        let _ = cfg_tx.send(Arc::new(next));
+                        if source == InventorySource::None {
+                            cached_auth = None;
+                            let mut tel = (**tel_tx.borrow()).clone();
+                            "OptedOut".clone_into(&mut tel.telemetry_health.memory_read_status);
+                            let _ = tel_tx.send(Arc::new(tel));
+                        } else {
+                            let cfg_snap = cfg_tx.borrow().config.clone();
+                            let outcome = perform_inventory_sync(
+                                &cfg_snap,
+                                &paths,
+                                &user_db,
+                                &process_tracker,
+                                &memory_reader,
+                                wf_api_client.as_ref(),
+                                &mut cached_auth,
+                                &mut latest_baseline,
+                                &inv_tx,
+                                &tel_tx,
+                                clock.now_ms() as i64,
+                            )
+                            .await;
+                            let _ = events_tx.try_send(AppEvent::Toast {
+                                title: "Inventory Sync".to_owned(),
+                                body: outcome,
+                            });
+                        }
+                    }
+                    AppCommand::SyncInventoryNow => {
+                        let cfg_snap = cfg_tx.borrow().config.clone();
+                        let outcome = perform_inventory_sync(
+                            &cfg_snap,
+                            &paths,
+                            &user_db,
+                            &process_tracker,
+                            &memory_reader,
+                            wf_api_client.as_ref(),
+                            &mut cached_auth,
+                            &mut latest_baseline,
+                            &inv_tx,
+                            &tel_tx,
+                            clock.now_ms() as i64,
+                        )
+                        .await;
+                        let _ = events_tx.try_send(AppEvent::Toast {
+                            title: "Inventory Sync".to_owned(),
+                            body: outcome,
+                        });
                     }
                     AppCommand::UpdateOverlayConfig(new_ov) => {
                         if !safe_mode {
@@ -1001,6 +1128,274 @@ impl AppHandle {
     /// Access the underlying Tokio runtime handle (primarily for tests).
     pub fn tokio_handle(&self) -> &tokio::runtime::Handle {
         self.runtime.handle()
+    }
+}
+
+fn default_process_tracker() -> Arc<dyn GameProcessTracker> {
+    #[cfg(windows)]
+    {
+        Arc::new(warmon_platform::windows::WindowsProcessTracker)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Arc::new(warmon_platform::linux::LinuxProcessTracker)
+    }
+}
+
+fn default_memory_reader() -> Arc<dyn GameMemoryReader> {
+    #[cfg(windows)]
+    {
+        Arc::new(warmon_platform::windows::WindowsMemoryReader)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Arc::new(warmon_platform::linux::LinuxMemoryReader)
+    }
+}
+
+fn discover_alecaframe_dat(override_path: Option<&str>) -> Option<PathBuf> {
+    if let Some(p) = override_path {
+        let pb = PathBuf::from(p);
+        if pb.exists() {
+            return Some(pb);
+        }
+    }
+    let mut candidates = Vec::new();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let base = PathBuf::from(local);
+        candidates.push(base.join("AlecaFrame").join("lastData.dat"));
+        candidates.push(
+            base.join("Overwolf")
+                .join("AlecaFrame")
+                .join("lastData.dat"),
+        );
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let h = PathBuf::from(home);
+        candidates.push(h.join(".local/share/AlecaFrame/lastData.dat"));
+    }
+    candidates.into_iter().find(|p| p.exists())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn perform_inventory_sync(
+    cfg: &AppConfig,
+    paths: &DataPaths,
+    user_db: &Arc<UserDb>,
+    process_tracker: &Arc<dyn GameProcessTracker>,
+    memory_reader: &Arc<dyn GameMemoryReader>,
+    wf_api_client: Option<&WarframeApiClient>,
+    cached_auth: &mut Option<GameAuthToken>,
+    latest_baseline: &mut Option<warmon_domain::NormalizedInventory>,
+    inv_tx: &watch::Sender<Arc<InventoryState>>,
+    tel_tx: &watch::Sender<Arc<TelemetryState>>,
+    now_ms: i64,
+) -> String {
+    let set_status = |msg: &str| {
+        let mut tel = (**tel_tx.borrow()).clone();
+        msg.clone_into(&mut tel.telemetry_health.memory_read_status);
+        let _ = tel_tx.send(Arc::new(tel));
+    };
+
+    let (raw_bytes, is_alecaframe, source_label): (Vec<u8>, bool, &str) = match cfg.inventory_source
+    {
+        InventorySource::None => {
+            set_status("OptedOut (select a source to enable inventory sync)");
+            return "Inventory source is None (choose Live Memory, AlecaFrame, or File)".to_owned();
+        }
+        InventorySource::AlecaFrame => {
+            let Some(dat_path) = discover_alecaframe_dat(cfg.alecaframe_file_path.as_deref())
+            else {
+                set_status("AlecaFrame lastData.dat not found");
+                return "AlecaFrame lastData.dat not found in %LOCALAPPDATA%\\AlecaFrame"
+                    .to_owned();
+            };
+            match std::fs::read(&dat_path) {
+                Ok(b) => (b, true, "alecaframe_file"),
+                Err(e) => {
+                    let msg = format!("Failed to read AlecaFrame file: {e}");
+                    set_status(&msg);
+                    return msg;
+                }
+            }
+        }
+        InventorySource::InventoryFile => {
+            let path = cfg
+                .inventory_file_path
+                .as_deref()
+                .map_or_else(|| paths.root().join("inventory.json"), PathBuf::from);
+            match std::fs::read(&path) {
+                Ok(b) => (b, false, "inventory_file"),
+                Err(e) => {
+                    let msg = format!("Inventory file not found ({}): {e}", path.display());
+                    set_status(&msg);
+                    return msg;
+                }
+            }
+        }
+        InventorySource::LiveMemory => {
+            set_status("Scanning Warframe.x64.exe...");
+            let tracker = Arc::clone(process_tracker);
+            let pid_opt = tokio::task::spawn_blocking(move || tracker.find_warframe_pid())
+                .await
+                .ok()
+                .flatten();
+            let Some(pid) = pid_opt else {
+                *cached_auth = None;
+                set_status("Waiting for Warframe.x64.exe");
+                return "Warframe is not running — launch Warframe and log in to sync".to_owned();
+            };
+            {
+                let mut tel = (**tel_tx.borrow()).clone();
+                tel.telemetry_health.game_running = true;
+                tel.telemetry_health.game_pid = Some(pid);
+                "GameRunning".clone_into(&mut tel.telemetry_health.real_time_status);
+                let _ = tel_tx.send(Arc::new(tel));
+            }
+
+            if cached_auth.as_ref().is_some_and(|a| a.pid != pid) {
+                *cached_auth = None;
+            }
+
+            // 1. Obtain RAM-only PID-scoped (accountId, nonce) via strictly read-only memory scan.
+            let auth_res = if let Some(ref tok) = *cached_auth {
+                Ok(tok.clone())
+            } else {
+                let reader = Arc::clone(memory_reader);
+                match tokio::task::spawn_blocking(move || reader.read_authz(pid)).await {
+                    Ok(Ok(tok)) => {
+                        *cached_auth = Some(tok.clone());
+                        Ok(tok)
+                    }
+                    Ok(Err(e)) => Err(e),
+                    Err(e) => Err(MemoryReadError::Other(e.to_string())),
+                }
+            };
+
+            match auth_res {
+                Ok(tok) => {
+                    let Some(api) = wf_api_client else {
+                        set_status("WarframeApiClient unavailable");
+                        return "WarframeApiClient unavailable".to_owned();
+                    };
+                    match api.fetch_inventory(&tok.account_id, &tok.nonce).await {
+                        Ok(bytes) => (bytes, false, "live_memory"),
+                        Err(warmon_network::NetworkError::Upstream {
+                            status: 401 | 403, ..
+                        }) => {
+                            // Nonce rotated — clear RAM cache and rescan once.
+                            *cached_auth = None;
+                            let reader = Arc::clone(memory_reader);
+                            let retry_tok =
+                                tokio::task::spawn_blocking(move || reader.read_authz(pid))
+                                    .await
+                                    .ok()
+                                    .and_then(Result::ok);
+                            if let Some(fresh) = retry_tok {
+                                *cached_auth = Some(fresh.clone());
+                                match api.fetch_inventory(&fresh.account_id, &fresh.nonce).await {
+                                    Ok(bytes) => (bytes, false, "live_memory"),
+                                    Err(e) => {
+                                        let msg = format!("DE inventory.php error: {e}");
+                                        set_status(&msg);
+                                        return msg;
+                                    }
+                                }
+                            } else {
+                                set_status("Session nonce expired — waiting for in-game activity");
+                                return "Session nonce expired — open Inventory or Arsenal in Warframe and retry"
+                                    .to_owned();
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("DE inventory.php fetch failed: {e}");
+                            set_status(&msg);
+                            return msg;
+                        }
+                    }
+                }
+                Err(auth_err) => {
+                    // Fallback: read-only resident heap JSON snapshot scan.
+                    let reader = Arc::clone(memory_reader);
+                    let heap_res =
+                        tokio::task::spawn_blocking(move || reader.read_resident_inventory(pid))
+                            .await
+                            .ok()
+                            .and_then(Result::ok);
+                    if let Some(bytes) = heap_res {
+                        (bytes, false, "resident_heap")
+                    } else {
+                        let msg = match auth_err {
+                            MemoryReadError::AccessDeniedElevated => {
+                                "Access denied: Warframe may be running as Administrator".to_owned()
+                            }
+                            MemoryReadError::TokenNotFound | MemoryReadError::NotLoggedIn => {
+                                "Warframe detected, waiting for login / in-game network sync"
+                                    .to_owned()
+                            }
+                            other => format!("Memory scan: {other}"),
+                        };
+                        set_status(&msg);
+                        return msg;
+                    }
+                }
+            }
+        }
+    };
+
+    match decode_inventory_payload(&raw_bytes, is_alecaframe) {
+        Err(e) => {
+            let msg = format!("Inventory decode failed: {e}");
+            set_status(&msg);
+            msg
+        }
+        Ok((raw_utf8, normalized)) => {
+            let existing_binding = user_db.get_account_binding().ok().flatten();
+            let mismatch = existing_binding.as_ref().is_some_and(|b| {
+                normalized
+                    .account_id
+                    .as_deref()
+                    .is_some_and(|incoming| incoming != b.account_id)
+            });
+            if mismatch {
+                let msg = "AccountId mismatch (use --data-dir for alt accounts)".to_owned();
+                set_status(&msg);
+                return msg;
+            }
+            if let Some(ref acct) = normalized.account_id {
+                let _ = user_db.upsert_account_binding(&AccountBinding {
+                    account_id: acct.clone(),
+                    display_name: normalized.display_name.clone(),
+                    bound_at_ms: now_ms,
+                    updated_at_ms: now_ms,
+                });
+            }
+            let _ = user_db.save_raw_inventory_snapshot(
+                &raw_utf8,
+                normalized.last_inventory_sync_oid.as_deref(),
+                normalized.sync_at_ms,
+                source_label,
+                now_ms,
+            );
+            let holdings_count = normalized.holdings.len();
+            let plat = normalized.currencies.platinum;
+            let _ = user_db.replace_normalized_inventory(&normalized);
+            let next_inv = Arc::new(InventoryState {
+                account_binding: user_db.get_account_binding().ok().flatten(),
+                last_sync_ms: Some(now_ms),
+                holdings: normalized.holdings.clone(),
+                rivens: normalized.rivens.clone(),
+                pending_recipes: normalized.pending_recipes.clone(),
+                syndicates: normalized.syndicates.clone(),
+                mastery_xp: normalized.mastery_xp.clone(),
+                currencies: normalized.currencies.clone(),
+            });
+            *latest_baseline = Some(normalized);
+            let _ = inv_tx.send(next_inv);
+            let ok_msg = format!("Synced ({holdings_count} holdings · {plat}p)");
+            set_status(&ok_msg);
+            ok_msg
+        }
     }
 }
 

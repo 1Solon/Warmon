@@ -99,6 +99,114 @@ impl ShellRoot {
         cx.notify();
     }
 
+    fn render_inventory_source_bar(
+        id_prefix: &str,
+        cfg: &warmon_app::ConfigState,
+        tel: &warmon_app::TelemetryState,
+        theme: &WarMonTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use warmon_domain::InventorySource;
+        let active_src = cfg.config.inventory_source;
+        let sources = [
+            (InventorySource::None, "None (Off)"),
+            (InventorySource::LiveMemory, "Live Memory (Read-Only)"),
+            (InventorySource::AlecaFrame, "AlecaFrame (lastData.dat)"),
+            (InventorySource::InventoryFile, "Inventory File (JSON)"),
+        ];
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0));
+        for (src, lbl) in sources {
+            let is_active = src == active_src;
+            row = row.child(
+                div()
+                    .id(format!("{id_prefix}-src-{src:?}"))
+                    .cursor_pointer()
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .bg(if is_active {
+                        theme.palette.primary.to_gpui_rgb()
+                    } else {
+                        theme.palette.elevated.to_gpui_rgb()
+                    })
+                    .text_color(if is_active {
+                        theme.palette.background.to_gpui_rgb()
+                    } else {
+                        theme.palette.foreground.to_gpui_rgb()
+                    })
+                    .text_xs()
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        this.app.dispatch(AppCommand::SetInventorySource(src));
+                    }))
+                    .child(lbl),
+            );
+        }
+        row = row.child(
+            div()
+                .id(format!("{id_prefix}-sync-now"))
+                .cursor_pointer()
+                .px(px(10.0))
+                .py(px(5.0))
+                .rounded(px(6.0))
+                .bg(theme.palette.accent.to_gpui_rgb())
+                .text_color(theme.palette.background.to_gpui_rgb())
+                .text_xs()
+                .on_click(cx.listener(|this, _, _, _| {
+                    this.app.dispatch(AppCommand::SyncInventoryNow);
+                }))
+                .child("Sync Inventory Now"),
+        );
+
+        let game_txt = if let Some(pid) = tel.telemetry_health.game_pid {
+            format!("Warframe Running (PID {pid})")
+        } else {
+            "Warframe Not Detected".to_owned()
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .p(px(10.0))
+            .rounded(px(8.0))
+            .bg(theme.palette.surface.to_gpui_rgb())
+            .border_1()
+            .border_color(theme.palette.border.to_gpui_rgb())
+            .child(row)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .items_center()
+                    .child(pill_badge(
+                        game_txt,
+                        if tel.telemetry_health.game_running {
+                            theme.palette.success
+                        } else {
+                            theme.palette.muted
+                        },
+                        theme.palette.elevated,
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.palette.muted.to_gpui_rgb())
+                            .child(format!(
+                                "Status: {}",
+                                tel.telemetry_health.memory_read_status
+                            )),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_titlebar(&self, theme: &WarMonTheme, cx: &mut Context<Self>) -> AnyElement {
         let store = cx.global::<UiStore>();
         let cfg = store.config.read(cx).snapshot().clone();
@@ -383,17 +491,26 @@ impl ShellRoot {
         match self.history.current().clone() {
             Route::Setup => {
                 let finish_cfg = cfg_state.config.clone();
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
-                    .child(setup::render_setup_view(
-                        self.setup_step,
-                        &cfg_state,
-                        &tel_state,
-                        theme,
-                        &self.i18n,
-                    ))
+                let mut setup_col =
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .child(setup::render_setup_view(
+                            self.setup_step,
+                            &cfg_state,
+                            &tel_state,
+                            theme,
+                            &self.i18n,
+                        ));
+                if self.setup_step == 1 {
+                    setup_col = setup_col.child(div().px(px(24.0)).child(
+                        Self::render_inventory_source_bar(
+                            "setup", &cfg_state, &tel_state, theme, cx,
+                        ),
+                    ));
+                }
+                setup_col
                     .child(
                         div()
                             .flex()
@@ -612,20 +729,26 @@ impl ShellRoot {
                             .child(lbl.to_owned()),
                     );
                 }
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
-                    .child(bar)
-                    .child(settings::render_settings_view(
+                let mut col = div().flex().flex_col().gap(px(12.0)).child(bar).child(
+                    settings::render_settings_view(
                         category,
                         &cfg_state,
                         &tel_state,
                         &alerts_state,
                         theme,
                         &self.i18n,
-                    ))
-                    .into_any_element()
+                    ),
+                );
+                if category == SettingsCategory::Inventory {
+                    col = col.child(Self::render_inventory_source_bar(
+                        "settings-inv",
+                        &cfg_state,
+                        &tel_state,
+                        theme,
+                        cx,
+                    ));
+                }
+                col.into_any_element()
             }
             Route::Dashboard => dashboard::render_dashboard_view(
                 &world_state,
@@ -636,9 +759,20 @@ impl ShellRoot {
                 now_sec,
                 theme,
             ),
-            Route::Inventory => {
-                inventory::render_inventory_view(&inv_state, &catalog_state, theme, &self.i18n)
-            }
+            Route::Inventory => div()
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(Self::render_inventory_source_bar(
+                    "inv-view", &cfg_state, &tel_state, theme, cx,
+                ))
+                .child(inventory::render_inventory_view(
+                    &inv_state,
+                    &catalog_state,
+                    theme,
+                    &self.i18n,
+                ))
+                .into_any_element(),
             Route::Foundry => foundry::render_foundry_view(
                 &inv_state,
                 &catalog_state,
@@ -899,14 +1033,28 @@ impl Render for ShellRoot {
             );
         }
 
-        div()
+        let mut root = div()
             .size_full()
             .flex()
             .flex_col()
             .bg(theme.palette.background.to_gpui_rgb())
             .text_color(theme.palette.foreground.to_gpui_rgb())
             .child(self.render_titlebar(&theme, cx))
-            .child(body)
+            .child(body);
+        if let Some(ref toast) = self.last_toast {
+            root = root.child(
+                div()
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .bg(theme.palette.elevated.to_gpui_rgb())
+                    .border_t_1()
+                    .border_color(theme.palette.border.to_gpui_rgb())
+                    .text_xs()
+                    .text_color(theme.palette.primary.to_gpui_rgb())
+                    .child(toast.clone()),
+            );
+        }
+        root
     }
 }
 
