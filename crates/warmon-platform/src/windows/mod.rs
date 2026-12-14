@@ -24,8 +24,9 @@ use windows::Win32::Security::Credentials::{
 };
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Memory::{
-    FILE_MAP_READ, MEM_COMMIT, MEMORY_BASIC_INFORMATION, MapViewOfFile, OpenFileMappingW,
-    PAGE_GUARD, PAGE_NOACCESS, PAGE_READWRITE, UnmapViewOfFile, VirtualQueryEx,
+    FILE_MAP_READ, MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, MapViewOfFile,
+    OpenFileMappingW, PAGE_GUARD, PAGE_NOACCESS, PAGE_NOCACHE, PAGE_READWRITE, PAGE_WRITECOMBINE,
+    UnmapViewOfFile, VirtualQueryEx,
 };
 use windows::Win32::System::ProcessStatus::{
     EnumProcesses, K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
@@ -41,7 +42,9 @@ use windows::core::{PCWSTR, PWSTR};
 use warmon_domain::passes_debug_line_gate;
 
 use crate::PlatformError;
-use crate::mem_scan::{extract_best_authz_token, extract_inventory_json_from_slice};
+use crate::mem_scan::{
+    chunk_has_authz_marker, extract_best_authz_token, extract_inventory_json_from_slice,
+};
 use crate::traits::{
     AudioPlayer, CUSTOM_SOUND_MAX_BYTES, CaptureTransportKind, CapturedRgbaFrame,
     DebugStreamSource, GameAuthToken, GameMemoryReader, GameProcessTracker, GameWindowBounds,
@@ -51,7 +54,7 @@ use crate::traits::{
 
 const DBWIN_BUF_SIZE: usize = 4096;
 const AUTHZ_CHUNK_BYTES: usize = 4 * 1024 * 1024;
-const CHUNK_OVERLAP_BYTES: usize = 256;
+const CHUNK_OVERLAP_BYTES: usize = 4096;
 
 #[derive(Debug, Default)]
 pub struct WindowsProcessTracker;
@@ -174,8 +177,11 @@ impl WindowsMemoryReader {
         resident_only: bool,
     ) -> Result<GameAuthToken, MemoryReadError> {
         let mut chunks: Vec<Vec<u8>> = Vec::new();
+        let mut scratch = vec![0u8; AUTHZ_CHUNK_BYTES];
         let mut addr: usize = 0;
         let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        let skip_protect_mask =
+            PAGE_GUARD.0 | PAGE_NOACCESS.0 | PAGE_WRITECOMBINE.0 | PAGE_NOCACHE.0;
         loop {
             // SAFETY: `handle` is valid and `mbi` is sized correctly for `VirtualQueryEx`.
             let queried = unsafe {
@@ -191,30 +197,30 @@ impl WindowsMemoryReader {
             }
             let next_addr = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
             let readable = mbi.State == MEM_COMMIT
-                && (mbi.Protect.0 & PAGE_GUARD.0) == 0
-                && (mbi.Protect.0 & PAGE_NOACCESS.0) == 0;
+                && mbi.Type == MEM_PRIVATE
+                && (mbi.Protect.0 & skip_protect_mask) == 0
+                && (!resident_only || mbi.Protect == PAGE_READWRITE);
             if readable
                 && (!resident_only || Self::is_page_resident(handle, mbi.BaseAddress as usize))
             {
                 let mut cur = mbi.BaseAddress as usize;
                 while cur < next_addr {
                     let to_read = (next_addr - cur).min(AUTHZ_CHUNK_BYTES);
-                    let mut buf = vec![0u8; to_read];
                     let mut read_len = 0usize;
-                    // SAFETY: Strictly read-only `ReadProcessMemory` into owned `buf`.
-                    let ok = unsafe {
+                    // SAFETY: Strictly read-only `ReadProcessMemory` into reusable `scratch`.
+                    let _ = unsafe {
                         ReadProcessMemory(
                             handle,
                             cur as *const std::ffi::c_void,
-                            buf.as_mut_ptr().cast(),
+                            scratch.as_mut_ptr().cast(),
                             to_read,
-                            Some(&mut read_len),
+                            Some(&raw mut read_len),
                         )
                     };
-                    if (ok.is_ok() || read_len > 0) && read_len > 0 {
-                        buf.truncate(read_len);
-                        if buf.windows(10).any(|w| w == b"accountId=") {
-                            chunks.push(buf);
+                    if read_len > 0 {
+                        let slice = &scratch[..read_len];
+                        if chunk_has_authz_marker(slice) {
+                            chunks.push(slice.to_vec());
                         }
                     }
                     if to_read <= CHUNK_OVERLAP_BYTES {
@@ -268,6 +274,7 @@ impl GameMemoryReader for WindowsMemoryReader {
             }
             let next_addr = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
             let is_private_rw = mbi.State == MEM_COMMIT
+                && mbi.Type == MEM_PRIVATE
                 && mbi.Protect == PAGE_READWRITE
                 && mbi.RegionSize <= 32 * 1024 * 1024;
             if is_private_rw && Self::is_page_resident(handle, mbi.BaseAddress as usize) {

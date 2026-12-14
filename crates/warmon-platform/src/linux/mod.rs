@@ -14,7 +14,9 @@ use std::time::{Duration, Instant, SystemTime};
 use warmon_domain::passes_debug_line_gate;
 
 use crate::PlatformError;
-use crate::mem_scan::{extract_best_authz_token, extract_inventory_json_from_slice};
+use crate::mem_scan::{
+    chunk_has_authz_marker, extract_best_authz_token, extract_inventory_json_from_slice,
+};
 use crate::traits::{
     AudioPlayer, CUSTOM_SOUND_MAX_BYTES, CaptureTransportKind, CapturedRgbaFrame,
     DebugStreamSource, GameAuthToken, GameMemoryReader, GameProcessTracker, GameWindowBounds,
@@ -24,7 +26,7 @@ use crate::traits::{
 
 const MAX_REGION_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const AUTHZ_CHUNK_BYTES: usize = 16 * 1024 * 1024;
-const CHUNK_OVERLAP_BYTES: usize = 256;
+const CHUNK_OVERLAP_BYTES: usize = 4096;
 const SCAN_BUDGET: Duration = Duration::from_secs(2);
 const PROTON_MAX_CHUNK: usize = 256 * 1024;
 
@@ -241,7 +243,7 @@ impl LinuxMemoryReader {
                 match mem.read(&mut buf) {
                     Ok(n) if n > 0 => {
                         buf.truncate(n);
-                        if buf.windows(10).any(|w| w == b"accountId=") {
+                        if chunk_has_authz_marker(&buf) {
                             collected_chunks.push(buf);
                         }
                         if n <= CHUNK_OVERLAP_BYTES {
