@@ -28,7 +28,48 @@ fn humanize_riven_tag(tag: &str) -> String {
         .unwrap_or(tail)
         .strip_suffix("Mod")
         .unwrap_or(tail);
-    warmon_app::state::humanize_internal_path(cleaned)
+    match cleaned {
+        "FireIterations" => "Multishot".to_owned(),
+        "StunChance" => "Status Chance".to_owned(),
+        "StunDuration" => "Status Duration".to_owned(),
+        "CritChance" => "Critical Chance".to_owned(),
+        "CritDamage" => "Critical Damage".to_owned(),
+        "DamageAmount" => "Damage".to_owned(),
+        "ElectricityDamage" => "Electricity".to_owned(),
+        "FreezeDamage" => "Cold".to_owned(),
+        "FireDamage" => "Heat".to_owned(),
+        "ToxinDamage" => "Toxin".to_owned(),
+        "ImpactDamage" => "Impact".to_owned(),
+        "PunctureDamage" => "Puncture".to_owned(),
+        "SlashDamage" => "Slash".to_owned(),
+        "ZoomFov" => "Zoom".to_owned(),
+        "FireRate" => "Fire Rate".to_owned(),
+        "ReloadSpeed" => "Reload Speed".to_owned(),
+        "AmmoMax" => "Ammo Maximum".to_owned(),
+        "ClipMax" => "Magazine Capacity".to_owned(),
+        "RecoilReduction" => "Weapon Recoil".to_owned(),
+        "PunctureDepth" => "Punch Through".to_owned(),
+        "ProjectileSpeed" => "Projectile Speed".to_owned(),
+        "MeleeRange" => "Range".to_owned(),
+        "MeleeComboEfficiency" => "Heavy Attack Efficiency".to_owned(),
+        "MeleeComboInitialBonus" => "Initial Combo".to_owned(),
+        "MeleeComboDuration" => "Combo Duration".to_owned(),
+        "MeleeFinisherDamage" => "Finisher Damage".to_owned(),
+        "FactionDamageGrineer" => "Damage to Grineer".to_owned(),
+        "FactionDamageCorpus" => "Damage to Corpus".to_owned(),
+        "FactionDamageInfested" => "Damage to Infested".to_owned(),
+        other => warmon_app::state::humanize_internal_path(other),
+    }
+}
+
+/// Normalize Warframe's 30-bit fixed-point Riven roll value (`0..2^30`) to `[0.0, 1.0]`.
+fn normalize_riven_intensity(raw: f64) -> f64 {
+    let abs = raw.abs();
+    if abs > 1.0 {
+        (abs / 1_073_741_824.0).clamp(0.0, 1.0)
+    } else {
+        abs.clamp(0.0, 1.0)
+    }
 }
 
 fn parse_riven_stats(raw_json: Option<&str>) -> Vec<(String, f64)> {
@@ -52,10 +93,10 @@ fn parse_riven_stats(raw_json: Option<&str>) -> Vec<(String, f64)> {
                     .get("Value")
                     .or_else(|| obj.get("value"))
                     .and_then(Value::as_f64)
-                    .unwrap_or(0.0);
+                    .map_or(0.5, normalize_riven_intensity);
                 out.push((humanize_riven_tag(tag), v));
             } else if let Some(s) = entry.as_str() {
-                out.push((humanize_riven_tag(s), 0.0));
+                out.push((humanize_riven_tag(s), 0.5));
             }
         }
     } else if let Some(obj) = val.as_object() {
@@ -68,7 +109,7 @@ fn parse_riven_stats(raw_json: Option<&str>) -> Vec<(String, f64)> {
             .get("Value")
             .or_else(|| obj.get("value"))
             .and_then(Value::as_f64)
-            .unwrap_or(0.0);
+            .map_or(0.5, normalize_riven_intensity);
         out.push((humanize_riven_tag(tag), v));
     }
     out
@@ -306,32 +347,63 @@ pub fn render_rivens_view(
                                 .child("Decoded stats pending fingerprint metadata"),
                         );
                     } else {
-                        for (name, val) in &buffs {
-                            let val_str = if *val == 0.0 {
-                                "+ ".to_owned()
-                            } else {
-                                format!("+{:.1}% ", val * 100.0)
+                        for (name, intensity) in &buffs {
+                            let sg = grade_riven_intensity(*intensity);
+                            let sg_col = match sg {
+                                RivenGrade::S => theme.semantic.grade_s,
+                                RivenGrade::A => theme.semantic.grade_a,
+                                RivenGrade::B => theme.semantic.grade_b,
+                                RivenGrade::C => theme.semantic.grade_c,
+                                RivenGrade::D | RivenGrade::F => theme.semantic.grade_f,
                             };
                             stats_col = stats_col.child(
                                 div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.palette.success.to_gpui_rgb())
-                                    .child(format!("{val_str}{name}")),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.palette.success.to_gpui_rgb())
+                                            .child(format!("+ {name}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(sg_col.to_gpui_rgb())
+                                            .child(format!(
+                                                "{} ({:.0}%)",
+                                                sg.as_str(),
+                                                intensity * 100.0
+                                            )),
+                                    ),
                             );
                         }
-                        for (name, val) in &curses {
-                            let val_str = if *val == 0.0 {
-                                "- ".to_owned()
-                            } else {
-                                format!("-{:.1}% ", val.abs() * 100.0)
-                            };
+                        for (name, intensity) in &curses {
                             stats_col = stats_col.child(
                                 div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.palette.danger.to_gpui_rgb())
-                                    .child(format!("{val_str}{name}")),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.palette.danger.to_gpui_rgb())
+                                            .child(format!("- {name}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.palette.muted.to_gpui_rgb())
+                                            .child(format!("{:.0}%", intensity * 100.0)),
+                                    ),
                             );
                         }
                     }
