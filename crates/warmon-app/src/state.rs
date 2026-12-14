@@ -1,7 +1,8 @@
 //! Immutable per-domain state snapshots published by `warmon-app` via `tokio::sync::watch`
 //! and consumed directly by `warmon-ui`'s 8-slice `UiStore` (`ADR-0006`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use warmon_domain::{
@@ -94,10 +95,85 @@ pub struct CatalogState {
     pub relic_count: usize,
     pub recipe_count: usize,
     pub hydrated_from_seed: bool,
+    pub syncing: bool,
     pub items: Vec<CatalogItem>,
+    pub items_by_path: HashMap<String, CatalogItem>,
+    pub icon_paths: HashMap<String, PathBuf>,
     pub relics: Vec<CatalogRelic>,
     pub recipes: Vec<CatalogRecipe>,
     pub saved_wiki_searches: Vec<String>,
+}
+
+impl CatalogState {
+    /// Build an O(1) lookup table from `items`.
+    pub fn build_index(items: &[CatalogItem]) -> HashMap<String, CatalogItem> {
+        let mut map = HashMap::with_capacity(items.len());
+        for item in items {
+            map.insert(item.internal_path.as_str().to_owned(), item.clone());
+        }
+        map
+    }
+
+    /// Look up a `CatalogItem` by canonical `InternalPath` (handling `/Lotus/StoreItems/` aliases).
+    pub fn lookup_item(&self, internal_path: &str) -> Option<&CatalogItem> {
+        if let Some(item) = self.items_by_path.get(internal_path) {
+            return Some(item);
+        }
+        if let Some(stripped) = internal_path.strip_prefix("/Lotus/StoreItems/") {
+            let alt = format!("/Lotus/{stripped}");
+            if let Some(item) = self.items_by_path.get(&alt) {
+                return Some(item);
+            }
+        }
+        None
+    }
+
+    /// Resolve a clean human-readable display name for any `InternalPath`.
+    pub fn display_name_for(&self, internal_path: &str) -> String {
+        if let Some(item) = self.lookup_item(internal_path)
+            && !item.name_en.is_empty()
+        {
+            return item.name_en.clone();
+        }
+        humanize_internal_path(internal_path)
+    }
+
+    /// Look up a local disk icon path for `internal_path` (strictly local files, never remote URLs).
+    pub fn local_icon_for(&self, internal_path: &str) -> Option<&PathBuf> {
+        self.icon_paths.get(internal_path).or_else(|| {
+            internal_path
+                .strip_prefix("/Lotus/StoreItems/")
+                .and_then(|s| self.icon_paths.get(&format!("/Lotus/{s}")))
+        })
+    }
+}
+
+/// Convert a raw Warframe internal path tail (`PrimeChassisBlueprint`, `TnoLmgPrime`) into readable text.
+pub fn humanize_internal_path(internal_path: &str) -> String {
+    let tail = internal_path.rsplit('/').next().unwrap_or(internal_path);
+    let mut out = String::with_capacity(tail.len() + 8);
+    let mut prev_lower = false;
+    let mut prev_alpha = false;
+    for ch in tail.chars() {
+        if ch == '_' || ch == '-' {
+            if !out.ends_with(' ') && !out.is_empty() {
+                out.push(' ');
+            }
+            prev_lower = false;
+            prev_alpha = false;
+            continue;
+        }
+        if ((ch.is_ascii_uppercase() && prev_lower) || (ch.is_ascii_digit() && prev_alpha))
+            && !out.is_empty()
+            && !out.ends_with(' ')
+        {
+            out.push(' ');
+        }
+        out.push(ch);
+        prev_lower = ch.is_ascii_lowercase();
+        prev_alpha = ch.is_ascii_alphabetic();
+    }
+    out.trim().to_owned()
 }
 
 /// Slice 7: Market alerts, hit history, notification history, and notification health.

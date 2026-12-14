@@ -1,13 +1,22 @@
-//! `World` 4-tab view (`World` 14 sections, `Arbis` 1-year schedule, `Dailies` UTC checklist,
-//! `Baro` local historical visit planner) (`docs/spec/11-views-liveops-runs-settings.md §2`).
+//! `World` 4-tab view (`World` cycles/fissures/live-ops, `Arbis` schedule with favorite toggles,
+//! `Dailies` interactive UTC checklist with progress bars, `Baro` local visit planner).
 
-use gpui::{AnyElement, IntoElement, ParentElement, Styled, div, px};
-use warmon_app::WorldState;
+use gpui::{
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, div, px,
+};
+use gpui_kit::assets::IconName;
+use warmon_app::{AppCommand, WorldState};
 
-use crate::components::{format_countdown, pill_badge, section_card};
+use crate::components::{
+    empty_state, format_countdown, format_int, kpi_card, progress_bar, section_panel, status_pill,
+    table_row_shell, ui_icon,
+};
 use crate::i18n::{I18n, MsgKey};
 use crate::router::WorldTab;
-use crate::theme::WarMonTheme;
+use crate::shell::ShellRoot;
+use crate::theme::{HexColor, WarMonTheme};
+use crate::views::WorldViewState;
 
 const DAILY_TASKS: &[(&str, &str)] = &[
     ("daily:sortie", "Sortie"),
@@ -33,126 +42,367 @@ const WEEKLY_TASKS: &[(&str, &str)] = &[
     ("weekly:calendar_1999", "1999 Calendar"),
 ];
 
+const FISSURE_ERAS: [Option<&str>; 7] = [
+    None,
+    Some("Lith"),
+    Some("Meso"),
+    Some("Neo"),
+    Some("Axi"),
+    Some("Requiem"),
+    Some("Omnia"),
+];
+
+fn cycle_color(state: &str, theme: &WarMonTheme) -> HexColor {
+    match state.to_ascii_lowercase().as_str() {
+        "day" | "warm" | "fass" | "joy" => theme.palette.primary,
+        "night" | "cold" | "vome" | "sorrow" => theme.palette.accent,
+        "anger" | "fear" => theme.palette.danger,
+        "envy" => theme.palette.success,
+        _ => theme.palette.muted,
+    }
+}
+
+fn cycle_icon(state: &str) -> IconName {
+    match state.to_ascii_lowercase().as_str() {
+        "day" | "warm" | "fass" | "joy" => IconName::Sun,
+        "night" | "cold" | "vome" | "sorrow" => IconName::Moon,
+        _ => IconName::Compass,
+    }
+}
+
+fn tier_color(tier: &str, theme: &WarMonTheme) -> HexColor {
+    match tier.to_ascii_lowercase().as_str() {
+        "lith" => theme.semantic.rarity_common,
+        "meso" => theme.semantic.rarity_uncommon,
+        "neo" => theme.palette.accent,
+        "axi" => theme.palette.primary,
+        "requiem" => theme.palette.danger,
+        "omnia" => theme.semantic.presence_ingame,
+        _ => theme.palette.muted,
+    }
+}
+
 pub fn render_world_view(
     tab: WorldTab,
     state: &WorldState,
+    view_state: &WorldViewState,
     now_sec: u64,
     theme: &WarMonTheme,
     i18n: &I18n,
+    cx: &mut Context<ShellRoot>,
 ) -> AnyElement {
     match tab {
-        WorldTab::World => render_world_sections(state, now_sec, theme, i18n),
-        WorldTab::Arbis => render_arbis_tab(state, now_sec, theme),
-        WorldTab::Dailies => render_dailies_tab(state, now_sec, theme),
-        WorldTab::Baro => render_baro_tab(state, theme, i18n),
+        WorldTab::World => render_world_sections(state, view_state, now_sec, theme, i18n, cx),
+        WorldTab::Arbis => render_arbis_tab(state, view_state, now_sec, theme, cx),
+        WorldTab::Dailies => render_dailies_tab(state, now_sec, theme, cx),
+        WorldTab::Baro => render_baro_tab(state, now_sec, theme, i18n),
     }
 }
 
 fn render_world_sections(
     state: &WorldState,
+    view_state: &WorldViewState,
     now_sec: u64,
     theme: &WarMonTheme,
     i18n: &I18n,
+    cx: &mut Context<ShellRoot>,
 ) -> AnyElement {
     let snap = &state.snapshot;
 
-    // 1. Planetary Cycles (5 cycles with 1s ClockSlice countdowns)
-    let mut cycles_row = div().flex().flex_row().flex_wrap().gap(px(8.0));
+    // 1. Planetary Cycles grid
+    let mut cycles_row = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .gap(px(10.0))
+        .p(px(14.0));
     for c in &snap.cycles {
+        let col = cycle_color(&c.state, theme);
         cycles_row = cycles_row.child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
-                .p(px(8.0))
-                .min_w(px(140.0))
-                .rounded(px(6.0))
+                .gap(px(6.0))
+                .flex_1()
+                .min_w(px(165.0))
+                .p(px(12.0))
+                .rounded(px(8.0))
                 .bg(theme.palette.elevated.to_gpui_rgb())
+                .border_1()
+                .border_color(theme.palette.border.to_gpui_rgb())
+                .border_t_2()
+                .border_color(col.with_alpha(0.75))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(ui_icon(cycle_icon(&c.state), 14.0, col))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.palette.muted.to_gpui_rgb())
+                                        .child(c.label.clone()),
+                                ),
+                        )
+                        .child(status_pill(c.state.clone(), col)),
+                )
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme.palette.foreground.to_gpui_rgb())
+                        .child(format_countdown(c.expiry_ms, now_sec)),
+                )
                 .child(
                     div()
                         .text_xs()
                         .text_color(theme.palette.muted.to_gpui_rgb())
-                        .child(c.label.clone()),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(theme.palette.foreground.to_gpui_rgb())
-                        .child(format!("{} -> {}", c.state, c.next_state)),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.palette.accent.to_gpui_rgb())
-                        .child(format_countdown(c.expiry_ms, now_sec)),
+                        .child(format!("Next: {}", c.next_state)),
                 ),
         );
     }
 
-    // 2. Reset Timers & Steel Path Honors
-    let resets_card = section_card(theme, "Reset Timers & Steel Path Honors")
-        .child(
+    // 2. Reset timers strip + Steel Path Honor
+    let resets_row = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .gap(px(10.0))
+        .child(kpi_card(
+            IconName::Clock,
+            "DAILY RESET (00:00 UTC)",
+            format_countdown(snap.daily_reset_ms, now_sec),
+            "Sortie · Focus · Syndicate Caps",
+            theme.palette.accent,
+            theme,
+        ))
+        .child(kpi_card(
+            IconName::Clock,
+            "WEEKLY RESET (MON UTC)",
+            format_countdown(snap.weekly_reset_ms, now_sec),
+            "Archon · Netracells · Circuit",
+            theme.semantic.presence_ingame,
+            theme,
+        ))
+        .child(kpi_card(
+            IconName::Swords,
+            "CODA / TENET ROTATION",
+            format_countdown(snap.coda_tenet_reset_ms, now_sec),
+            "Ergo Glast & Eleanor 4-day cycle",
+            theme.palette.warning,
+            theme,
+        ))
+        .child(kpi_card(
+            IconName::Shield,
+            "STEEL PATH HONORS",
+            snap.steel_path_honor.clone(),
+            format!("Next: {}", snap.steel_path_next_honor),
+            theme.palette.primary,
+            theme,
+        ));
+
+    // 3. Void Fissures interactive filter bar + dense table
+    let mut filter_bar = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .px(px(14.0))
+        .py(px(10.0))
+        .border_b_1()
+        .border_color(theme.palette.border.to_gpui_rgb());
+
+    let mut era_chips = div().flex().flex_row().flex_wrap().gap(px(6.0));
+    for era in FISSURE_ERAS {
+        let active = view_state.fissure_era == era;
+        let label = era.unwrap_or("All Eras");
+        era_chips = era_chips.child(
+            div()
+                .id(format!("world-fissure-era-{label}"))
+                .cursor_pointer()
+                .px(px(10.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .bg(if active {
+                    theme.palette.primary.with_alpha(0.18)
+                } else {
+                    theme.palette.elevated.to_hsla()
+                })
+                .border_1()
+                .border_color(if active {
+                    theme.palette.primary.with_alpha(0.5)
+                } else {
+                    theme.palette.border.to_hsla()
+                })
+                .text_xs()
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if active {
+                    theme.palette.primary.to_gpui_rgb()
+                } else {
+                    theme.palette.foreground.to_gpui_rgb()
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.view_states.world.fissure_era = era;
+                    cx.notify();
+                }))
+                .child(label),
+        );
+    }
+
+    let mut mode_chips = div().flex().flex_row().gap(px(6.0));
+    for (mode_id, mode_lbl) in [(0u8, "All Modes"), (1, "Normal"), (2, "Steel Path")] {
+        let active = view_state.fissure_mode == mode_id;
+        mode_chips = mode_chips.child(
+            div()
+                .id(format!("world-fissure-mode-{mode_id}"))
+                .cursor_pointer()
+                .px(px(10.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .bg(if active {
+                    theme.palette.accent.with_alpha(0.18)
+                } else {
+                    theme.palette.elevated.to_hsla()
+                })
+                .border_1()
+                .border_color(if active {
+                    theme.palette.accent.with_alpha(0.5)
+                } else {
+                    theme.palette.border.to_hsla()
+                })
+                .text_xs()
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if active {
+                    theme.palette.accent.to_gpui_rgb()
+                } else {
+                    theme.palette.foreground.to_gpui_rgb()
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.view_states.world.fissure_mode = mode_id;
+                    cx.notify();
+                }))
+                .child(mode_lbl),
+        );
+    }
+    filter_bar = filter_bar.child(era_chips).child(mode_chips);
+
+    let filtered_fissures: Vec<_> = snap
+        .fissures
+        .iter()
+        .filter(|f| {
+            view_state
+                .fissure_era
+                .is_none_or(|e| f.tier.eq_ignore_ascii_case(e))
+        })
+        .filter(|f| match view_state.fissure_mode {
+            1 => !f.steel_path,
+            2 => f.steel_path,
+            _ => true,
+        })
+        .collect();
+
+    let mut fissures_panel = section_panel(
+        theme,
+        IconName::Flame,
+        "Void Fissures",
+        Some(status_pill(
+            format!(
+                "{} shown / {} total",
+                filtered_fissures.len(),
+                snap.fissures.len()
+            ),
+            theme.palette.primary,
+        )),
+    )
+    .child(filter_bar);
+
+    if filtered_fissures.is_empty() {
+        fissures_panel = fissures_panel.child(empty_state(
+            IconName::Flame,
+            "No Matching Void Fissures",
+            if snap.fissures.is_empty() {
+                i18n.t(MsgKey::WorldNoFissures)
+            } else {
+                "Try clearing the Era or Steel Path filter."
+            },
+            theme,
+        ));
+    } else {
+        // Table column header
+        fissures_panel = fissures_panel.child(
             div()
                 .flex()
                 .flex_row()
-                .flex_wrap()
-                .gap(px(12.0))
-                .child(div().text_xs().child(format!(
-                    "Daily Reset (00:00 UTC): {}",
-                    format_countdown(snap.daily_reset_ms, now_sec)
-                )))
-                .child(div().text_xs().child(format!(
-                    "Weekly Reset (Mon 00:00 UTC): {}",
-                    format_countdown(snap.weekly_reset_ms, now_sec)
-                )))
-                .child(div().text_xs().child(format!(
-                    "Coda / Tenet 4-Day Reset: {}",
-                    format_countdown(snap.coda_tenet_reset_ms, now_sec)
-                ))),
-        )
-        .child(
-            div()
+                .items_center()
+                .gap(px(10.0))
+                .px(px(14.0))
+                .py(px(7.0))
+                .bg(theme.palette.elevated.to_gpui_rgb())
+                .border_b_1()
+                .border_color(theme.palette.border.to_gpui_rgb())
                 .text_xs()
-                .text_color(theme.palette.primary.to_gpui_rgb())
-                .child(format!(
-                    "Steel Path Honors: {} (Next: {})",
-                    snap.steel_path_honor, snap.steel_path_next_honor
-                )),
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.palette.muted.to_gpui_rgb())
+                .child(div().w(px(90.0)).child("ERA"))
+                .child(div().flex_1().child("NODE & MISSION"))
+                .child(div().w(px(120.0)).child("FACTION"))
+                .child(div().w(px(100.0)).child("MODE"))
+                .child(div().w(px(96.0)).text_right().child("TIME LEFT")),
         );
 
-    // 3. Void Fissures
-    let mut fissures_card = section_card(
-        theme,
-        format!("Void Fissures ({} active)", snap.fissures.len()),
-    );
-    if snap.fissures.is_empty() {
-        fissures_card = fissures_card.child(
-            div()
-                .text_xs()
-                .text_color(theme.palette.muted.to_gpui_rgb())
-                .child(i18n.t(MsgKey::WorldNoFissures).to_owned()),
-        );
-    } else {
-        for f in snap.fissures.iter().take(12) {
-            fissures_card = fissures_card.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .justify_between()
-                    .p(px(6.0))
-                    .rounded(px(4.0))
-                    .bg(theme.palette.elevated.to_gpui_rgb())
-                    .child(div().text_xs().child(format!(
-                        "[{}] {} — {}{}",
-                        f.tier,
-                        f.node,
-                        f.mission_type,
-                        if f.steel_path { " (SP)" } else { "" }
-                    )))
+        for (idx, f) in filtered_fissures.iter().enumerate() {
+            let t_col = tier_color(&f.tier, theme);
+            fissures_panel = fissures_panel.child(
+                table_row_shell(idx, theme)
+                    .child(div().w(px(90.0)).child(status_pill(f.tier.clone(), t_col)))
+                    .child(
+                        div().flex_1().flex().flex_col().child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.palette.foreground.to_gpui_rgb())
+                                .child(format!("{} — {}", f.mission_type, f.node)),
+                        ),
+                    )
                     .child(
                         div()
+                            .w(px(120.0))
                             .text_xs()
+                            .text_color(theme.palette.muted.to_gpui_rgb())
+                            .child(f.faction.clone()),
+                    )
+                    .child(div().w(px(100.0)).child(if f.steel_path {
+                        status_pill("Steel Path", theme.semantic.presence_ingame)
+                    } else if f.is_storm {
+                        status_pill("Void Storm", theme.palette.accent)
+                    } else {
+                        status_pill("Normal", theme.palette.muted)
+                    }))
+                    .child(
+                        div()
+                            .w(px(96.0))
+                            .text_right()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.palette.accent.to_gpui_rgb())
                             .child(format_countdown(f.expiry_ms, now_sec)),
                     ),
@@ -160,7 +410,75 @@ fn render_world_sections(
         }
     }
 
-    // 4. Baro Live, Darvo, Invasions, Nightwave, Sortie/Archon, Vendors, Bounties
+    // 4. Live Ops 2-Column Panel: Invasions + Nightwave/Baro
+    let mut inv_body = div().flex().flex_col().gap(px(8.0)).p(px(14.0));
+    if snap.invasions.is_empty() {
+        inv_body = inv_body.child(
+            div()
+                .text_xs()
+                .text_color(theme.palette.muted.to_gpui_rgb())
+                .child("No active invasions reported in current world state."),
+        );
+    } else {
+        for inv in snap.invasions.iter().take(8) {
+            let pct = (inv.completion_pct / 100.0).clamp(0.0, 1.0) as f32;
+            inv_body = inv_body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(theme.palette.elevated.to_gpui_rgb())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .text_xs()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(inv.node.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_color(theme.palette.muted.to_gpui_rgb())
+                                    .child(format!("{:.1}%", inv.completion_pct)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .text_xs()
+                            .child(
+                                div().text_color(theme.palette.accent.to_gpui_rgb()).child(
+                                    inv.attacker_reward
+                                        .clone()
+                                        .unwrap_or_else(|| "—".to_owned()),
+                                ),
+                            )
+                            .child(
+                                div().text_color(theme.palette.primary.to_gpui_rgb()).child(
+                                    inv.defender_reward
+                                        .clone()
+                                        .unwrap_or_else(|| "—".to_owned()),
+                                ),
+                            ),
+                    )
+                    .child(progress_bar(
+                        pct,
+                        theme.palette.accent,
+                        theme.palette.background,
+                        5.0,
+                    )),
+            );
+        }
+    }
+
+    let mut ops_body = div().flex().flex_col().gap(px(10.0)).p(px(14.0));
     let baro_summary = match &snap.baro {
         Some(b) if b.active => format!(
             "Active at {} ({} items) — departs in {}",
@@ -173,190 +491,591 @@ fn render_world_sections(
             b.location,
             format_countdown(b.activation_ms, now_sec)
         ),
-        None => "Offline — view Baro tab for local historical visit planner.".to_owned(),
+        None => "Offline — see Baro tab for historical visit planner.".to_owned(),
     };
-
-    let live_ops_card = section_card(
-        theme,
-        "Live Operations (Baro · Invasions · Nightwave · Sortie · Archon)",
-    )
-    .child(
-        div()
-            .text_xs()
-            .child(format!("Baro Ki'Teer: {baro_summary}")),
-    )
-    .child(div().text_xs().child(format!(
-        "Invasions: {} active · Bounties: {} pools · Vendor Weapons: {}",
-        snap.invasions.len(),
-        snap.bounties.len(),
-        snap.vendor_weapons.len()
-    )))
-    .child(div().text_xs().child(format!(
-        "Nightwave Active Acts: {} · Source: {}",
-        snap.nightwave.as_ref().map_or(0, |n| n.active_acts.len()),
-        snap.source
-    )));
-
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(12.0))
-        .child(section_card(theme, "Planetary Cycles").child(cycles_row))
-        .child(resets_card)
-        .child(fissures_card)
-        .child(live_ops_card)
-        .into_any_element()
-}
-
-fn render_arbis_tab(state: &WorldState, now_sec: u64, theme: &WarMonTheme) -> AnyElement {
-    let mut card = section_card(
-        theme,
-        format!(
-            "Arbitration Schedule ({} entries cached)",
-            state.arbi_schedule.len()
-        ),
-    );
-    let upcoming: Vec<_> = state
-        .arbi_schedule
-        .iter()
-        .filter(|e| (e.epoch_sec as u64) + 3_600 >= now_sec)
-        .take(24)
-        .collect();
-    let display = if upcoming.is_empty() {
-        state.arbi_schedule.iter().take(24).collect::<Vec<_>>()
-    } else {
-        upcoming
-    };
-
-    for entry in display {
-        let is_fav = state.favorite_arbi_nodes.contains(&entry.node_id);
-        card = card.child(
+    ops_body = ops_body
+        .child(
             div()
-                .flex()
-                .flex_row()
-                .justify_between()
-                .p(px(6.0))
-                .rounded(px(4.0))
+                .p(px(10.0))
+                .rounded(px(8.0))
                 .bg(theme.palette.elevated.to_gpui_rgb())
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.palette.primary.to_gpui_rgb())
+                        .child("Baro Ki'Teer"),
+                )
+                .child(div().text_xs().child(baro_summary)),
+        )
+        .child(
+            div()
+                .p(px(10.0))
+                .rounded(px(8.0))
+                .bg(theme.palette.elevated.to_gpui_rgb())
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.palette.accent.to_gpui_rgb())
+                        .child("Nightwave & Live Feeds"),
+                )
                 .child(div().text_xs().child(format!(
-                    "{} {}",
-                    if is_fav { "★" } else { "☆" },
-                    entry.node_id
+                    "Nightwave Active Acts: {} · Bounties: {} · Vendor Weapons: {}",
+                    snap.nightwave.as_ref().map_or(0, |n| n.active_acts.len()),
+                    snap.bounties.len(),
+                    snap.vendor_weapons.len()
                 )))
                 .child(
                     div()
                         .text_xs()
                         .text_color(theme.palette.muted.to_gpui_rgb())
-                        .child(format!("UTC epoch {}", entry.epoch_sec)),
+                        .child(format!("WorldState Feed Source: {}", snap.source)),
                 ),
         );
-    }
-    card.into_any_element()
+
+    let live_ops_row = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .gap(px(12.0))
+        .child(
+            section_panel(
+                theme,
+                IconName::Swords,
+                "Active Invasions",
+                Some(status_pill(
+                    format!("{} active", snap.invasions.len()),
+                    theme.palette.accent,
+                )),
+            )
+            .flex_1()
+            .min_w(px(340.0))
+            .child(inv_body),
+        )
+        .child(
+            section_panel(theme, IconName::Sparkles, "Void Trader & Nightwave", None)
+                .flex_1()
+                .min_w(px(320.0))
+                .child(ops_body),
+        );
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .child(
+            section_panel(theme, IconName::Globe, "Planetary & Duviri Cycles", None)
+                .child(cycles_row),
+        )
+        .child(resets_row)
+        .child(fissures_panel)
+        .child(live_ops_row)
+        .into_any_element()
 }
 
-fn render_dailies_tab(state: &WorldState, now_sec: u64, theme: &WarMonTheme) -> AnyElement {
-    let mut daily_card = section_card(
+fn render_arbis_tab(
+    state: &WorldState,
+    view_state: &WorldViewState,
+    now_sec: u64,
+    theme: &WarMonTheme,
+    cx: &mut Context<ShellRoot>,
+) -> AnyElement {
+    let fav_only = view_state.arbi_favorites_only;
+    let upcoming: Vec<_> = state
+        .arbi_schedule
+        .iter()
+        .filter(|e| (e.epoch_sec as u64) + 3_600 >= now_sec)
+        .filter(|e| !fav_only || state.favorite_arbi_nodes.contains(&e.node_id))
+        .take(48)
+        .collect();
+
+    let display = if upcoming.is_empty() && !fav_only {
+        state.arbi_schedule.iter().take(48).collect::<Vec<_>>()
+    } else {
+        upcoming
+    };
+
+    let fav_toggle = div()
+        .id("arbi-fav-toggle")
+        .cursor_pointer()
+        .px(px(10.0))
+        .py(px(4.0))
+        .rounded(px(6.0))
+        .bg(if fav_only {
+            theme.palette.primary.with_alpha(0.18)
+        } else {
+            theme.palette.elevated.to_hsla()
+        })
+        .border_1()
+        .border_color(if fav_only {
+            theme.palette.primary.with_alpha(0.5)
+        } else {
+            theme.palette.border.to_hsla()
+        })
+        .text_xs()
+        .text_color(if fav_only {
+            theme.palette.primary.to_gpui_rgb()
+        } else {
+            theme.palette.foreground.to_gpui_rgb()
+        })
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.view_states.world.arbi_favorites_only =
+                !this.view_states.world.arbi_favorites_only;
+            cx.notify();
+        }))
+        .child(format!(
+            "★ Favorites Only ({})",
+            state.favorite_arbi_nodes.len()
+        ))
+        .into_any_element();
+
+    let mut panel = section_panel(
         theme,
+        IconName::Activity,
         format!(
-            "Daily Checklist — Resets in {}",
-            format_countdown(state.snapshot.daily_reset_ms, now_sec)
+            "Arbitration Schedule ({} entries cached)",
+            format_int(state.arbi_schedule.len() as i64)
         ),
+        Some(fav_toggle),
     );
+
+    if display.is_empty() {
+        panel = panel.child(empty_state(
+            IconName::Activity,
+            "No Arbitrations Matching Filter",
+            "Refresh Catalog to sync browse.wf/arbys.txt or turn off Favorites Only.",
+            theme,
+        ));
+    } else {
+        for (idx, entry) in display.iter().enumerate() {
+            let is_fav = state.favorite_arbi_nodes.contains(&entry.node_id);
+            let node_id = entry.node_id.clone();
+            let start_sec = entry.epoch_sec as u64;
+            let end_sec = start_sec.saturating_add(3_600);
+            let is_live = start_sec <= now_sec && now_sec < end_sec;
+            let timing_str = if is_live {
+                format!("LIVE · {} left", format_countdown(end_sec * 1_000, now_sec))
+            } else if start_sec > now_sec {
+                format!("In {}", format_countdown(start_sec * 1_000, now_sec))
+            } else {
+                format!("Epoch {}", entry.epoch_sec)
+            };
+
+            panel = panel.child(
+                table_row_shell(idx, theme)
+                    .child(
+                        div()
+                            .id(format!("arbi-fav-{idx}-{}", entry.node_id))
+                            .cursor_pointer()
+                            .p(px(4.0))
+                            .rounded(px(4.0))
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                this.dispatch(AppCommand::ToggleArbiFavorite {
+                                    node_id: node_id.clone(),
+                                });
+                            }))
+                            .child(ui_icon(
+                                if is_fav {
+                                    IconName::StarFill
+                                } else {
+                                    IconName::Star
+                                },
+                                15.0,
+                                if is_fav {
+                                    theme.palette.primary
+                                } else {
+                                    theme.palette.muted
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .font_weight(if is_live {
+                                FontWeight::BOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(theme.palette.foreground.to_gpui_rgb())
+                            .child(entry.node_id.clone()),
+                    )
+                    .child(if is_live {
+                        status_pill(timing_str, theme.palette.success)
+                    } else {
+                        status_pill(timing_str, theme.palette.accent)
+                    }),
+            );
+        }
+    }
+
+    panel.into_any_element()
+}
+
+fn render_dailies_tab(
+    state: &WorldState,
+    now_sec: u64,
+    theme: &WarMonTheme,
+    cx: &mut Context<ShellRoot>,
+) -> AnyElement {
+    let daily_done = DAILY_TASKS
+        .iter()
+        .filter(|(k, _)| state.checked_dailies.contains(*k))
+        .count();
+    let weekly_done = WEEKLY_TASKS
+        .iter()
+        .filter(|(k, _)| state.checked_dailies.contains(*k))
+        .count();
+
+    let mut daily_body =
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .p(px(14.0))
+            .child(div().pb(px(6.0)).child(progress_bar(
+                daily_done as f32 / DAILY_TASKS.len() as f32,
+                theme.palette.success,
+                theme.palette.elevated,
+                6.0,
+            )));
     for (key, label) in DAILY_TASKS {
         let checked = state.checked_dailies.contains(*key);
-        daily_card = daily_card.child(
+        let key_owned = (*key).to_owned();
+        daily_body = daily_body.child(
             div()
+                .id(format!("daily-item-{key}"))
+                .cursor_pointer()
                 .flex()
                 .flex_row()
-                .gap(px(8.0))
-                .p(px(4.0))
-                .child(div().text_xs().child(if checked { "[x]" } else { "[ ]" }))
-                .child(div().text_xs().child(*label)),
+                .items_center()
+                .justify_between()
+                .p(px(10.0))
+                .rounded(px(8.0))
+                .bg(if checked {
+                    theme.palette.success.with_alpha(0.08)
+                } else {
+                    theme.palette.elevated.to_hsla()
+                })
+                .border_1()
+                .border_color(if checked {
+                    theme.palette.success.with_alpha(0.35)
+                } else {
+                    theme.palette.border.to_hsla()
+                })
+                .on_click(cx.listener(move |this, _, _, _| {
+                    this.dispatch(AppCommand::ToggleDailyPin {
+                        key: key_owned.clone(),
+                        checked: !checked,
+                    });
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(ui_icon(
+                            if checked {
+                                IconName::CircleCheck
+                            } else {
+                                IconName::Clock
+                            },
+                            15.0,
+                            if checked {
+                                theme.palette.success
+                            } else {
+                                theme.palette.muted
+                            },
+                        ))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if checked {
+                                    theme.palette.muted.to_gpui_rgb()
+                                } else {
+                                    theme.palette.foreground.to_gpui_rgb()
+                                })
+                                .child(*label),
+                        ),
+                )
+                .child(status_pill(
+                    if checked { "Done" } else { "Pending" },
+                    if checked {
+                        theme.palette.success
+                    } else {
+                        theme.palette.muted
+                    },
+                )),
         );
     }
 
-    let mut weekly_card = section_card(
-        theme,
-        format!(
-            "Weekly Checklist — Resets in {}",
-            format_countdown(state.snapshot.weekly_reset_ms, now_sec)
-        ),
-    );
+    let mut weekly_body =
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .p(px(14.0))
+            .child(div().pb(px(6.0)).child(progress_bar(
+                weekly_done as f32 / WEEKLY_TASKS.len() as f32,
+                theme.palette.primary,
+                theme.palette.elevated,
+                6.0,
+            )));
     for (key, label) in WEEKLY_TASKS {
         let checked = state.checked_dailies.contains(*key);
-        weekly_card = weekly_card.child(
+        let key_owned = (*key).to_owned();
+        weekly_body = weekly_body.child(
             div()
+                .id(format!("weekly-item-{key}"))
+                .cursor_pointer()
                 .flex()
                 .flex_row()
-                .gap(px(8.0))
-                .p(px(4.0))
-                .child(div().text_xs().child(if checked { "[x]" } else { "[ ]" }))
-                .child(div().text_xs().child(*label)),
+                .items_center()
+                .justify_between()
+                .p(px(10.0))
+                .rounded(px(8.0))
+                .bg(if checked {
+                    theme.palette.primary.with_alpha(0.08)
+                } else {
+                    theme.palette.elevated.to_hsla()
+                })
+                .border_1()
+                .border_color(if checked {
+                    theme.palette.primary.with_alpha(0.35)
+                } else {
+                    theme.palette.border.to_hsla()
+                })
+                .on_click(cx.listener(move |this, _, _, _| {
+                    this.dispatch(AppCommand::ToggleDailyPin {
+                        key: key_owned.clone(),
+                        checked: !checked,
+                    });
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(ui_icon(
+                            if checked {
+                                IconName::CircleCheck
+                            } else {
+                                IconName::Clock
+                            },
+                            15.0,
+                            if checked {
+                                theme.palette.primary
+                            } else {
+                                theme.palette.muted
+                            },
+                        ))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if checked {
+                                    theme.palette.muted.to_gpui_rgb()
+                                } else {
+                                    theme.palette.foreground.to_gpui_rgb()
+                                })
+                                .child(*label),
+                        ),
+                )
+                .child(status_pill(
+                    if checked { "Done" } else { "Pending" },
+                    if checked {
+                        theme.palette.primary
+                    } else {
+                        theme.palette.muted
+                    },
+                )),
         );
     }
 
     div()
         .flex()
-        .flex_col()
-        .gap(px(12.0))
-        .child(daily_card)
-        .child(weekly_card)
+        .flex_row()
+        .flex_wrap()
+        .gap(px(14.0))
+        .child(
+            section_panel(
+                theme,
+                IconName::CircleCheck,
+                format!("Daily Checklist ({daily_done}/{})", DAILY_TASKS.len()),
+                Some(status_pill(
+                    format!(
+                        "Reset {}",
+                        format_countdown(state.snapshot.daily_reset_ms, now_sec)
+                    ),
+                    theme.palette.accent,
+                )),
+            )
+            .flex_1()
+            .min_w(px(340.0))
+            .child(daily_body),
+        )
+        .child(
+            section_panel(
+                theme,
+                IconName::CircleCheck,
+                format!("Weekly Checklist ({weekly_done}/{})", WEEKLY_TASKS.len()),
+                Some(status_pill(
+                    format!(
+                        "Reset {}",
+                        format_countdown(state.snapshot.weekly_reset_ms, now_sec)
+                    ),
+                    theme.palette.primary,
+                )),
+            )
+            .flex_1()
+            .min_w(px(340.0))
+            .child(weekly_body),
+        )
         .into_any_element()
 }
 
-fn render_baro_tab(state: &WorldState, theme: &WarMonTheme, i18n: &I18n) -> AnyElement {
-    let mut card = section_card(
-        theme,
-        format!(
-            "Baro Ki'Teer Local Historical Planner ({} tracked items)",
-            state.baro_history.len()
-        ),
-    );
-    for item in state.baro_history.iter().take(40) {
-        let avg_str = item
-            .median_interval_days
-            .map_or_else(|| "—".to_owned(), |d| format!("{d:.0}d median"));
-        card = card.child(
-            div()
-                .flex()
-                .flex_row()
-                .justify_between()
-                .items_center()
-                .p(px(6.0))
-                .rounded(px(4.0))
-                .bg(theme.palette.elevated.to_gpui_rgb())
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap(px(8.0))
-                        .items_center()
-                        .child(div().text_xs().child(item.item_name.clone()))
-                        .child(pill_badge(
-                            format!("{}x", item.appearances),
-                            theme.palette.accent,
-                            theme.palette.surface,
-                        ))
-                        .child(if item.overdue {
-                            pill_badge(
-                                i18n.t(MsgKey::WorldBaroOverdue),
-                                theme.palette.warning,
-                                theme.palette.surface,
-                            )
-                        } else {
-                            pill_badge(avg_str.clone(), theme.palette.muted, theme.palette.surface)
-                        }),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.semantic.currency_ducats.to_gpui_rgb())
-                        .child(
-                            item.ducats
-                                .map_or_else(|| "—".to_owned(), |d| format!("{d} Ducats")),
-                        ),
-                ),
+fn render_baro_tab(
+    state: &WorldState,
+    now_sec: u64,
+    theme: &WarMonTheme,
+    _i18n: &I18n,
+) -> AnyElement {
+    let mut root = div().flex().flex_col().gap(px(14.0));
+
+    if let Some(ref b) = state.snapshot.baro {
+        let status_lbl = if b.active {
+            format!(
+                "Active at {} · departs in {}",
+                b.location,
+                format_countdown(b.expiry_ms, now_sec)
+            )
+        } else {
+            format!(
+                "Arriving at {} in {}",
+                b.location,
+                format_countdown(b.activation_ms, now_sec)
+            )
+        };
+        let mut live_panel = section_panel(
+            theme,
+            IconName::Sparkles,
+            "Baro Ki'Teer — Live Visit",
+            Some(status_pill(
+                status_lbl,
+                if b.active {
+                    theme.palette.success
+                } else {
+                    theme.palette.primary
+                },
+            )),
         );
+        if b.inventory.is_empty() {
+            live_panel = live_panel.child(
+                div()
+                    .p(px(14.0))
+                    .text_xs()
+                    .text_color(theme.palette.muted.to_gpui_rgb())
+                    .child("Baro is currently away in the Void. Browse historical visit cadences below."),
+            );
+        } else {
+            for (idx, it) in b.inventory.iter().enumerate() {
+                live_panel = live_panel.child(
+                    table_row_shell(idx, theme)
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(it.item_name.clone()),
+                        )
+                        .child(status_pill(
+                            format!("{} Ducats", format_int(i64::from(it.ducats))),
+                            theme.semantic.currency_ducats,
+                        ))
+                        .child(
+                            div()
+                                .w(px(110.0))
+                                .text_right()
+                                .text_xs()
+                                .text_color(theme.semantic.currency_credits.to_gpui_rgb())
+                                .child(format!("{} cr", format_int(it.credits))),
+                        ),
+                );
+            }
+        }
+        root = root.child(live_panel);
     }
-    card.into_any_element()
+
+    let mut history_panel = section_panel(
+        theme,
+        IconName::Clock,
+        "Baro Historical Visit Planner",
+        Some(status_pill(
+            format!("{} tracked items", state.baro_history.len()),
+            theme.palette.accent,
+        )),
+    );
+    if state.baro_history.is_empty() {
+        history_panel = history_panel.child(empty_state(
+            IconName::Sparkles,
+            "No Historical Baro Data",
+            "Sync Baro history or wait for the next Void Trader visit to populate return intervals.",
+            theme,
+        ));
+    } else {
+        for (idx, h) in state.baro_history.iter().take(40).enumerate() {
+            let avg_str = h
+                .avg_interval_days
+                .map_or_else(|| "—".to_owned(), |d| format!("{d:.0}d avg"));
+            let days_ago = ((now_sec as i64)
+                .saturating_sub(h.last_seen_ms / 1_000)
+                .max(0)) as f64
+                / 86_400.0;
+            let est_str = if h.overdue {
+                "Overdue".to_owned()
+            } else if let Some(next_ms) = h.estimated_next_ms {
+                format!("~{}", format_countdown(next_ms.max(0) as u64, now_sec))
+            } else {
+                "—".to_owned()
+            };
+            history_panel = history_panel.child(
+                table_row_shell(idx, theme)
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(h.item_name.clone()),
+                    )
+                    .child(status_pill(
+                        format!("{} visits", h.appearances),
+                        theme.palette.muted,
+                    ))
+                    .child(status_pill(
+                        format!("{days_ago:.0}d ago · {avg_str}"),
+                        theme.palette.accent,
+                    ))
+                    .child(status_pill(
+                        est_str,
+                        if h.overdue {
+                            theme.palette.warning
+                        } else {
+                            theme.palette.primary
+                        },
+                    )),
+            );
+        }
+    }
+    root = root.child(history_panel);
+    root.into_any_element()
 }

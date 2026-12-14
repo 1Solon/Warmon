@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use gpui::{Global, Hsla, Rgba, rgb};
+use gpui::{App, Global, Hsla, Rgba, rgb};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +34,13 @@ impl HexColor {
 
     pub fn to_hsla(self) -> Hsla {
         self.to_gpui_rgb().into()
+    }
+
+    /// Return this color as `Hsla` with an explicit alpha channel (`0.0..=1.0`).
+    pub fn with_alpha(self, alpha: f32) -> Hsla {
+        let mut h: Hsla = self.to_gpui_rgb().into();
+        h.a = alpha.clamp(0.0, 1.0);
+        h
     }
 }
 
@@ -208,21 +215,50 @@ impl WarMonTheme {
                 id: "orokin-dark".to_owned(),
                 name: "Orokin Dark".to_owned(),
                 palette: BasePalette {
-                    background: HexColor(0x000F_1117),
-                    surface: HexColor(0x0016_1922),
-                    elevated: HexColor(0x001E_2330),
-                    foreground: HexColor(0x00EC_EFF4),
-                    muted: HexColor(0x009A_A3B2),
-                    border: HexColor(0x002B_3245),
-                    primary: HexColor(0x00D8_B45C),
-                    accent: HexColor(0x0056_B6C2),
-                    success: HexColor(0x004A_DE80),
-                    warning: HexColor(0x00F5_9E0B),
+                    background: HexColor(0x000B_0E14),
+                    surface: HexColor(0x0012_1620),
+                    elevated: HexColor(0x001A_2030),
+                    foreground: HexColor(0x00F0_F4FA),
+                    muted: HexColor(0x0094_A0B8),
+                    border: HexColor(0x0025_2E42),
+                    primary: HexColor(0x00E4_BC60),
+                    accent: HexColor(0x0038_BDF8),
+                    success: HexColor(0x0034_D399),
+                    warning: HexColor(0x00FB_BF24),
                     danger: HexColor(0x00F8_7171),
                 },
                 semantic: semantic_dark,
             },
         }
+    }
+
+    pub fn is_light(&self) -> bool {
+        relative_luminance(self.palette.background) > 0.4
+    }
+
+    /// Synchronize `gpui-kit`'s global component theme with this `WarMonTheme` so native inputs,
+    /// carets, selections, and scrollbars match WarMon's active palette seamlessly.
+    pub fn sync_gpui_kit(&self, cx: &mut App) {
+        let mode = if self.is_light() {
+            gpui_kit::component::ThemeMode::Light
+        } else {
+            gpui_kit::component::ThemeMode::Dark
+        };
+        gpui_kit::component::Theme::change(mode, None, cx);
+        let kit_theme = gpui_kit::component::Theme::global_mut(cx);
+        kit_theme.colors.background = self.palette.background.to_hsla();
+        kit_theme.colors.foreground = self.palette.foreground.to_hsla();
+        kit_theme.colors.muted = self.palette.elevated.to_hsla();
+        kit_theme.colors.muted_foreground = self.palette.muted.to_hsla();
+        kit_theme.colors.border = self.palette.border.to_hsla();
+        kit_theme.colors.input = self.palette.border.to_hsla();
+        kit_theme.colors.primary = self.palette.primary.to_hsla();
+        kit_theme.colors.primary_foreground = self.palette.background.to_hsla();
+        kit_theme.colors.accent = self.palette.elevated.to_hsla();
+        kit_theme.colors.accent_foreground = self.palette.foreground.to_hsla();
+        kit_theme.colors.ring = self.palette.primary.with_alpha(0.65);
+        kit_theme.colors.caret = self.palette.primary.to_hsla();
+        kit_theme.colors.selection = self.palette.primary.with_alpha(0.24);
     }
 
     /// Evaluate WCAG AA contrast health between primary text and background/surface.

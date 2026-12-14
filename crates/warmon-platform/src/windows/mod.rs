@@ -68,7 +68,7 @@ impl GameProcessTracker for WindowsProcessTracker {
             EnumProcesses(
                 pids.as_mut_ptr(),
                 (pids.len() * std::mem::size_of::<u32>()) as u32,
-                &mut bytes_returned,
+                &raw mut bytes_returned,
             )
         };
         if ok.is_err() {
@@ -86,7 +86,12 @@ impl GameProcessTracker for WindowsProcessTracker {
             let mut len = buf.len() as u32;
             // SAFETY: `h` is a valid process handle and `buf` has capacity `len`.
             let res = unsafe {
-                QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+                QueryFullProcessImageNameW(
+                    h,
+                    PROCESS_NAME_WIN32,
+                    PWSTR(buf.as_mut_ptr()),
+                    &raw mut len,
+                )
             };
             // SAFETY: Closing our owned handle.
             let _ = unsafe { CloseHandle(h) };
@@ -188,7 +193,7 @@ impl WindowsMemoryReader {
                 VirtualQueryEx(
                     handle,
                     Some(addr as *const std::ffi::c_void),
-                    &mut mbi,
+                    &raw mut mbi,
                     std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
                 )
             };
@@ -265,7 +270,7 @@ impl GameMemoryReader for WindowsMemoryReader {
                 VirtualQueryEx(
                     handle,
                     Some(addr as *const std::ffi::c_void),
-                    &mut mbi,
+                    &raw mut mbi,
                     std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
                 )
             };
@@ -287,7 +292,7 @@ impl GameMemoryReader for WindowsMemoryReader {
                         mbi.BaseAddress,
                         buf.as_mut_ptr().cast(),
                         buf.len(),
-                        Some(&mut read_len),
+                        Some(&raw mut read_len),
                     )
                 };
                 if ok.is_ok()
@@ -344,8 +349,7 @@ impl DebugStreamSource for WindowsDbwinStream {
     fn poll_lines(&self) -> Vec<String> {
         self.buffer
             .lock()
-            .map(|mut g| std::mem::take(&mut *g))
-            .unwrap_or_default()
+            .map_or_default(|mut g| std::mem::take(&mut *g))
     }
 }
 
@@ -447,7 +451,7 @@ impl SecretStore for WindowsSecretStore {
                 PCWSTR(target.as_ptr()),
                 CRED_TYPE_GENERIC,
                 None,
-                &mut cred_ptr,
+                &raw mut cred_ptr,
             )
         };
         if res.is_err() || cred_ptr.is_null() {
@@ -479,7 +483,7 @@ impl SecretStore for WindowsSecretStore {
         };
         // SAFETY: `target` and `blob` outlive the `CredWriteW` call.
         unsafe {
-            CredWriteW(&cred, 0)
+            CredWriteW(&raw const cred, 0)
                 .map_err(|e| PlatformError::Ipc(format!("CredWriteW failed: {e}")))?;
         }
         Ok(())
@@ -516,14 +520,14 @@ impl GameWindowTracker for WindowsGameWindowTracker {
                 return None;
             }
             let mut client = RECT::default();
-            GetClientRect(hwnd, &mut client).ok()?;
+            GetClientRect(hwnd, &raw mut client).ok()?;
             let cw = (client.right - client.left).max(0) as u32;
             let ch = (client.bottom - client.top).max(0) as u32;
             if cw < 320 || ch < 240 {
                 return None;
             }
             let mut origin = POINT { x: 0, y: 0 };
-            if !ClientToScreen(hwnd, &mut origin).as_bool() {
+            if !ClientToScreen(hwnd, &raw mut origin).as_bool() {
                 return None;
             }
             let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -531,7 +535,7 @@ impl GameWindowTracker for WindowsGameWindowTracker {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                 ..Default::default()
             };
-            let monitor_rect = if GetMonitorInfoW(monitor, &mut mi).as_bool() {
+            let monitor_rect = if GetMonitorInfoW(monitor, &raw mut mi).as_bool() {
                 PixelRect {
                     x: mi.rcMonitor.left,
                     y: mi.rcMonitor.top,
@@ -623,7 +627,7 @@ impl ScreenCapturer for WindowsGdiCapturer {
                     0,
                     rect.height,
                     Some(bgra.as_mut_ptr().cast::<c_void>()),
-                    &mut bmi,
+                    &raw mut bmi,
                     DIB_RGB_COLORS,
                 )
             } else {
@@ -637,7 +641,7 @@ impl ScreenCapturer for WindowsGdiCapturer {
                 return Err(PlatformError::Ipc("BitBlt/GetDIBits failed".into()));
             }
             let mut rgba = Vec::with_capacity(bgra.len());
-            for px in bgra.chunks_exact(4) {
+            for px in bgra.as_chunks::<4>().0 {
                 rgba.push(px[2]);
                 rgba.push(px[1]);
                 rgba.push(px[0]);
@@ -689,7 +693,7 @@ impl SystemOcr for WindowsWinRtSystemOcr {
         .map_err(|e| PlatformError::Ipc(e.to_string()))?;
 
         let mut bgra = Vec::with_capacity(rgba.len());
-        for px in rgba.chunks_exact(4) {
+        for px in rgba.as_chunks::<4>().0 {
             bgra.push(px[2]);
             bgra.push(px[1]);
             bgra.push(px[0]);

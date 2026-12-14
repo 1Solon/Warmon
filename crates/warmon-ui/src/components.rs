@@ -1,9 +1,74 @@
-//! Shared high-density GPUI UI primitives, countdown leaves, and unified Sheet inspector types.
+//! Shared high-density GPUI UI primitives, Lucide icon helpers, local item artwork thumbnails,
+//! KPI cards, progress bars, countdown leaves, and unified right-hand Inspector Sheet.
 
-use gpui::{AnyElement, Div, IntoElement, ParentElement, Styled, div, px};
+use gpui::{
+    AnyElement, Div, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement, Styled,
+    StyledImage, div, img, px, svg,
+};
+use gpui_kit::assets::IconName;
+use warmon_app::CatalogState;
 use warmon_domain::{CatalogItem, CatalogRelic, InternalPath};
 
+use crate::image_cache::WarMonImageCache;
 use crate::theme::{HexColor, WarMonTheme};
+
+/// Render a crisp Lucide SVG vector icon from `gpui_kit::assets::AllAssets`.
+pub fn ui_icon(name: IconName, size_px: f32, color: HexColor) -> AnyElement {
+    svg()
+        .path(name.path())
+        .flex_shrink_0()
+        .size(px(size_px))
+        .text_color(color.to_gpui_rgb())
+        .into_any_element()
+}
+
+/// Format an integer with thousands commas (`1245800` -> `"1,245,800"`).
+pub fn format_int(n: i64) -> String {
+    let neg = n < 0;
+    let abs_str = n.unsigned_abs().to_string();
+    let mut out = String::with_capacity(abs_str.len() + abs_str.len() / 3 + usize::from(neg));
+    if neg {
+        out.push('-');
+    }
+    let len = abs_str.len();
+    for (idx, ch) in abs_str.chars().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Format a large number compactly (`1_250_000` -> `"1.25M"`, `42_800` -> `"42.8K"`).
+pub fn format_compact(n: i64) -> String {
+    let abs = n.unsigned_abs();
+    let sign = if n < 0 { "-" } else { "" };
+    if abs >= 1_000_000_000 {
+        format!("{sign}{:.2}B", abs as f64 / 1_000_000_000.0)
+    } else if abs >= 1_000_000 {
+        format!("{sign}{:.2}M", abs as f64 / 1_000_000.0)
+    } else if abs >= 10_000 {
+        format!("{sign}{:.1}K", abs as f64 / 1_000.0)
+    } else {
+        format_int(n)
+    }
+}
+
+/// Format a duration in seconds (`43200` -> `"12h 00m"`, `259200` -> `"3d 00h"`).
+pub fn format_duration_sec(secs: i64) -> String {
+    let s = secs.max(0) as u64;
+    let days = s / 86_400;
+    let hours = (s % 86_400) / 3_600;
+    let mins = (s % 3_600) / 60;
+    if days > 0 {
+        format!("{days}d {hours:02}h")
+    } else if hours > 0 {
+        format!("{hours}h {mins:02}m")
+    } else {
+        format!("{mins}m")
+    }
+}
 
 /// Format a future UTC millisecond timestamp relative to `now_epoch_sec` (`2h 14m 05s` or `Ended`).
 pub fn format_countdown(expiry_ms: u64, now_epoch_sec: u64) -> String {
@@ -22,6 +87,22 @@ pub fn format_countdown(expiry_ms: u64, now_epoch_sec: u64) -> String {
         format!("{hours}h {mins:02}m {secs:02}s")
     } else {
         format!("{mins}m {secs:02}s")
+    }
+}
+
+/// Semantic accent color per Warframe item category.
+pub fn category_accent(category: &str, theme: &WarMonTheme) -> HexColor {
+    match category.to_ascii_lowercase().as_str() {
+        "warframe" | "primepart" | "blueprint" => theme.palette.primary,
+        "primary" | "secondary" | "melee" | "weapon" | "archgun" | "archmelee" | "equipment" => {
+            theme.palette.accent
+        }
+        "mod" => theme.palette.warning,
+        "arcane" => theme.semantic.presence_ingame,
+        "relic" => theme.semantic.currency_plat,
+        "resource" | "misc" => theme.palette.success,
+        "pet" | "companion" | "sentinel" => theme.semantic.currency_aya,
+        _ => theme.palette.muted,
     }
 }
 
@@ -45,129 +126,597 @@ pub enum InspectorTarget {
     },
 }
 
+/// Modern soft-tinted status pill (`14%` tint fill + `32%` border + crisp foreground color).
+pub fn status_pill(label: impl Into<String>, color: HexColor) -> AnyElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_shrink_0()
+        .px(px(8.0))
+        .py(px(2.0))
+        .rounded(px(999.0))
+        .bg(color.with_alpha(0.14))
+        .border_1()
+        .border_color(color.with_alpha(0.32))
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(color.to_gpui_rgb())
+        .child(label.into())
+        .into_any_element()
+}
+
+/// Compact pill badge (tinted modern style; `_bg` kept for backwards call-site compatibility).
+pub fn pill_badge(label: impl Into<String>, color: HexColor, _bg: HexColor) -> AnyElement {
+    status_pill(label, color)
+}
+
+/// Render a local-disk Warframe item thumbnail (or category-tinted monogram tile while hydrating).
+pub fn item_artwork(
+    catalog: &CatalogState,
+    internal_path: &str,
+    category: &str,
+    size_px: f32,
+    theme: &WarMonTheme,
+) -> AnyElement {
+    let accent = category_accent(category, theme);
+    if let Some(local_path) = catalog.local_icon_for(internal_path) {
+        return div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .size(px(size_px))
+            .rounded(px(6.0))
+            .bg(theme.palette.background.to_gpui_rgb())
+            .border_1()
+            .border_color(theme.palette.border.to_gpui_rgb())
+            .overflow_hidden()
+            .child(
+                img(local_path.clone())
+                    .size(px((size_px - 4.0).max(16.0)))
+                    .object_fit(ObjectFit::Contain),
+            )
+            .into_any_element();
+    }
+
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .size(px(size_px))
+        .rounded(px(6.0))
+        .bg(accent.with_alpha(0.14))
+        .border_1()
+        .border_color(accent.with_alpha(0.30))
+        .text_xs()
+        .font_weight(FontWeight::BOLD)
+        .text_color(accent.to_gpui_rgb())
+        .child(WarMonImageCache::fallback_glyph(category))
+        .into_any_element()
+}
+
+/// WFHelper-style view header with icon tile, title, subtitle, and optional right action slot.
+pub fn page_header(
+    icon: IconName,
+    title: impl Into<String>,
+    subtitle: impl Into<String>,
+    right_slot: Option<AnyElement>,
+    theme: &WarMonTheme,
+) -> Div {
+    let mut header = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .pb(px(10.0))
+        .border_b_1()
+        .border_color(theme.palette.border.to_gpui_rgb())
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(36.0))
+                        .rounded(px(8.0))
+                        .bg(theme.palette.primary.with_alpha(0.14))
+                        .border_1()
+                        .border_color(theme.palette.primary.with_alpha(0.32))
+                        .child(ui_icon(icon, 18.0, theme.palette.primary)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme.palette.foreground.to_gpui_rgb())
+                                .child(title.into()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.palette.muted.to_gpui_rgb())
+                                .child(subtitle.into()),
+                        ),
+                ),
+        );
+    if let Some(right) = right_slot {
+        header = header.child(right);
+    }
+    header
+}
+
+/// High-contrast KPI metric tile with accent icon, bold tabular number, and muted sub-label.
+pub fn kpi_card(
+    icon: IconName,
+    label: impl Into<String>,
+    value: impl Into<String>,
+    sub: impl Into<String>,
+    accent: HexColor,
+    theme: &WarMonTheme,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .flex_1()
+        .min_w(px(175.0))
+        .p(px(14.0))
+        .rounded(px(10.0))
+        .bg(theme.palette.surface.to_gpui_rgb())
+        .border_1()
+        .border_color(theme.palette.border.to_gpui_rgb())
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.palette.muted.to_gpui_rgb())
+                        .child(label.into()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(26.0))
+                        .rounded(px(6.0))
+                        .bg(accent.with_alpha(0.14))
+                        .child(ui_icon(icon, 14.0, accent)),
+                ),
+        )
+        .child(
+            div()
+                .text_xl()
+                .font_weight(FontWeight::BOLD)
+                .text_color(theme.palette.foreground.to_gpui_rgb())
+                .child(value.into()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.palette.muted.to_gpui_rgb())
+                .child(sub.into()),
+        )
+}
+
+/// Styled section panel with crisp header bar, icon, title, and optional right-hand badge/control.
+pub fn section_panel(
+    theme: &WarMonTheme,
+    icon: IconName,
+    title: impl Into<String>,
+    right_slot: Option<AnyElement>,
+) -> Div {
+    let mut header = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .px(px(14.0))
+        .py(px(10.0))
+        .border_b_1()
+        .border_color(theme.palette.border.to_gpui_rgb())
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(ui_icon(icon, 15.0, theme.palette.primary))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.palette.foreground.to_gpui_rgb())
+                        .child(title.into()),
+                ),
+        );
+    if let Some(right) = right_slot {
+        header = header.child(right);
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .rounded(px(10.0))
+        .bg(theme.palette.surface.to_gpui_rgb())
+        .border_1()
+        .border_color(theme.palette.border.to_gpui_rgb())
+        .overflow_hidden()
+        .child(header)
+}
+
 /// Styled section card container adhering to active `WarMonTheme`.
 pub fn section_card(theme: &WarMonTheme, title: impl Into<String>) -> Div {
     div()
         .flex()
         .flex_col()
         .gap(px(8.0))
-        .p(px(12.0))
-        .rounded(px(8.0))
+        .p(px(14.0))
+        .rounded(px(10.0))
         .bg(theme.palette.surface.to_gpui_rgb())
         .border_1()
         .border_color(theme.palette.border.to_gpui_rgb())
         .child(
             div()
-                .text_sm()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme.palette.primary.to_gpui_rgb())
-                .child(title.into()),
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .pb(px(6.0))
+                .border_b_1()
+                .border_color(theme.palette.border.with_alpha(0.7))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.palette.primary.to_gpui_rgb())
+                        .child(title.into()),
+                ),
         )
 }
 
-/// Compact pill badge with colored border/background tint.
-pub fn pill_badge(label: impl Into<String>, color: HexColor, bg: HexColor) -> AnyElement {
+/// Smooth rounded horizontal progress bar (`fraction` clamped to `0.0..=1.0`).
+pub fn progress_bar(
+    fraction: f32,
+    fill_color: HexColor,
+    track_color: HexColor,
+    height_px: f32,
+) -> AnyElement {
+    let pct = fraction.clamp(0.0, 1.0);
     div()
-        .px(px(8.0))
-        .py(px(2.0))
-        .rounded(px(999.0))
-        .bg(bg.to_gpui_rgb())
-        .border_1()
-        .border_color(color.to_gpui_rgb())
-        .text_xs()
-        .text_color(color.to_gpui_rgb())
-        .child(label.into())
+        .w_full()
+        .h(px(height_px))
+        .rounded(px(height_px))
+        .bg(track_color.to_gpui_rgb())
+        .overflow_hidden()
+        .child(
+            div()
+                .h_full()
+                .w(gpui::relative(pct))
+                .rounded(px(height_px))
+                .bg(fill_color.to_gpui_rgb()),
+        )
         .into_any_element()
 }
 
+/// Clean centered empty state card.
+pub fn empty_state(
+    icon: IconName,
+    title: impl Into<String>,
+    body: impl Into<String>,
+    theme: &WarMonTheme,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(8.0))
+        .py(px(32.0))
+        .px(px(20.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(44.0))
+                .rounded(px(12.0))
+                .bg(theme.palette.elevated.to_gpui_rgb())
+                .border_1()
+                .border_color(theme.palette.border.to_gpui_rgb())
+                .child(ui_icon(icon, 20.0, theme.palette.muted)),
+        )
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.palette.foreground.to_gpui_rgb())
+                .child(title.into()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.palette.muted.to_gpui_rgb())
+                .child(body.into()),
+        )
+        .into_any_element()
+}
+
+/// Zebra-striped dense table row container with hover highlight.
+pub fn table_row_shell(index: usize, theme: &WarMonTheme) -> Div {
+    let row_bg = if index.is_multiple_of(2) {
+        theme.palette.surface.to_gpui_rgb()
+    } else {
+        theme.palette.background.with_alpha(0.45).into()
+    };
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .px(px(14.0))
+        .py(px(8.0))
+        .bg(row_bg)
+        .border_b_1()
+        .border_color(theme.palette.border.with_alpha(0.45))
+        .hover(|s| s.bg(theme.palette.elevated.to_gpui_rgb()))
+}
+
 /// Render the unified right-hand inspector sheet body for `InspectorTarget`.
-pub fn render_inspector_body(target: &InspectorTarget, theme: &WarMonTheme) -> AnyElement {
+pub fn render_inspector_body(
+    target: &InspectorTarget,
+    catalog: &CatalogState,
+    theme: &WarMonTheme,
+) -> AnyElement {
     match target {
         InspectorTarget::ItemDetail {
             internal_path,
             item,
         } => {
-            let title = item
+            let resolved = item
                 .as_ref()
-                .map_or_else(|| internal_path.as_str().to_owned(), |i| i.name_en.clone());
-            let category = item
-                .as_ref()
-                .map_or_else(|| "Item".to_owned(), |i| i.category.clone());
-            let ducats = item
-                .as_ref()
-                .and_then(|i| i.ducats)
-                .map_or_else(|| "—".to_owned(), |d| format!("{d} Ducats"));
-            let vaulted = item.as_ref().is_some_and(|i| i.vaulted);
+                .or_else(|| catalog.lookup_item(internal_path.as_str()));
+            let title = resolved.map_or_else(
+                || catalog.display_name_for(internal_path.as_str()),
+                |i| i.name_en.clone(),
+            );
+            let category = resolved.map_or_else(|| "Item".to_owned(), |i| i.category.clone());
+            let ducats = resolved.and_then(|i| i.ducats);
+            let mastery_req = resolved.and_then(|i| i.mastery_req);
+            let vaulted = resolved.is_some_and(|i| i.vaulted);
+            let tradable = resolved.is_some_and(|i| i.tradable);
+            let desc = resolved
+                .and_then(|i| i.extra.get("description"))
+                .and_then(serde_json::Value::as_str);
+            let wfm_slug = resolved
+                .and_then(|i| i.extra.get("wfm_slug"))
+                .and_then(serde_json::Value::as_str);
 
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(10.0))
-                .child(
+            let recipe = catalog
+                .recipes
+                .iter()
+                .find(|r| r.result_path == *internal_path || r.recipe_path == *internal_path);
+
+            let mut col = div().flex().flex_col().gap(px(12.0)).child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(item_artwork(
+                        catalog,
+                        internal_path.as_str(),
+                        &category,
+                        56.0,
+                        theme,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .flex_1()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme.palette.foreground.to_gpui_rgb())
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap(px(6.0))
+                                    .child(status_pill(
+                                        category.clone(),
+                                        category_accent(&category, theme),
+                                    ))
+                                    .when(tradable, |el| {
+                                        el.child(status_pill("Tradable", theme.palette.success))
+                                    })
+                                    .when(vaulted, |el| {
+                                        el.child(status_pill(
+                                            "Vaulted",
+                                            theme.semantic.badge_vaulted,
+                                        ))
+                                    }),
+                            ),
+                    ),
+            );
+
+            let mut meta_grid = div().flex().flex_row().flex_wrap().gap(px(8.0));
+            if let Some(d) = ducats {
+                meta_grid = meta_grid.child(status_pill(
+                    format!("{d} Ducats"),
+                    theme.semantic.currency_ducats,
+                ));
+            }
+            if let Some(mr) = mastery_req
+                && mr > 0
+            {
+                meta_grid = meta_grid.child(status_pill(
+                    format!("MR {mr} Req"),
+                    theme.semantic.badge_mastered,
+                ));
+            }
+            if let Some(slug) = wfm_slug {
+                meta_grid =
+                    meta_grid.child(status_pill(format!("WFM: {slug}"), theme.palette.accent));
+            }
+            col = col.child(meta_grid);
+
+            if let Some(d) = desc {
+                col = col.child(
                     div()
-                        .text_lg()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(theme.palette.foreground.to_gpui_rgb())
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap(px(6.0))
-                        .child(pill_badge(
-                            category,
-                            theme.palette.accent,
-                            theme.palette.elevated,
-                        ))
-                        .child(pill_badge(
-                            ducats,
-                            theme.semantic.currency_ducats,
-                            theme.palette.elevated,
-                        ))
-                        .when(vaulted, |el| {
-                            el.child(pill_badge(
-                                "Vaulted",
-                                theme.semantic.badge_vaulted,
-                                theme.palette.elevated,
-                            ))
-                        }),
-                )
-                .child(
-                    div()
+                        .p(px(10.0))
+                        .rounded(px(8.0))
+                        .bg(theme.palette.elevated.to_gpui_rgb())
                         .text_xs()
-                        .text_color(theme.palette.muted.to_gpui_rgb())
-                        .child(format!("Internal Path: {}", internal_path.as_str())),
-                )
-                .into_any_element()
+                        .text_color(theme.palette.foreground.to_gpui_rgb())
+                        .child(d.to_owned()),
+                );
+            }
+
+            if let Some(rec) = recipe {
+                let mut rec_box = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(theme.palette.elevated.to_gpui_rgb())
+                    .border_1()
+                    .border_color(theme.palette.border.to_gpui_rgb())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.palette.primary.to_gpui_rgb())
+                                    .child("Crafting Requirements"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.palette.muted.to_gpui_rgb())
+                                    .child(format!(
+                                        "{} · {} cr",
+                                        rec.build_time_sec
+                                            .map_or_else(|| "—".to_owned(), format_duration_sec),
+                                        format_int(rec.build_price.unwrap_or(0))
+                                    )),
+                            ),
+                    );
+                for ing in &rec.ingredients {
+                    rec_box = rec_box.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .items_center()
+                            .text_xs()
+                            .child(catalog.display_name_for(ing.ingredient_path.as_str()))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.palette.accent.to_gpui_rgb())
+                                    .child(format!("×{}", format_int(ing.count))),
+                            ),
+                    );
+                }
+                col = col.child(rec_box);
+            }
+
+            col.child(
+                div()
+                    .pt(px(8.0))
+                    .border_t_1()
+                    .border_color(theme.palette.border.to_gpui_rgb())
+                    .text_xs()
+                    .text_color(theme.palette.muted.to_gpui_rgb())
+                    .child(internal_path.as_str().to_owned()),
+            )
+            .into_any_element()
         }
         InspectorTarget::RelicDetail { relic } => {
             let mut list = div().flex().flex_col().gap(px(6.0));
             for rew in &relic.rewards {
+                let r_color = match rew.rarity.to_ascii_lowercase().as_str() {
+                    "rare" => theme.semantic.rarity_rare,
+                    "uncommon" => theme.semantic.rarity_uncommon,
+                    _ => theme.semantic.rarity_common,
+                };
                 list = list.child(
                     div()
                         .flex()
-                        .flex_row()
-                        .justify_between()
-                        .p(px(6.0))
-                        .rounded(px(4.0))
+                        .flex_col()
+                        .gap(px(4.0))
+                        .p(px(8.0))
+                        .rounded(px(6.0))
                         .bg(theme.palette.elevated.to_gpui_rgb())
+                        .border_l_2()
+                        .border_color(r_color.to_gpui_rgb())
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(theme.palette.foreground.to_gpui_rgb())
-                                .child(format!("{} ({})", rew.reward_name, rew.rarity)),
+                                .flex()
+                                .flex_row()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.palette.foreground.to_gpui_rgb())
+                                        .child(rew.reward_name.clone()),
+                                )
+                                .child(status_pill(rew.rarity.clone(), r_color)),
                         )
                         .child(
                             div()
+                                .flex()
+                                .flex_row()
+                                .justify_between()
                                 .text_xs()
-                                .text_color(theme.semantic.currency_ducats.to_gpui_rgb())
-                                .child(format!(
-                                    "{:.1}% · {}",
-                                    rew.chance_intact * 100.0,
-                                    rew.ducats
-                                        .map_or_else(|| "—".to_owned(), |d| format!("{d}d"))
-                                )),
+                                .child(
+                                    div()
+                                        .text_color(theme.palette.muted.to_gpui_rgb())
+                                        .child(format!("Intact {:.1}%", rew.chance_intact * 100.0)),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(theme.semantic.currency_ducats.to_gpui_rgb())
+                                        .child(rew.ducats.map_or_else(
+                                            || "—".to_owned(),
+                                            |d| format!("{d} Ducats"),
+                                        )),
+                                ),
                         ),
                 );
             }
@@ -177,33 +726,42 @@ pub fn render_inspector_body(target: &InspectorTarget, theme: &WarMonTheme) -> A
                 .gap(px(10.0))
                 .child(
                     div()
-                        .text_lg()
-                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_base()
+                        .font_weight(FontWeight::BOLD)
                         .text_color(theme.palette.foreground.to_gpui_rgb())
                         .child(relic.name_en.clone()),
                 )
-                .child(pill_badge(
-                    if relic.vaulted { "Vaulted" } else { "Active" },
-                    if relic.vaulted {
-                        theme.semantic.badge_vaulted
-                    } else {
-                        theme.palette.success
-                    },
-                    theme.palette.elevated,
-                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(6.0))
+                        .child(status_pill(
+                            relic.tier.clone(),
+                            theme.semantic.currency_plat,
+                        ))
+                        .child(status_pill(
+                            if relic.vaulted { "Vaulted" } else { "Active" },
+                            if relic.vaulted {
+                                theme.semantic.badge_vaulted
+                            } else {
+                                theme.palette.success
+                            },
+                        )),
+                )
                 .child(list)
                 .into_any_element()
         }
         InspectorTarget::EnemyDetail { enemy_name, drops } => {
-            let mut list = div().flex().flex_col().gap(px(4.0));
+            let mut list = div().flex().flex_col().gap(px(6.0));
             for (name, chance) in drops {
                 list = list.child(
                     div()
                         .flex()
                         .flex_row()
                         .justify_between()
-                        .p(px(6.0))
-                        .rounded(px(4.0))
+                        .p(px(8.0))
+                        .rounded(px(6.0))
                         .bg(theme.palette.elevated.to_gpui_rgb())
                         .child(
                             div()
@@ -214,6 +772,7 @@ pub fn render_inspector_body(target: &InspectorTarget, theme: &WarMonTheme) -> A
                         .child(
                             div()
                                 .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.palette.accent.to_gpui_rgb())
                                 .child(format!("{:.2}%", chance * 100.0)),
                         ),
@@ -225,8 +784,8 @@ pub fn render_inspector_body(target: &InspectorTarget, theme: &WarMonTheme) -> A
                 .gap(px(10.0))
                 .child(
                     div()
-                        .text_lg()
-                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_base()
+                        .font_weight(FontWeight::BOLD)
                         .text_color(theme.palette.foreground.to_gpui_rgb())
                         .child(enemy_name.clone()),
                 )
@@ -242,8 +801,8 @@ pub fn render_inspector_body(target: &InspectorTarget, theme: &WarMonTheme) -> A
             .gap(px(8.0))
             .child(
                 div()
-                    .text_lg()
-                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_base()
+                    .font_weight(FontWeight::BOLD)
                     .text_color(theme.palette.foreground.to_gpui_rgb())
                     .child(weapon_name.clone()),
             )
@@ -257,7 +816,7 @@ pub fn render_inspector_body(target: &InspectorTarget, theme: &WarMonTheme) -> A
     }
 }
 
-trait DivExt: Sized {
+pub trait DivExt: Sized {
     fn when(self, condition: bool, f: impl FnOnce(Self) -> Self) -> Self;
 }
 
@@ -277,5 +836,15 @@ mod tests {
         assert_eq!(format_countdown(165_000, 100), "1m 05s");
         assert_eq!(format_countdown(3_725_000, 0), "1h 02m 05s");
         assert_eq!(format_countdown(90_060_000, 0), "1d 01h 01m");
+    }
+
+    #[test]
+    fn number_formatters_add_commas_and_compact_suffixes() {
+        assert_eq!(format_int(0), "0");
+        assert_eq!(format_int(1_245_800), "1,245,800");
+        assert_eq!(format_int(-42_500), "-42,500");
+        assert_eq!(format_compact(1_250_000), "1.25M");
+        assert_eq!(format_compact(42_800), "42.8K");
+        assert_eq!(format_compact(950), "950");
     }
 }

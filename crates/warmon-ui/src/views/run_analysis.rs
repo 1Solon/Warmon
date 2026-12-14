@@ -1,14 +1,12 @@
-//! `Run Analysis` view (`M5.1`, `docs/spec/11-views-runs-dashboard-and-settings.md §1`):
-//! - `Arbitrations`: host-only runs, mission-diff `actual_vitus` auto-fill, Vitus Luck percentile,
-//!   minimap spawn canvas summary, 4-run compare, and `tiny-skia` PNG card export.
-//! - `Profit-Taker`: 4-phase splits, `bugged`/`host_migration`/`Flight Unreliable` badges,
-//!   per-squad PBs, and `Analytics` Sum of Best.
+//! `Run Analysis` view (`M5.1`): Host-only Arbitration Runs (Vitus Luck, spawn coords) &
+//! Profit-Taker 4-phase splits + Sum of Best analytics.
 
-use gpui::{AnyElement, IntoElement, ParentElement, Styled, div, px};
+use gpui::{AnyElement, FontWeight, IntoElement, ParentElement, Styled, div, px};
+use gpui_kit::assets::IconName;
 use warmon_app::RunsState;
 use warmon_domain::{ProfitTakerPhaseSplit, SpawnCoord, compute_pt_sum_of_best};
 
-use crate::components::{pill_badge, section_card};
+use crate::components::{empty_state, kpi_card, section_panel, status_pill, table_row_shell};
 use crate::router::RunAnalysisTab;
 use crate::theme::WarMonTheme;
 
@@ -17,26 +15,67 @@ pub fn render_run_analysis_view(
     runs: &RunsState,
     theme: &WarMonTheme,
 ) -> AnyElement {
-    let mut root = div().flex().flex_col().gap(px(12.0));
-
     match tab {
         RunAnalysisTab::Arbitrations => {
-            let mut card = section_card(
+            let total_drones: i64 = runs
+                .arbi_runs
+                .iter()
+                .map(|r| i64::from(r.drones_killed))
+                .sum();
+            let total_vitus: i64 = runs
+                .arbi_runs
+                .iter()
+                .filter_map(|r| r.actual_vitus.map(i64::from))
+                .sum();
+
+            let kpis = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(10.0))
+                .child(kpi_card(
+                    IconName::Activity,
+                    "HOST ARBI RUNS",
+                    runs.arbi_runs.len().to_string(),
+                    "Host-only accurate telemetry",
+                    theme.palette.primary,
+                    theme,
+                ))
+                .child(kpi_card(
+                    IconName::Target,
+                    "DRONES KILLED",
+                    total_drones.to_string(),
+                    "Across recorded runs",
+                    theme.palette.accent,
+                    theme,
+                ))
+                .child(kpi_card(
+                    IconName::Flame,
+                    "VITUS COLLECTED",
+                    total_vitus.to_string(),
+                    "Mission-diff auto-verified",
+                    theme.semantic.currency_vitus,
+                    theme,
+                ));
+
+            let mut panel = section_panel(
                 theme,
-                format!(
-                    "Arbitration Runs ({} recorded · Host-Only · 4-Run Compare & PNG Card Export)",
-                    runs.arbi_runs.len()
-                ),
+                IconName::Activity,
+                format!("Arbitration Runs ({} recorded)", runs.arbi_runs.len()),
+                Some(status_pill(
+                    "Host-Only · 4-Run Compare · PNG Cards",
+                    theme.palette.muted,
+                )),
             );
             if runs.arbi_runs.is_empty() {
-                card = card.child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.palette.muted.to_gpui_rgb())
-                        .child("No Arbitration runs logged yet. Host an Arbitration or import an EE.log."),
-                );
+                panel = panel.child(empty_state(
+                    IconName::Activity,
+                    "No Arbitration Runs Logged",
+                    "Host an Arbitration in Warframe or import an archived EE.log to analyze Vitus Luck and drone spawns.",
+                    theme,
+                ));
             } else {
-                for run in runs.arbi_runs.iter().take(12) {
+                for (idx, run) in runs.arbi_runs.iter().take(20).enumerate() {
                     let spawns: Vec<SpawnCoord> = run
                         .spawn_coords_json
                         .as_deref()
@@ -45,113 +84,146 @@ pub fn render_run_analysis_view(
                     let luck = run
                         .luck_percentile
                         .map_or_else(|| "—".to_owned(), |p| format!("P{p:.0}"));
-                    card = card.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .justify_between()
-                            .items_center()
-                            .text_xs()
-                            .child(format!(
-                                "{} ({}) · {} rot · {} drones · Vitus {} · {} spawn pts",
-                                run.node_id,
-                                run.mission_type,
-                                run.rotations,
-                                run.drones_killed,
-                                run.actual_vitus
-                                    .map_or_else(|| "auto".to_owned(), |v| v.to_string()),
-                                spawns.len()
+                    panel = panel.child(
+                        table_row_shell(idx, theme)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div().text_xs().font_weight(FontWeight::SEMIBOLD).child(
+                                            format!("{} ({})", run.node_id, run.mission_type),
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.palette.muted.to_gpui_rgb())
+                                            .child(format!(
+                                                "{} rot · {} drones · {} spawn points",
+                                                run.rotations,
+                                                run.drones_killed,
+                                                spawns.len()
+                                            )),
+                                    ),
+                            )
+                            .child(status_pill(
+                                format!(
+                                    "Vitus {}",
+                                    run.actual_vitus
+                                        .map_or_else(|| "auto".to_owned(), |v| v.to_string())
+                                ),
+                                theme.semantic.currency_vitus,
                             ))
-                            .child(pill_badge(
-                                format!("Luck {luck}"),
-                                theme.palette.accent,
-                                theme.palette.elevated,
-                            )),
+                            .child(status_pill(format!("Luck {luck}"), theme.palette.accent)),
                     );
                 }
             }
-            root = root.child(card);
+
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(14.0))
+                .child(kpis)
+                .child(panel)
+                .into_any_element()
         }
         RunAnalysisTab::ProfitTaker => {
             let sob = compute_pt_sum_of_best(&runs.pt_runs);
-            let sob_text = sob.map_or_else(
-                || "Sum of Best: Need at least one clean complete 4-phase run".to_owned(),
-                |(total_ms, splits)| {
-                    format!(
-                        "Sum of Best: {:.2}s (P1 {:.2}s · P2 {:.2}s · P3 {:.2}s · P4 {:.2}s)",
-                        (total_ms as f64) / 1_000.0,
-                        (splits[0] as f64) / 1_000.0,
-                        (splits[1] as f64) / 1_000.0,
-                        (splits[2] as f64) / 1_000.0,
-                        (splits[3] as f64) / 1_000.0,
-                    )
-                },
-            );
-            root = root.child(
-                section_card(theme, "Profit-Taker Analytics & Sum of Best")
-                    .child(div().text_xs().child(sob_text)),
-            );
+            let kpis = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(10.0))
+                .child(kpi_card(
+                    IconName::Zap,
+                    "SUM OF BEST",
+                    sob.map_or_else(
+                        || "—".to_owned(),
+                        |(ms, _)| format!("{:.2}s", (ms as f64) / 1_000.0),
+                    ),
+                    sob.map_or_else(
+                        || "Complete a clean 4-phase run".to_owned(),
+                        |(_, s)| {
+                            format!(
+                                "P1 {:.1}s · P2 {:.1}s · P3 {:.1}s · P4 {:.1}s",
+                                s[0] as f64 / 1_000.0,
+                                s[1] as f64 / 1_000.0,
+                                s[2] as f64 / 1_000.0,
+                                s[3] as f64 / 1_000.0
+                            )
+                        },
+                    ),
+                    theme.palette.primary,
+                    theme,
+                ))
+                .child(kpi_card(
+                    IconName::Activity,
+                    "RECORDED PT RUNS",
+                    runs.pt_runs.len().to_string(),
+                    "4-phase shield/armor splits",
+                    theme.palette.accent,
+                    theme,
+                ));
 
-            let mut list = section_card(
+            let mut list = section_panel(
                 theme,
-                format!("Profit-Taker Runs ({} recorded)", runs.pt_runs.len()),
+                IconName::Target,
+                format!("Profit-Taker Runs ({})", runs.pt_runs.len()),
+                None,
             );
             if runs.pt_runs.is_empty() {
-                list = list.child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.palette.muted.to_gpui_rgb())
-                        .child("No Profit-Taker runs recorded yet."),
-                );
+                list = list.child(empty_state(
+                    IconName::Target,
+                    "No Profit-Taker Runs Recorded",
+                    "Run Profit-Taker in Orb Vallis or import an EE.log to view 4-phase splits and Sum of Best.",
+                    theme,
+                ));
             } else {
-                for run in runs.pt_runs.iter().take(12) {
+                for (idx, run) in runs.pt_runs.iter().take(20).enumerate() {
                     let splits: Vec<ProfitTakerPhaseSplit> =
                         serde_json::from_str(&run.phases_json).unwrap_or_default();
-                    let mut badges = div().flex().flex_row().gap(px(4.0));
+                    let mut badges = div().flex().flex_row().gap(px(6.0));
                     if run.bugged {
-                        badges = badges.child(pill_badge(
-                            "Bugged",
-                            theme.palette.danger,
-                            theme.palette.elevated,
-                        ));
+                        badges = badges.child(status_pill("Bugged", theme.palette.danger));
                     }
                     if run.host_migration {
-                        badges = badges.child(pill_badge(
-                            "Host Migration",
-                            theme.palette.warning,
-                            theme.palette.elevated,
-                        ));
+                        badges = badges.child(status_pill("Host Migration", theme.palette.warning));
                     }
                     if run.flight_unreliable {
-                        badges = badges.child(pill_badge(
-                            "Flight Unreliable",
-                            theme.palette.warning,
-                            theme.palette.elevated,
-                        ));
+                        badges =
+                            badges.child(status_pill("Flight Unreliable", theme.palette.warning));
                     }
                     list = list.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .justify_between()
-                            .items_center()
-                            .text_xs()
-                            .child(format!(
-                                "{:.2}s total · {} phases · flight {}",
-                                (run.total_ms as f64) / 1_000.0,
-                                splits.len(),
-                                run.flight_ms.map_or_else(
-                                    || "—".to_owned(),
-                                    |f| format!("{:.2}s", (f as f64) / 1_000.0)
-                                )
-                            ))
+                        table_row_shell(idx, theme)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(format!(
+                                        "{:.2}s Total · {} Phases · Flight {}",
+                                        (run.total_ms as f64) / 1_000.0,
+                                        splits.len(),
+                                        run.flight_ms.map_or_else(
+                                            || "—".to_owned(),
+                                            |f| format!("{:.2}s", (f as f64) / 1_000.0)
+                                        )
+                                    )),
+                            )
                             .child(badges),
                     );
                 }
             }
-            root = root.child(list);
+
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(14.0))
+                .child(kpis)
+                .child(list)
+                .into_any_element()
         }
     }
-
-    root.into_any_element()
 }

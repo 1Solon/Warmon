@@ -1,24 +1,28 @@
 //! Stats view (`docs/spec/10-views-market-stats-wiki.md §3`):
-//! - `Tracking`: daily wealth summary, gap-honest dual-series history (no synthetic interpolation),
-//!   and anti-double-count Daily Trades counter (`effective_daily_trades`).
-//! - `Personal`: career stats, Mastery summary, and Loadout Showcase.
+//! - `Tracking`: Wealth KPI cards, bar-chart wealth timeline, and anti-double-count Daily Trades.
+//! - `Personal`: Career metrics, Mastery summary, and Loadout Showcase with real catalog names & icons.
 
-use gpui::{AnyElement, IntoElement, ParentElement, Styled, div, px};
-use warmon_app::{InventoryState, MarketState, RunsState};
+use gpui::{AnyElement, FontWeight, IntoElement, ParentElement, Styled, div, px};
+use gpui_kit::assets::IconName;
+use warmon_app::{CatalogState, InventoryState, MarketState, RunsState};
 use warmon_domain::effective_daily_trades;
 
-use crate::components::{pill_badge, section_card};
+use crate::components::{
+    empty_state, format_compact, format_int, item_artwork, kpi_card, progress_bar, section_panel,
+    status_pill, table_row_shell,
+};
 use crate::router::StatsTab;
 use crate::theme::WarMonTheme;
 
 pub fn render_stats_view(
     tab: StatsTab,
     inv: &InventoryState,
+    catalog: &CatalogState,
     market: &MarketState,
     runs: &RunsState,
     theme: &WarMonTheme,
 ) -> AnyElement {
-    let mut root = div().flex().flex_col().gap(px(12.0));
+    let mut root = div().flex().flex_col().gap(px(14.0));
 
     match tab {
         StatsTab::Tracking => {
@@ -27,49 +31,117 @@ pub fn render_stats_view(
                 market.trades.len() as i64,
                 latest.and_then(|d| d.trades_count),
             );
-            let summary = section_card(theme, "Daily Wealth Summary & Anti-Double-Count Trades")
-                .child(div().text_xs().child(format!(
-                    "Platinum: {}p · Credits: {} · Endo: {} · Ducats: {} · Aya: {} · Vitus: {}",
-                    inv.currencies.platinum,
-                    inv.currencies.regular_credits,
-                    inv.currencies.endo,
-                    inv.currencies.ducats,
-                    inv.currencies.aya,
-                    inv.currencies.vitus_essence
-                )))
-                .child(div().flex().flex_row().gap(px(8.0)).child(pill_badge(
-                    format!("Daily Trades Used: {eff_trades} (max(logged, snapshot))"),
-                    theme.palette.accent,
-                    theme.palette.elevated,
-                )));
-            root = root.child(summary);
 
-            let mut history = section_card(
+            let kpis = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(10.0))
+                .child(kpi_card(
+                    IconName::Coins,
+                    "PLATINUM",
+                    format!("{}p", format_int(inv.currencies.platinum)),
+                    format!(
+                        "{} Ducats · {} Aya",
+                        format_int(inv.currencies.ducats),
+                        inv.currencies.aya
+                    ),
+                    theme.semantic.currency_plat,
+                    theme,
+                ))
+                .child(kpi_card(
+                    IconName::Coins,
+                    "CREDITS",
+                    format_compact(inv.currencies.regular_credits),
+                    format!("{} Endo", format_compact(inv.currencies.endo)),
+                    theme.semantic.currency_credits,
+                    theme,
+                ))
+                .child(kpi_card(
+                    IconName::TrendingUp,
+                    "DAILY TRADES USED",
+                    eff_trades.to_string(),
+                    "Anti-double-count max(logged, snapshot)",
+                    theme.palette.accent,
+                    theme,
+                ))
+                .child(kpi_card(
+                    IconName::Flame,
+                    "VITUS ESSENCE",
+                    format_int(inv.currencies.vitus_essence),
+                    format!("{} daily snapshots", market.daily_wealth.len()),
+                    theme.semantic.currency_vitus,
+                    theme,
+                ));
+            root = root.child(kpis);
+
+            let mut history = section_panel(
                 theme,
-                "Gap-Honest Dual-Series Wealth History (Missing Days Stay Gapped)",
+                IconName::ChartColumn,
+                "Gap-Honest Dual-Series Wealth History",
+                Some(status_pill("Missing days stay gapped", theme.palette.muted)),
             );
             if market.daily_wealth.is_empty() {
-                history = history.child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.palette.muted.to_gpui_rgb())
-                        .child("No daily wealth snapshots recorded yet."),
-                );
+                history = history.child(empty_state(
+                    IconName::ChartColumn,
+                    "No Daily Wealth Snapshots Yet",
+                    "Daily snapshots accrue automatically as you sync inventory or import AlecaFrame history.",
+                    theme,
+                ));
             } else {
-                for snap in market.daily_wealth.iter().rev().take(14) {
+                let max_plat = market
+                    .daily_wealth
+                    .iter()
+                    .map(|d| {
+                        d.platinum
+                            .unwrap_or(0)
+                            .max(d.inventory_value_plat.unwrap_or(0))
+                    })
+                    .max()
+                    .unwrap_or(1)
+                    .max(1) as f32;
+                for (idx, snap) in market.daily_wealth.iter().rev().take(21).enumerate() {
+                    let plat = snap.platinum.unwrap_or(0);
+                    let inv_val = snap.inventory_value_plat.unwrap_or(0);
                     history = history.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .justify_between()
-                            .text_xs()
-                            .child(snap.day_local.clone())
-                            .child(format!(
-                                "Plat {}p · InvVal {}p · Relics {} · Trades {}",
-                                snap.platinum.unwrap_or(0),
-                                snap.inventory_value_plat.unwrap_or(0),
-                                snap.relics_opened.unwrap_or(0),
-                                effective_daily_trades(0, snap.trades_count)
+                        table_row_shell(idx, theme)
+                            .child(
+                                div()
+                                    .w(px(96.0))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(snap.day_local.clone()),
+                            )
+                            .child(div().flex_1().child(progress_bar(
+                                plat as f32 / max_plat,
+                                theme.semantic.currency_plat,
+                                theme.palette.elevated,
+                                6.0,
+                            )))
+                            .child(
+                                div()
+                                    .w(px(90.0))
+                                    .text_right()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.semantic.currency_plat.to_gpui_rgb())
+                                    .child(format!("{}p", format_int(plat))),
+                            )
+                            .child(
+                                div()
+                                    .w(px(110.0))
+                                    .text_right()
+                                    .text_xs()
+                                    .text_color(theme.palette.muted.to_gpui_rgb())
+                                    .child(format!("Inv {}p", format_int(inv_val))),
+                            )
+                            .child(status_pill(
+                                format!(
+                                    "{} Relics · {} Trades",
+                                    snap.relics_opened.unwrap_or(0),
+                                    effective_daily_trades(0, snap.trades_count)
+                                ),
+                                theme.palette.accent,
                             )),
                     );
                 }
@@ -79,38 +151,81 @@ pub fn render_stats_view(
         StatsTab::Personal => {
             let total_xp: i64 = inv.mastery_xp.iter().map(|m| m.xp).sum();
             let mr = ((total_xp as f64) / 2_500.0).sqrt().floor() as i32;
-            let equipped: Vec<&str> = inv
-                .holdings
-                .iter()
-                .filter(|h| h.equipped)
-                .map(|h| h.internal_path.as_str())
-                .collect();
+            let equipped: Vec<_> = inv.holdings.iter().filter(|h| h.equipped).collect();
 
-            let career = section_card(theme, "Personal Career & Mastery Summary")
-                .child(div().text_xs().child(format!(
-                    "Mastery Rank: MR {mr} ({total_xp} XP across {} tracked items)",
-                    inv.mastery_xp.len()
-                )))
-                .child(div().text_xs().child(format!(
-                    "Recorded Runs: {} Missions · {} Arbitrations · {} Profit-Taker · {} Trades",
-                    runs.mission_runs.len(),
-                    runs.arbi_runs.len(),
-                    runs.pt_runs.len(),
-                    market.trades.len()
-                )));
-            root = root.child(career);
+            let kpis = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(10.0))
+                .child(kpi_card(
+                    IconName::Award,
+                    "MASTERY RANK",
+                    format!("MR {mr}"),
+                    format!(
+                        "{} XP across {} items",
+                        format_compact(total_xp),
+                        inv.mastery_xp.len()
+                    ),
+                    theme.palette.primary,
+                    theme,
+                ))
+                .child(kpi_card(
+                    IconName::Crosshair,
+                    "MISSIONS RECORDED",
+                    runs.mission_runs.len().to_string(),
+                    format!(
+                        "{} Arbi · {} PT runs",
+                        runs.arbi_runs.len(),
+                        runs.pt_runs.len()
+                    ),
+                    theme.palette.accent,
+                    theme,
+                ))
+                .child(kpi_card(
+                    IconName::Store,
+                    "TRADES LOGGED",
+                    market.trades.len().to_string(),
+                    format!("{} holdings owned", inv.holdings.len()),
+                    theme.palette.success,
+                    theme,
+                ));
+            root = root.child(kpis);
 
-            let mut loadout = section_card(theme, "Loadout Showcase");
+            let mut loadout = section_panel(
+                theme,
+                IconName::Shield,
+                format!("Active Loadout Showcase ({} equipped)", equipped.len()),
+                None,
+            );
             if equipped.is_empty() {
-                loadout = loadout.child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.palette.muted.to_gpui_rgb())
-                        .child("No equipped loadout items detected in current inventory snapshot."),
-                );
+                loadout = loadout.child(empty_state(
+                    IconName::Shield,
+                    "No Equipped Loadout Items Detected",
+                    "Sync your live inventory while logged into Warframe to populate your active loadout.",
+                    theme,
+                ));
             } else {
-                for path in equipped.iter().take(10) {
-                    loadout = loadout.child(div().text_xs().child((*path).to_owned()));
+                for (idx, h) in equipped.iter().take(16).enumerate() {
+                    let path_str = h.internal_path.as_str();
+                    let name = catalog.display_name_for(path_str);
+                    loadout = loadout.child(
+                        table_row_shell(idx, theme)
+                            .child(item_artwork(catalog, path_str, &h.category, 32.0, theme))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(name),
+                            )
+                            .child(status_pill(h.category.clone(), theme.palette.accent))
+                            .child(if let Some(f) = h.forma_count.filter(|f| *f > 0) {
+                                status_pill(format!("{f} Forma"), theme.palette.primary)
+                            } else {
+                                div().into_any_element()
+                            }),
+                    );
                 }
             }
             root = root.child(loadout);

@@ -90,6 +90,26 @@ impl IconFetcher {
         browse_icon_path: Option<&str>,
         wfcd_image_name: Option<&str>,
     ) -> Result<Option<FetchedIcon>, NetworkError> {
+        self.fetch_icon_with_wfm(
+            cache_dir,
+            texture_location,
+            browse_icon_path,
+            wfcd_image_name,
+            None,
+        )
+        .await
+    }
+
+    /// Resolve and persist an icon across DE Public Export, `browse.wf`, WFCD CDN, and
+    /// `warframe.market/static/assets/` fallback into `cache_dir/<sha256>.<ext>`.
+    pub async fn fetch_icon_with_wfm(
+        &self,
+        cache_dir: &Path,
+        texture_location: Option<&str>,
+        browse_icon_path: Option<&str>,
+        wfcd_image_name: Option<&str>,
+        wfm_thumb_path: Option<&str>,
+    ) -> Result<Option<FetchedIcon>, NetworkError> {
         let _permit = self
             .semaphore
             .acquire()
@@ -106,6 +126,10 @@ impl IconFetcher {
                 "{}/{trimmed}",
                 self.endpoints.de_content_base.trim_end_matches('/')
             ));
+        }
+        if let Some(wfm) = wfm_thumb_path.filter(|s| !s.is_empty()) {
+            let trimmed = wfm.trim_start_matches('/');
+            candidates.push(format!("https://warframe.market/static/assets/{trimmed}"));
         }
         if let Some(bp) = browse_icon_path.filter(|s| !s.is_empty()) {
             let trimmed = bp.trim_start_matches('/');

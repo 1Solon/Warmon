@@ -1,142 +1,209 @@
-//! Offline 3-mode `FTS5` `Wiki` view (`Item`, `Place`, `Enemy`) (`10-views-market-stats-wiki.md §4`).
+//! Offline 3-mode `FTS5` `Wiki` view (`Item`, `Place`, `Enemy`) with live search input,
+//! item artwork thumbnails, drop chance tables, and click-to-inspect.
 
-use gpui::{AnyElement, IntoElement, ParentElement, Styled, div, px};
+use gpui::{
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, div, px,
+};
+use gpui_kit::assets::IconName;
 use warmon_app::{CatalogState, WikiSearchMode, WikiSearchResult};
 
-use crate::components::{pill_badge, section_card};
+use crate::components::{
+    InspectorTarget, category_accent, empty_state, format_int, item_artwork, section_panel,
+    status_pill, table_row_shell,
+};
 use crate::i18n::{I18n, MsgKey};
-use crate::image_cache::WarMonImageCache;
+use crate::shell::ShellRoot;
 use crate::theme::WarMonTheme;
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_wiki_view(
     mode: WikiSearchMode,
     catalog: &CatalogState,
     result: &WikiSearchResult,
+    search_slot: AnyElement,
     theme: &WarMonTheme,
     i18n: &I18n,
-) -> AnyElement {
-    let header = section_card(
-        theme,
+    cx: &mut Context<ShellRoot>,
+) -> (AnyElement, Vec<String>) {
+    let status_text = if result.query.trim().len() < 2 {
+        i18n.t(MsgKey::WikiMinChars).to_owned()
+    } else if result.truncated {
+        i18n.t(MsgKey::WikiTruncatedBanner).to_owned()
+    } else {
         format!(
-            "{} — {:?} Mode ({} catalog items · {} relics indexed offline)",
-            i18n.t(MsgKey::WikiTitle),
-            mode,
-            catalog.item_count,
-            catalog.relic_count
-        ),
-    )
-    .child(
-        div()
-            .text_xs()
-            .text_color(theme.palette.muted.to_gpui_rgb())
-            .child(if result.query.len() < 2 {
-                i18n.t(MsgKey::WikiMinChars).to_owned()
-            } else if result.truncated {
-                i18n.t(MsgKey::WikiTruncatedBanner).to_owned()
-            } else {
-                format!(
-                    "Query {:?} — {} items, {} drop sources",
-                    result.query,
-                    result.items.len(),
-                    result.drops.len()
-                )
-            }),
+            "Found {} items · {} drop sources for \"{}\"",
+            result.items.len(),
+            result.drops.len(),
+            result.query
+        )
+    };
+
+    let search_bar = div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .p(px(12.0))
+        .rounded(px(10.0))
+        .bg(theme.palette.surface.to_gpui_rgb())
+        .border_1()
+        .border_color(theme.palette.border.to_gpui_rgb())
+        .child(search_slot)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .justify_between()
+                .items_center()
+                .text_xs()
+                .text_color(theme.palette.muted.to_gpui_rgb())
+                .child(status_text)
+                .child(format!(
+                    "{} items · {} relics offline FTS5",
+                    format_int(catalog.item_count as i64),
+                    format_int(catalog.relic_count as i64)
+                )),
+        );
+
+    let mut missing_icons = Vec::new();
+    let mut results_panel = section_panel(
+        theme,
+        IconName::BookOpen,
+        format!("{} — {:?} Search", i18n.t(MsgKey::WikiTitle), mode),
+        Some(status_pill("Click row to inspect", theme.palette.muted)),
     );
 
-    let mut results_card = section_card(theme, "Results");
-    if result.items.is_empty() && result.drops.is_empty() {
-        // Show top indexed catalog items as quick-browse offline reference when search is blank.
-        for item in catalog.items.iter().take(15) {
-            results_card = results_card.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .justify_between()
-                    .p(px(6.0))
-                    .rounded(px(4.0))
-                    .bg(theme.palette.elevated.to_gpui_rgb())
+    if result.query.trim().len() < 2 {
+        // Quick-browse catalog preview when query is empty
+        for (idx, item) in catalog.items.iter().take(35).enumerate() {
+            let path_str = item.internal_path.as_str();
+            if catalog.local_icon_for(path_str).is_none() {
+                missing_icons.push(path_str.to_owned());
+            }
+            let inspect_path = item.internal_path.clone();
+            let inspect_item = item.clone();
+            results_panel = results_panel.child(
+                table_row_shell(idx, theme)
+                    .id(format!("wiki-preview-{idx}"))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_inspector(
+                            InspectorTarget::ItemDetail {
+                                internal_path: inspect_path.clone(),
+                                item: Some(inspect_item.clone()),
+                            },
+                            cx,
+                        );
+                    }))
+                    .child(item_artwork(catalog, path_str, &item.category, 30.0, theme))
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(8.0))
-                            .items_center()
-                            .child(pill_badge(
-                                WarMonImageCache::fallback_glyph(&item.category),
-                                theme.palette.accent,
-                                theme.palette.surface,
-                            ))
-                            .child(div().text_xs().child(item.name_en.clone())),
+                            .flex_1()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(item.name_en.clone()),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(6.0))
-                            .child(pill_badge(
-                                item.category.clone(),
-                                theme.palette.muted,
-                                theme.palette.surface,
-                            ))
-                            .child(if item.vaulted {
-                                pill_badge(
-                                    "Vaulted",
-                                    theme.semantic.badge_vaulted,
-                                    theme.palette.surface,
-                                )
-                            } else {
-                                pill_badge("Active", theme.palette.success, theme.palette.surface)
-                            }),
-                    ),
+                    .child(status_pill(
+                        item.category.clone(),
+                        category_accent(&item.category, theme),
+                    ))
+                    .child(if item.vaulted {
+                        status_pill("Vaulted", theme.semantic.badge_vaulted)
+                    } else {
+                        status_pill("Active", theme.palette.success)
+                    }),
             );
         }
+    } else if result.items.is_empty() && result.drops.is_empty() {
+        results_panel = results_panel.child(empty_state(
+            IconName::Search,
+            "No Offline Matches",
+            "Try a different item name, mission node, or enemy name.",
+            theme,
+        ));
     } else {
-        for hit in result.items.iter().take(50) {
-            results_card = results_card.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .justify_between()
-                    .p(px(6.0))
-                    .rounded(px(4.0))
-                    .bg(theme.palette.elevated.to_gpui_rgb())
-                    .child(div().text_xs().child(hit.name_en.clone()))
+        for (idx, hit) in result.items.iter().take(80).enumerate() {
+            let path_str = hit.internal_path.as_str();
+            if catalog.local_icon_for(path_str).is_none() {
+                missing_icons.push(path_str.to_owned());
+            }
+            let inspect_path = hit.internal_path.clone();
+            let inspect_item = catalog.lookup_item(path_str).cloned();
+            results_panel = results_panel.child(
+                table_row_shell(idx, theme)
+                    .id(format!("wiki-hit-{idx}"))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_inspector(
+                            InspectorTarget::ItemDetail {
+                                internal_path: inspect_path.clone(),
+                                item: inspect_item.clone(),
+                            },
+                            cx,
+                        );
+                    }))
+                    .child(item_artwork(catalog, path_str, &hit.category, 30.0, theme))
                     .child(
                         div()
+                            .flex_1()
                             .text_xs()
-                            .text_color(theme.palette.muted.to_gpui_rgb())
-                            .child(hit.category.clone()),
-                    ),
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(hit.name_en.clone()),
+                    )
+                    .child(status_pill(
+                        hit.category.clone(),
+                        category_accent(&hit.category, theme),
+                    ))
+                    .child(if hit.vaulted {
+                        status_pill("Vaulted", theme.semantic.badge_vaulted)
+                    } else {
+                        div().into_any_element()
+                    }),
             );
         }
-        for drop in result.drops.iter().take(50) {
-            results_card = results_card.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .justify_between()
-                    .p(px(6.0))
-                    .rounded(px(4.0))
-                    .bg(theme.palette.elevated.to_gpui_rgb())
-                    .child(div().text_xs().child(format!(
-                        "[{}] {} @ {}",
-                        drop.source_kind, drop.item_name, drop.location
-                    )))
+        for (idx, drop) in result.drops.iter().take(80).enumerate() {
+            results_panel = results_panel.child(
+                table_row_shell(idx, theme)
+                    .child(status_pill(drop.source_kind.clone(), theme.palette.accent))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(theme.palette.accent.to_gpui_rgb())
-                            .child(format!("{:.2}%", drop.chance * 100.0)),
-                    ),
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(drop.item_name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.palette.muted.to_gpui_rgb())
+                                    .child(format!(
+                                        "{}{}",
+                                        drop.location,
+                                        drop.rotation
+                                            .as_deref()
+                                            .map_or_else(String::new, |r| format!(" · Rot {r}"))
+                                    )),
+                            ),
+                    )
+                    .child(status_pill(
+                        format!("{:.2}%", drop.chance * 100.0),
+                        theme.palette.primary,
+                    )),
             );
         }
     }
 
-    div()
+    let root = div()
         .flex()
         .flex_col()
-        .gap(px(12.0))
-        .child(header)
-        .child(results_card)
-        .into_any_element()
+        .gap(px(14.0))
+        .child(search_bar)
+        .child(results_panel)
+        .into_any_element();
+
+    (root, missing_icons)
 }

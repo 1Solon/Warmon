@@ -6,7 +6,7 @@ pub mod importers;
 pub mod run_archive;
 pub mod state;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -22,8 +22,8 @@ use warmon_domain::{
     match_trade_to_orders, offline_world_state, reconcile_in_flight_intents,
 };
 use warmon_network::{
-    CatalogSyncClient, Clock, NetworkHealth, SystemClock, WarframeApiClient, WorldStateClient,
-    parse_wiki_baro_trades,
+    CatalogSyncClient, Clock, ICON_CACHE_MAX_BYTES, IconFetcher, NetworkHealth, SystemClock,
+    WarframeApiClient, WorldStateClient, parse_wiki_baro_trades,
 };
 use warmon_platform::ipc::{IpcCommand, IpcServerGuard, SingleInstanceAcquisition};
 use warmon_platform::{GameAuthToken, GameMemoryReader, GameProcessTracker, MemoryReadError};
@@ -157,6 +157,8 @@ pub enum AppCommand {
     RecordArbiRun(Box<ArbiRun>),
     RecordPtRun(Box<ProfitTakerRun>),
     AppendNotification(NotificationLogEntry),
+    MarkAllNotificationsRead,
+    EnsureIcons(Vec<String>),
     SetQuickSnoozeMinutes(Option<u64>),
     SetWorldPollingActive(bool),
     Shutdown,
@@ -368,12 +370,16 @@ impl AppHandle {
             pt_runs: user_db.load_pt_runs()?,
         });
 
+        let initial_catalog_index = CatalogState::build_index(&catalog_items);
         let initial_catalog = Arc::new(CatalogState {
             item_count: catalog_items.len(),
             relic_count: catalog_relics.len(),
             recipe_count: catalog_recipes.len(),
             hydrated_from_seed,
+            syncing: false,
             items: catalog_items,
+            items_by_path: initial_catalog_index,
+            icon_paths: HashMap::new(),
             relics: catalog_relics,
             recipes: catalog_recipes,
             saved_wiki_searches,
@@ -458,15 +464,20 @@ impl AppHandle {
         let safe_mode = boot_cfg.safe_mode;
         let world_client = WorldStateClient::with_defaults().ok();
         let catalog_client = CatalogSyncClient::with_defaults().ok();
+        let icon_fetcher = IconFetcher::with_defaults().ok();
         let wf_api_client = WarframeApiClient::with_defaults().ok();
         let process_tracker: Arc<dyn GameProcessTracker> = default_process_tracker();
         let memory_reader: Arc<dyn GameMemoryReader> = default_memory_reader();
+        let needs_live_catalog_hydration = cat_tx.borrow().item_count < 100;
 
         if enable_live_loops {
             let cmd_tx_boot = cmd_tx.clone();
             runtime.spawn(async move {
                 let _ = cmd_tx_boot.send(AppCommand::RefreshWorldState);
                 let _ = cmd_tx_boot.send(AppCommand::SyncInventoryNow);
+                if needs_live_catalog_hydration {
+                    let _ = cmd_tx_boot.send(AppCommand::RefreshCatalog);
+                }
             });
 
             // Background process-presence & periodic inventory sync ticker (every 5s).
@@ -525,6 +536,8 @@ impl AppHandle {
         }
 
         // Core orchestrator loop.
+        let icons_in_flight = Arc::new(tokio::sync::Mutex::new(HashSet::<String>::new()));
+        let rt_handle_orch = runtime.handle().clone();
         runtime.spawn(async move {
             let mut world_poll_refs: usize = 0;
             let mut latest_baseline: Option<warmon_domain::NormalizedInventory> = None;
@@ -592,12 +605,75 @@ impl AppHandle {
                     }
                     AppCommand::RefreshCatalog => {
                         if let Some(ref client) = catalog_client {
-                            if let Ok(Some((sched, _))) = client.fetch_arbi_schedule(None).await {
-                                let _ = cache_db.replace_arbi_schedule(&sched);
-                                let mut next_w = (**world_tx.borrow()).clone();
-                                next_w.arbi_schedule = sched;
-                                let _ = world_tx.send(Arc::new(next_w));
+                            let mut start_cat = (**cat_tx.borrow()).clone();
+                            start_cat.syncing = true;
+                            let _ = cat_tx.send(Arc::new(start_cat));
+
+                            let locale = cfg_tx.borrow().config.game_data_locale;
+                            let bundle = client.fetch_full_live_catalog(locale).await;
+
+                            let mut hydrated_ok = false;
+                            if !bundle.catalog_items.is_empty()
+                                || !bundle.catalog_relics.is_empty()
+                                || !bundle.arbi_schedule.is_empty()
+                            {
+                                let db = Arc::clone(&cache_db);
+                                let b = bundle.clone();
+                                hydrated_ok = tokio::task::spawn_blocking(move || {
+                                    db.hydrate_seed_bundle(&b).is_ok()
+                                })
+                                .await
+                                .unwrap_or(false);
                             }
+
+                            if hydrated_ok {
+                                let db = Arc::clone(&cache_db);
+                                if let Ok((items, relics, recipes, sched)) =
+                                    tokio::task::spawn_blocking(move || {
+                                        let items = db.load_catalog_items().unwrap_or_default();
+                                        let relics = db.load_catalog_relics().unwrap_or_default();
+                                        let recipes = db.load_catalog_recipes().unwrap_or_default();
+                                        let sched = db
+                                            .load_arbi_schedule_range(0, i64::MAX)
+                                            .unwrap_or_default();
+                                        (items, relics, recipes, sched)
+                                    })
+                                    .await
+                                {
+                                    let index = CatalogState::build_index(&items);
+                                    let mut next_cat = (**cat_tx.borrow()).clone();
+                                    next_cat.item_count = items.len();
+                                    next_cat.relic_count = relics.len();
+                                    next_cat.recipe_count = recipes.len();
+                                    next_cat.syncing = false;
+                                    next_cat.items = items;
+                                    next_cat.items_by_path = index;
+                                    next_cat.relics = relics;
+                                    next_cat.recipes = recipes;
+                                    let _ = cat_tx.send(Arc::new(next_cat));
+
+                                    if !sched.is_empty() {
+                                        let mut next_w = (**world_tx.borrow()).clone();
+                                        next_w.arbi_schedule = sched;
+                                        let _ = world_tx.send(Arc::new(next_w));
+                                    }
+
+                                    let _ = events_tx.try_send(AppEvent::Toast {
+                                        title: "Catalog Synced".to_owned(),
+                                        body: format!(
+                                            "{} items · {} relics · {} recipes",
+                                            bundle.catalog_items.len(),
+                                            bundle.catalog_relics.len(),
+                                            bundle.catalog_recipes.len()
+                                        ),
+                                    });
+                                }
+                            } else {
+                                let mut done_cat = (**cat_tx.borrow()).clone();
+                                done_cat.syncing = false;
+                                let _ = cat_tx.send(Arc::new(done_cat));
+                            }
+
                             let mut tel = (**tel_tx.borrow()).clone();
                             tel.network_health.last_catalog_sync_ms = Some(clock.now_ms());
                             let _ = tel_tx.send(Arc::new(tel));
@@ -1062,6 +1138,127 @@ impl AppHandle {
                             let _ = alerts_tx.send(Arc::new(next));
                         }
                     }
+                    AppCommand::MarkAllNotificationsRead => {
+                        let _ = user_db.mark_all_notifications_read();
+                        let log = user_db.list_notifications().unwrap_or_default();
+                        let mut next = (**alerts_tx.borrow()).clone();
+                        next.notification_log = log;
+                        next.unread_count = 0;
+                        let _ = alerts_tx.send(Arc::new(next));
+                    }
+                    AppCommand::EnsureIcons(keys) => {
+                        if let Some(ref fetcher) = icon_fetcher {
+                            let cat_snap = Arc::clone(&*cat_tx.borrow());
+                            let icon_dir = paths.icon_cache_dir();
+                            let now_ms = clock.now_ms() as i64;
+                            let mut to_fetch: Vec<(String, Option<String>, Option<String>)> =
+                                Vec::new();
+                            let mut found_cached: Vec<(String, PathBuf)> = Vec::new();
+
+                            {
+                                let mut in_flight = icons_in_flight.lock().await;
+                                for key in keys {
+                                    if cat_snap.icon_paths.contains_key(&key)
+                                        || in_flight.contains(&key)
+                                    {
+                                        continue;
+                                    }
+                                    if let Ok(Some((sha, ext))) = cache_db.lookup_icon(&key, now_ms)
+                                    {
+                                        let candidate = icon_dir.join(format!("{sha}.{ext}"));
+                                        if candidate.exists() {
+                                            found_cached.push((key, candidate));
+                                            continue;
+                                        }
+                                    }
+                                    if let Some(item) = cat_snap.lookup_item(&key) {
+                                        let tex = item.texture_path.clone();
+                                        let thumb = item
+                                            .extra
+                                            .get("wfm_thumb")
+                                            .and_then(serde_json::Value::as_str)
+                                            .map(ToOwned::to_owned);
+                                        if tex.is_some() || thumb.is_some() {
+                                            in_flight.insert(key.clone());
+                                            to_fetch.push((key, tex, thumb));
+                                        }
+                                    }
+                                }
+                            }
+
+                            if !found_cached.is_empty() {
+                                let mut next_cat = (**cat_tx.borrow()).clone();
+                                for (k, p) in found_cached {
+                                    next_cat.icon_paths.insert(k, p);
+                                }
+                                let _ = cat_tx.send(Arc::new(next_cat));
+                            }
+
+                            if !to_fetch.is_empty() {
+                                let fetcher = fetcher.clone();
+                                let db = Arc::clone(&cache_db);
+                                let cat_tx_icons = cat_tx.clone();
+                                let in_flight_ref = Arc::clone(&icons_in_flight);
+                                rt_handle_orch.spawn(async move {
+                                    let mut set = tokio::task::JoinSet::new();
+                                    for (key, tex, thumb) in to_fetch {
+                                        let f = fetcher.clone();
+                                        let dir = icon_dir.clone();
+                                        set.spawn(async move {
+                                            let res = f
+                                                .fetch_icon_with_wfm(
+                                                    &dir,
+                                                    tex.as_deref(),
+                                                    None,
+                                                    None,
+                                                    thumb.as_deref(),
+                                                )
+                                                .await
+                                                .ok()
+                                                .flatten();
+                                            (key, res)
+                                        });
+                                    }
+                                    let mut resolved = Vec::new();
+                                    let mut done_keys = Vec::new();
+                                    while let Some(joined) = set.join_next().await {
+                                        let Ok((key, fetched)) = joined else {
+                                            continue;
+                                        };
+                                        done_keys.push(key.clone());
+                                        if let Some(icon) = fetched {
+                                            if let Ok(evicted) = db.record_icon_and_evict(
+                                                &key,
+                                                &icon.sha256,
+                                                icon.ext,
+                                                icon.byte_size,
+                                                now_ms,
+                                                ICON_CACHE_MAX_BYTES,
+                                            ) {
+                                                for (sha, ext) in evicted {
+                                                    let _ = std::fs::remove_file(
+                                                        icon_dir.join(format!("{sha}.{ext}")),
+                                                    );
+                                                }
+                                            }
+                                            resolved.push((key, icon.path));
+                                        }
+                                    }
+                                    if !resolved.is_empty() {
+                                        let mut next_cat = (**cat_tx_icons.borrow()).clone();
+                                        for (k, p) in resolved {
+                                            next_cat.icon_paths.insert(k, p);
+                                        }
+                                        let _ = cat_tx_icons.send(Arc::new(next_cat));
+                                    }
+                                    let mut guard = in_flight_ref.lock().await;
+                                    for k in done_keys {
+                                        guard.remove(&k);
+                                    }
+                                });
+                            }
+                        }
+                    }
                     AppCommand::SetQuickSnoozeMinutes(mins) => {
                         let mut next = (**alerts_tx.borrow()).clone();
                         next.health.active_gate_state = mins.map_or_else(
@@ -1123,6 +1320,31 @@ impl AppHandle {
     /// Primitive 3: Clone the bounded `AppEvent` receiver for GPUI foreground draining.
     pub fn events(&self) -> async_channel::Receiver<AppEvent> {
         self.events_rx.clone()
+    }
+
+    /// Execute an off-thread offline `FTS5` Wiki search and deliver the result over a runtime-agnostic
+    /// `async_channel::Receiver` so `warmon-ui` stays 100% Tokio-free (`ADR-0001`).
+    pub fn search_wiki_async(
+        &self,
+        mode: WikiSearchMode,
+        query: String,
+        source_kind: Option<String>,
+        hide_vaulted: bool,
+    ) -> async_channel::Receiver<WikiSearchResult> {
+        let (out_tx, out_rx) = async_channel::bounded(1);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let _ = self.cmd_tx.send(AppCommand::SearchWiki {
+            mode,
+            query,
+            source_kind,
+            hide_vaulted,
+            reply: reply_tx,
+        });
+        self.runtime.spawn(async move {
+            let res = reply_rx.await.unwrap_or_default();
+            let _ = out_tx.send(res).await;
+        });
+        out_rx
     }
 
     /// Access the underlying Tokio runtime handle (primarily for tests).

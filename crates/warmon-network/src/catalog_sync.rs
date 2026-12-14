@@ -5,6 +5,7 @@
 //! - `browse.wf/arbys.txt` (conditional `If-None-Match`)
 //! - Official Warframe Wiki (`wiki.warframe.com/w/... ?action=raw` for Coda/Tenet/Nightwave/Baro)
 
+use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,8 +13,9 @@ use std::time::Duration;
 use reqwest::header::{ACCEPT, ETAG, IF_NONE_MATCH};
 use serde_json::Value;
 use warmon_domain::{
-    ArbiScheduleEntry, BaroVisit, BaroVisitItem, CatalogRelic, DropSource, GameDataLocale,
-    InternalPath, MarketSlug, RelicReward, VendorWeaponOffering,
+    ArbiScheduleEntry, BaroVisit, BaroVisitItem, CatalogItem, CatalogRecipe, CatalogRelic,
+    DropSource, GameDataLocale, InternalPath, MarketSlug, RecipeIngredient, RelicReward,
+    SeedBundle, VendorWeaponOffering, WfmCatalogItem,
 };
 
 use crate::{Clock, NetworkError, SystemClock};
@@ -533,6 +535,530 @@ impl CatalogSyncClient {
             });
         }
         Ok(resp.text().await?)
+    }
+
+    /// Fetch `/v2/items` from `warframe.market` for tradability, slugs, ducats, and thumbnails.
+    pub async fn fetch_wfm_v2_items(&self) -> Result<Vec<Value>, NetworkError> {
+        let url = format!("{}/v2/items", self.endpoints.wfm_base.trim_end_matches('/'));
+        let resp = self
+            .http
+            .get(&url)
+            .header("Platform", "pc")
+            .header("Language", "en")
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(NetworkError::Upstream {
+                status: resp.status().as_u16(),
+                message: "WFM /v2/items fetch failed".to_owned(),
+            });
+        }
+        let doc: Value = resp.json().await?;
+        Ok(doc
+            .get("data")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// Fetch a complete live Warframe catalog bundle from DE Public Export, WFM `/v2/items`,
+    /// WFCD `Relics.json`, and `browse.wf/arbys.txt`. Individual upstream failures degrade
+    /// gracefully without discarding already-fetched data.
+    pub async fn fetch_full_live_catalog(&self, locale: GameDataLocale) -> SeedBundle {
+        let mut items_map: BTreeMap<String, CatalogItem> = BTreeMap::new();
+        let mut recipes: Vec<CatalogRecipe> = Vec::new();
+        let mut textures: BTreeMap<String, String> = BTreeMap::new();
+
+        // 1. Fetch DE Public Export index + manifests concurrently.
+        if let Ok(Some((manifests, _))) = self.fetch_de_index(locale, None).await {
+            let pick = |prefix: &str| -> Option<String> {
+                manifests.iter().find(|m| m.starts_with(prefix)).cloned()
+            };
+
+            let manifest_names = [
+                ("ExportManifest", pick("ExportManifest")),
+                ("ExportWarframes", pick("ExportWarframes")),
+                ("ExportWeapons", pick("ExportWeapons")),
+                ("ExportUpgrades", pick("ExportUpgrades")),
+                ("ExportResources", pick("ExportResources")),
+                ("ExportRecipes", pick("ExportRecipes")),
+                ("ExportSentinels", pick("ExportSentinels")),
+                ("ExportGear", pick("ExportGear")),
+                ("ExportRelicArcane", pick("ExportRelicArcane")),
+            ];
+
+            let futs = manifest_names.into_iter().filter_map(|(kind, name)| {
+                name.map(|n| async move { (kind, self.fetch_de_manifest_json(&n).await) })
+            });
+            let results = futures_util::future::join_all(futs).await;
+
+            // Parse ExportManifest first so texture paths are ready for every item.
+            for (kind, res) in &results {
+                if *kind == "ExportManifest"
+                    && let Ok(doc) = res
+                    && let Some(arr) = doc.get("Manifest").and_then(Value::as_array)
+                {
+                    for entry in arr {
+                        if let (Some(u), Some(tex)) = (
+                            entry.get("uniqueName").and_then(Value::as_str),
+                            entry.get("textureLocation").and_then(Value::as_str),
+                        ) && let Ok(norm) = InternalPath::normalize(u)
+                        {
+                            textures.insert(norm.into_inner(), tex.to_owned());
+                        }
+                    }
+                }
+            }
+
+            for (kind, res) in results {
+                let Ok(doc) = res else {
+                    continue;
+                };
+                match kind {
+                    "ExportWarframes" => {
+                        parse_de_items_array(
+                            &doc,
+                            "ExportWarframes",
+                            "Warframe",
+                            &textures,
+                            &mut items_map,
+                        );
+                    }
+                    "ExportWeapons" => {
+                        parse_de_items_array(
+                            &doc,
+                            "ExportWeapons",
+                            "Weapon",
+                            &textures,
+                            &mut items_map,
+                        );
+                    }
+                    "ExportUpgrades" => {
+                        parse_de_items_array(
+                            &doc,
+                            "ExportUpgrades",
+                            "Mod",
+                            &textures,
+                            &mut items_map,
+                        );
+                    }
+                    "ExportResources" => {
+                        parse_de_items_array(
+                            &doc,
+                            "ExportResources",
+                            "Resource",
+                            &textures,
+                            &mut items_map,
+                        );
+                    }
+                    "ExportSentinels" => {
+                        parse_de_items_array(
+                            &doc,
+                            "ExportSentinels",
+                            "Companion",
+                            &textures,
+                            &mut items_map,
+                        );
+                    }
+                    "ExportGear" => {
+                        parse_de_items_array(&doc, "ExportGear", "Gear", &textures, &mut items_map);
+                    }
+                    "ExportRelicArcane" => {
+                        parse_de_items_array(
+                            &doc,
+                            "ExportRelicArcane",
+                            "Relic",
+                            &textures,
+                            &mut items_map,
+                        );
+                    }
+                    "ExportRecipes" => {
+                        parse_de_recipes_array(&doc, &textures, &mut recipes, &mut items_map);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 2. Fetch WFM /v2/items, WFCD Relics.json, and browse.wf/arbys.txt concurrently.
+        let (wfm_res, relics_res, arbi_res) = tokio::join!(
+            self.fetch_wfm_v2_items(),
+            self.fetch_wfcd_relics_if_changed(None),
+            self.fetch_arbi_schedule(None),
+        );
+
+        let mut wfm_items = Vec::new();
+        if let Ok(raw_wfm) = wfm_res {
+            merge_wfm_v2_items(&raw_wfm, &mut items_map, &mut wfm_items);
+        }
+
+        let catalog_relics = relics_res
+            .ok()
+            .flatten()
+            .map_or_default(|(relics, _)| relics);
+
+        // Ensure relic catalog items carry readable names & vaulted flags.
+        for relic in &catalog_relics {
+            let key = relic.relic_path.as_str().to_owned();
+            let entry = items_map.entry(key).or_insert_with(|| CatalogItem {
+                internal_path: relic.relic_path.clone(),
+                category: "Relic".to_owned(),
+                name_en: relic.name_en.clone(),
+                localized_names: BTreeMap::new(),
+                mastery_req: None,
+                tradable: true,
+                vaulted: relic.vaulted,
+                ducats: None,
+                max_rank: None,
+                texture_path: textures.get(relic.relic_path.as_str()).cloned(),
+                extra: Value::Null,
+            });
+            entry.vaulted = relic.vaulted;
+            entry.tradable = true;
+            if entry.name_en.is_empty() {
+                entry.name_en.clone_from(&relic.name_en);
+            }
+        }
+
+        let arbi_schedule = arbi_res.ok().flatten().map_or_default(|(s, _)| s);
+
+        SeedBundle {
+            schema_version: 1,
+            kind: "live".to_owned(),
+            catalog_items: items_map.into_values().collect(),
+            catalog_recipes: recipes,
+            catalog_relics,
+            arbi_schedule,
+            wfm_items,
+            ..Default::default()
+        }
+    }
+}
+
+fn parse_de_items_array(
+    doc: &Value,
+    root_key: &str,
+    default_category: &str,
+    textures: &BTreeMap<String, String>,
+    items_map: &mut BTreeMap<String, CatalogItem>,
+) {
+    let Some(arr) = doc.get(root_key).and_then(Value::as_array) else {
+        return;
+    };
+    for entry in arr {
+        let Some(raw_unique) = entry.get("uniqueName").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(internal_path) = InternalPath::normalize(raw_unique) else {
+            continue;
+        };
+        let Some(name_en) = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        // Strip DE `<ARCHWING>` prefix cleanly for readable display names.
+        let clean_name = name_en
+            .strip_prefix("<ARCHWING> ")
+            .unwrap_or(name_en)
+            .to_owned();
+
+        let category = match default_category {
+            "Weapon" => match entry.get("productCategory").and_then(Value::as_str) {
+                Some("LongGuns") => "Primary",
+                Some("Pistols") => "Secondary",
+                Some("Melee") => "Melee",
+                Some("SpaceGuns") => "Archgun",
+                Some("SpaceMelee") => "Archmelee",
+                _ => "Weapon",
+            },
+            "Relic" => {
+                if internal_path.as_str().contains("/CosmeticEnhancers/")
+                    || entry.get("rarity").is_some()
+                {
+                    "Arcane"
+                } else {
+                    "Relic"
+                }
+            }
+            "Resource" => {
+                if internal_path.as_str().contains("/Prime") || clean_name.contains(" Prime ") {
+                    "PrimePart"
+                } else {
+                    "Resource"
+                }
+            }
+            other => other,
+        };
+
+        let mastery_req = entry
+            .get("masteryReq")
+            .and_then(Value::as_i64)
+            .map(|v| v as i32);
+        let max_rank = entry
+            .get("fusionLimit")
+            .or_else(|| entry.get("maxLevelCap"))
+            .and_then(Value::as_i64)
+            .map(|v| v as i32);
+        let texture_path = textures.get(internal_path.as_str()).cloned();
+        let mut extra = serde_json::Map::new();
+        if let Some(desc) = entry.get("description").and_then(Value::as_str)
+            && !desc.is_empty()
+        {
+            extra.insert("description".to_owned(), Value::String(desc.to_owned()));
+        }
+        if let Some(rarity) = entry.get("rarity").and_then(Value::as_str) {
+            extra.insert("rarity".to_owned(), Value::String(rarity.to_owned()));
+        }
+
+        let key = internal_path.as_str().to_owned();
+        items_map.insert(
+            key,
+            CatalogItem {
+                internal_path,
+                category: category.to_owned(),
+                name_en: clean_name,
+                localized_names: BTreeMap::new(),
+                mastery_req,
+                tradable: false,
+                vaulted: false,
+                ducats: None,
+                max_rank,
+                texture_path,
+                extra: if extra.is_empty() {
+                    Value::Null
+                } else {
+                    Value::Object(extra)
+                },
+            },
+        );
+    }
+}
+
+fn parse_de_recipes_array(
+    doc: &Value,
+    textures: &BTreeMap<String, String>,
+    recipes: &mut Vec<CatalogRecipe>,
+    items_map: &mut BTreeMap<String, CatalogItem>,
+) {
+    let Some(arr) = doc.get("ExportRecipes").and_then(Value::as_array) else {
+        return;
+    };
+    for entry in arr {
+        let (Some(raw_recipe), Some(raw_result)) = (
+            entry.get("uniqueName").and_then(Value::as_str),
+            entry.get("resultType").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        let (Ok(recipe_path), Ok(result_path)) = (
+            InternalPath::normalize(raw_recipe),
+            InternalPath::normalize(raw_result),
+        ) else {
+            continue;
+        };
+        let ingredients = entry
+            .get("ingredients")
+            .and_then(Value::as_array)
+            .map_or_default(|ings| {
+                ings.iter()
+                    .filter_map(|ing| {
+                        let p = ing.get("ItemType").and_then(Value::as_str)?;
+                        let count = ing.get("ItemCount").and_then(Value::as_i64).unwrap_or(1);
+                        let norm = InternalPath::normalize(p).ok()?;
+                        Some(RecipeIngredient {
+                            ingredient_path: norm,
+                            count,
+                        })
+                    })
+                    .collect()
+            });
+        let result_count = entry.get("num").and_then(Value::as_i64).unwrap_or(1);
+        let build_time_sec = entry.get("buildTime").and_then(Value::as_i64);
+        let build_price = entry.get("buildPrice").and_then(Value::as_i64);
+
+        // Register a readable `<Result Name> Blueprint` entry for the recipe path itself so
+        // Blueprint holdings resolve cleanly in Inventory & Foundry.
+        let result_name = items_map
+            .get(result_path.as_str())
+            .map(|it| it.name_en.clone());
+        let result_tex = items_map
+            .get(result_path.as_str())
+            .and_then(|it| it.texture_path.clone())
+            .or_else(|| textures.get(recipe_path.as_str()).cloned());
+        if let Some(rname) = result_name {
+            let bp_name = if rname.ends_with("Blueprint") {
+                rname
+            } else {
+                format!("{rname} Blueprint")
+            };
+            let bp_cat = if bp_name.contains("Prime") {
+                "PrimePart"
+            } else {
+                "Blueprint"
+            };
+            items_map
+                .entry(recipe_path.as_str().to_owned())
+                .or_insert_with(|| CatalogItem {
+                    internal_path: recipe_path.clone(),
+                    category: bp_cat.to_owned(),
+                    name_en: bp_name,
+                    localized_names: BTreeMap::new(),
+                    mastery_req: None,
+                    tradable: false,
+                    vaulted: false,
+                    ducats: None,
+                    max_rank: None,
+                    texture_path: result_tex,
+                    extra: Value::Null,
+                });
+        }
+
+        recipes.push(CatalogRecipe {
+            recipe_path,
+            result_path,
+            result_count,
+            build_time_sec,
+            build_price,
+            ingredients,
+            extra: Value::Null,
+        });
+    }
+}
+
+fn merge_wfm_v2_items(
+    raw_wfm: &[Value],
+    items_map: &mut BTreeMap<String, CatalogItem>,
+    wfm_items: &mut Vec<WfmCatalogItem>,
+) {
+    for it in raw_wfm {
+        let Some(slug_raw) = it.get("slug").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(slug) = MarketSlug::new(slug_raw) else {
+            continue;
+        };
+        let item_id = it
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or(slug_raw)
+            .to_owned();
+        let game_ref = it
+            .get("gameRef")
+            .and_then(Value::as_str)
+            .and_then(|s| InternalPath::normalize(s).ok());
+        let name_en = it
+            .pointer("/i18n/en/name")
+            .and_then(Value::as_str)
+            .unwrap_or(slug_raw)
+            .to_owned();
+        let thumb = it
+            .pointer("/i18n/en/thumb")
+            .or_else(|| it.pointer("/i18n/en/icon"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let ducats = it.get("ducats").and_then(Value::as_i64).map(|d| d as i32);
+        let max_rank = it.get("maxRank").and_then(Value::as_i64).map(|r| r as i32);
+        let vaulted = it.get("vaulted").and_then(Value::as_bool).unwrap_or(false);
+        let trading_tax = it.get("tradingTax").and_then(Value::as_i64);
+        let tags: Vec<String> = it
+            .get("tags")
+            .and_then(Value::as_array)
+            .map_or_default(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            });
+        let subtypes: Vec<String> =
+            it.get("subtypes")
+                .and_then(Value::as_array)
+                .map_or_default(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect()
+                });
+        let set_root = it.get("setRoot").and_then(Value::as_bool).unwrap_or(false)
+            || tags.iter().any(|t| t == "set");
+
+        if let Some(ref path) = game_ref {
+            let key = path.as_str().to_owned();
+            let item = items_map.entry(key).or_insert_with(|| CatalogItem {
+                internal_path: path.clone(),
+                category: infer_wfm_category(&tags),
+                name_en: name_en.clone(),
+                localized_names: BTreeMap::new(),
+                mastery_req: None,
+                tradable: true,
+                vaulted,
+                ducats,
+                max_rank,
+                texture_path: None,
+                extra: Value::Null,
+            });
+            item.tradable = true;
+            if ducats.is_some() {
+                item.ducats = ducats;
+            }
+            if vaulted {
+                item.vaulted = true;
+            }
+            if item.max_rank.is_none() {
+                item.max_rank = max_rank;
+            }
+            if item.name_en.is_empty() {
+                item.name_en = name_en;
+            }
+            let obj = match &mut item.extra {
+                Value::Object(m) => m,
+                other => {
+                    *other = Value::Object(serde_json::Map::new());
+                    match other {
+                        Value::Object(m) => m,
+                        _ => unreachable!(),
+                    }
+                }
+            };
+            obj.insert("wfm_slug".to_owned(), Value::String(slug_raw.to_owned()));
+            if let Some(th) = thumb {
+                obj.insert("wfm_thumb".to_owned(), Value::String(th));
+            }
+        }
+
+        wfm_items.push(WfmCatalogItem {
+            item_id,
+            slug,
+            internal_path: game_ref,
+            tags,
+            ducats,
+            trading_tax,
+            tradable: true,
+            set_root,
+            max_rank,
+            subtypes,
+        });
+    }
+}
+
+fn infer_wfm_category(tags: &[String]) -> String {
+    if tags.iter().any(|t| t == "arcane_enhancement") {
+        "Arcane".to_owned()
+    } else if tags.iter().any(|t| t == "mod") {
+        "Mod".to_owned()
+    } else if tags.iter().any(|t| t == "relic") {
+        "Relic".to_owned()
+    } else if tags.iter().any(|t| t == "prime") {
+        "PrimePart".to_owned()
+    } else if tags.iter().any(|t| t == "warframe") {
+        "Warframe".to_owned()
+    } else if tags.iter().any(|t| t == "weapon") {
+        "Weapon".to_owned()
+    } else {
+        "Market".to_owned()
     }
 }
 

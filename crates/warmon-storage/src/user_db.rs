@@ -1256,6 +1256,12 @@ impl UserDb {
         Ok(id)
     }
 
+    pub fn mark_all_notifications_read(&self) -> Result<(), StorageError> {
+        let conn = self.lock_conn()?;
+        conn.execute("UPDATE notification_log SET read = 1 WHERE read = 0", [])?;
+        Ok(())
+    }
+
     pub fn list_notifications(&self) -> Result<Vec<NotificationLogEntry>, StorageError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(

@@ -1,14 +1,18 @@
 //! 10-Widget `Dashboard` view (`M5.3`, `docs/spec/11-views-runs-dashboard-and-settings.md §2`):
-//! Auto-hides unconfigured sources (`InventorySource::None` / WFM signed-out), supports workspace
-//! widget ordering, monitor-clamped popout bounds, and honest Wayland always-on-top pin tooltips.
+//! Modern WFHelper-grade Command Center with KPI tiles, live planetary cycle cards, active Void
+//! Fissures, Foundry builds, Baro Ki'Teer, Market overview, and Run PBs.
 
-use gpui::{AnyElement, IntoElement, ParentElement, Styled, div, px};
-use warmon_app::{ConfigState, InventoryState, MarketState, RunsState, WorldState};
+use gpui::{AnyElement, FontWeight, IntoElement, ParentElement, Styled, div, px};
+use gpui_kit::assets::IconName;
+use warmon_app::{CatalogState, ConfigState, InventoryState, MarketState, RunsState, WorldState};
 use warmon_domain::{InventorySource, compute_pt_sum_of_best};
 
-use crate::components::{format_countdown, pill_badge, section_card};
+use crate::components::{
+    empty_state, format_compact, format_countdown, format_int, item_artwork, kpi_card, page_header,
+    progress_bar, section_panel, status_pill, ui_icon,
+};
 use crate::platform_window::detect_presentation_tier;
-use crate::theme::WarMonTheme;
+use crate::theme::{HexColor, WarMonTheme};
 
 /// Canonical 10 Dashboard widget identifiers (`workspaces.toml`).
 pub const ALL_DASHBOARD_WIDGETS: [&str; 10] = [
@@ -44,9 +48,33 @@ pub fn popout_pin_tooltip() -> &'static str {
     }
 }
 
+fn cycle_state_color(state: &str, theme: &WarMonTheme) -> HexColor {
+    match state.to_ascii_lowercase().as_str() {
+        "day" | "warm" | "fass" | "joy" => theme.palette.primary,
+        "night" | "cold" | "vome" | "sorrow" => theme.palette.accent,
+        "anger" | "fear" => theme.palette.danger,
+        "envy" => theme.palette.success,
+        _ => theme.palette.muted,
+    }
+}
+
+fn fissure_tier_color(tier: &str, theme: &WarMonTheme) -> HexColor {
+    match tier.to_ascii_lowercase().as_str() {
+        "lith" => theme.semantic.rarity_common,
+        "meso" => theme.semantic.rarity_uncommon,
+        "neo" => theme.palette.accent,
+        "axi" => theme.palette.primary,
+        "requiem" => theme.palette.danger,
+        "omnia" => theme.semantic.presence_ingame,
+        _ => theme.palette.muted,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn render_dashboard_view(
     world: &WorldState,
     inv: &InventoryState,
+    catalog: &CatalogState,
     market: &MarketState,
     runs: &RunsState,
     cfg: &ConfigState,
@@ -55,156 +83,527 @@ pub fn render_dashboard_view(
 ) -> AnyElement {
     let has_inventory =
         cfg.config.inventory_source != InventorySource::None || !inv.holdings.is_empty();
-    let has_wfm = market.authenticated || !market.my_orders.is_empty() || !market.trades.is_empty();
+    let mastered_count = inv.mastery_xp.iter().filter(|m| m.mastered).count();
+    let total_xp: i64 = inv.mastery_xp.iter().map(|m| m.xp).sum();
+    let est_mr = ((total_xp as f64) / 2_500.0).sqrt().floor() as i32;
+    let ready_builds = inv
+        .pending_recipes
+        .iter()
+        .filter(|p| (p.completion_at_ms as u64 / 1_000) <= now_sec)
+        .count();
 
-    let mut root = div().flex().flex_col().gap(px(12.0));
-    root = root.child(
-        div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .gap(px(8.0))
-            .child(pill_badge(
-                format!("Workspace: {}", cfg.workspaces.active().name),
-                theme.palette.primary,
-                theme.palette.elevated,
-            ))
-            .child(pill_badge(
-                popout_pin_tooltip(),
-                theme.palette.muted,
-                theme.palette.elevated,
-            )),
+    let header = page_header(
+        IconName::LayoutDashboard,
+        "Command Center",
+        format!(
+            "Workspace: {} · {} catalog items indexed · Live Warframe companion",
+            cfg.workspaces.active().name,
+            format_int(catalog.item_count as i64)
+        ),
+        Some(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(8.0))
+                .child(status_pill(
+                    if catalog.syncing {
+                        "Syncing Catalog…".to_owned()
+                    } else {
+                        format!("{} Relics", format_int(catalog.relic_count as i64))
+                    },
+                    if catalog.syncing {
+                        theme.palette.warning
+                    } else {
+                        theme.palette.accent
+                    },
+                ))
+                .into_any_element(),
+        ),
+        theme,
     );
 
-    let mut grid = div().flex().flex_row().flex_wrap().gap(px(10.0));
-    let widget_list: Vec<&str> = if cfg.workspaces.active().dashboard_widgets.is_empty() {
-        ALL_DASHBOARD_WIDGETS.to_vec()
-    } else {
-        cfg.workspaces
-            .active()
-            .dashboard_widgets
-            .iter()
-            .map(String::as_str)
-            .collect()
-    };
+    // Top KPI Strip (4 responsive cards).
+    let kpis = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .gap(px(12.0))
+        .child(kpi_card(
+            IconName::Coins,
+            "PLATINUM",
+            if has_inventory {
+                format!("{}p", format_int(inv.currencies.platinum))
+            } else {
+                "—".to_owned()
+            },
+            if has_inventory {
+                format!(
+                    "{} Ducats · {} Credits",
+                    format_int(inv.currencies.ducats),
+                    format_compact(inv.currencies.regular_credits)
+                )
+            } else {
+                "Connect Inventory to track wealth".to_owned()
+            },
+            theme.semantic.currency_plat,
+            theme,
+        ))
+        .child(kpi_card(
+            IconName::Package,
+            "INVENTORY",
+            if has_inventory {
+                format_int(inv.holdings.len() as i64)
+            } else {
+                "Not Synced".to_owned()
+            },
+            if has_inventory {
+                format!(
+                    "{} Rivens · {} Endo",
+                    inv.rivens.len(),
+                    format_compact(inv.currencies.endo)
+                )
+            } else {
+                "Enable Live Memory or AlecaFrame".to_owned()
+            },
+            theme.palette.primary,
+            theme,
+        ))
+        .child(kpi_card(
+            IconName::Award,
+            "MASTERY RANK",
+            if has_inventory {
+                format!("MR {est_mr}")
+            } else {
+                "—".to_owned()
+            },
+            if has_inventory {
+                format!(
+                    "{mastered_count} / {} mastered · {} XP",
+                    inv.mastery_xp.len(),
+                    format_compact(total_xp)
+                )
+            } else {
+                "Awaiting inventory snapshot".to_owned()
+            },
+            theme.semantic.badge_mastered,
+            theme,
+        ))
+        .child(kpi_card(
+            IconName::Flame,
+            "LIVE OPERATIONS",
+            format!("{} Fissures", world.snapshot.fissures.len()),
+            format!(
+                "{ready_builds} Foundry ready · {} crafting",
+                inv.pending_recipes.len()
+            ),
+            theme.palette.success,
+            theme,
+        ));
 
-    for wid in widget_list {
-        match wid {
-            "world_cycles" => {
-                let mut c = section_card(theme, "World Cycles");
-                for cyc in &world.snapshot.cycles {
-                    c = c.child(div().text_xs().child(format!(
-                        "{}: {} ({})",
-                        cyc.label,
-                        cyc.state,
-                        format_countdown(cyc.expiry_ms, now_sec)
-                    )));
-                }
-                grid = grid.child(c);
-            }
-            "active_fissures" => {
-                grid = grid.child(section_card(theme, "Active Fissures").child(
-                    div().text_xs().child(format!(
-                        "{} active Void Fissures tracked",
-                        world.snapshot.fissures.len()
-                    )),
-                ));
-            }
-            "baro_kiteer" => {
-                let baro_txt = world.snapshot.baro.as_ref().map_or_else(
-                    || "Baro Ki'Teer schedule synced".to_owned(),
-                    |b| {
-                        if b.active {
-                            format!("Active at {} ({} items)", b.location, b.inventory.len())
-                        } else {
-                            format!("Arriving at {}", b.location)
-                        }
-                    },
-                );
-                grid = grid.child(
-                    section_card(theme, "Baro Ki'Teer").child(div().text_xs().child(baro_txt)),
-                );
-            }
-            "arbitrations" => {
-                grid = grid.child(section_card(theme, "Arbitrations").child(
-                    div().text_xs().child(format!(
-                        "{} upcoming nodes · {} favorite(s) · {} logged runs",
-                        world.arbi_schedule.len(),
-                        world.favorite_arbi_nodes.len(),
-                        runs.arbi_runs.len()
-                    )),
-                ));
-            }
-            "foundry_ready" if has_inventory => {
-                let ready = inv
-                    .pending_recipes
-                    .iter()
-                    .filter(|p| p.completion_at_ms <= (now_sec as i64) * 1_000)
-                    .count();
-                grid = grid.child(section_card(theme, "Foundry Ready").child(
-                    div().text_xs().child(format!(
-                        "{ready} ready / {} crafting",
-                        inv.pending_recipes.len()
-                    )),
-                ));
-            }
-            "inventory_value" if has_inventory => {
-                grid = grid.child(section_card(theme, "Inventory Value").child(
-                    div().text_xs().child(format!(
-                        "{}p · {} holdings · {} Ducats",
-                        inv.currencies.platinum,
-                        inv.holdings.len(),
-                        inv.currencies.ducats
-                    )),
-                ));
-            }
-            "market_orders" if has_wfm => {
-                grid = grid.child(section_card(theme, "Market Orders").child(
-                    div().text_xs().child(format!(
-                        "{} active orders · {} riven contracts",
-                        market.my_orders.len(),
-                        market.my_riven_contracts.len()
-                    )),
-                ));
-            }
-            "recent_trades" if has_wfm => {
-                grid = grid.child(
-                    section_card(theme, "Recent Trades").child(
+    // Panel 1: Planetary Cycles (5 cards).
+    let mut cycles_grid = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .gap(px(10.0))
+        .p(px(14.0));
+    for cyc in &world.snapshot.cycles {
+        let st_color = cycle_state_color(&cyc.state, theme);
+        cycles_grid = cycles_grid.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .flex_1()
+                .min_w(px(155.0))
+                .p(px(10.0))
+                .rounded(px(8.0))
+                .bg(theme.palette.elevated.to_gpui_rgb())
+                .border_1()
+                .border_color(theme.palette.border.to_gpui_rgb())
+                .border_t_2()
+                .border_color(st_color.with_alpha(0.65))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.palette.muted.to_gpui_rgb())
+                                .child(cyc.label.clone()),
+                        )
+                        .child(status_pill(cyc.state.clone(), st_color)),
+                )
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme.palette.foreground.to_gpui_rgb())
+                        .child(format_countdown(cyc.expiry_ms, now_sec)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.palette.muted.to_gpui_rgb())
+                        .child(format!("Next: {}", cyc.next_state)),
+                ),
+        );
+    }
+    let cycles_panel = section_panel(
+        theme,
+        IconName::Globe,
+        "Planetary & Duviri Cycles",
+        Some(status_pill(
+            format!(
+                "Reset: {}",
+                format_countdown(world.snapshot.daily_reset_ms, now_sec)
+            ),
+            theme.palette.muted,
+        )),
+    )
+    .child(cycles_grid);
+
+    // Panel 2: Active Void Fissures (top 7).
+    let mut fissures_body = div().flex().flex_col();
+    if world.snapshot.fissures.is_empty() {
+        fissures_body = fissures_body.child(empty_state(
+            IconName::Flame,
+            "No Active Fissures Loaded",
+            "Click Refresh in World State or check network connectivity.",
+            theme,
+        ));
+    } else {
+        for (idx, f) in world.snapshot.fissures.iter().take(7).enumerate() {
+            let t_col = fissure_tier_color(&f.tier, theme);
+            let bg = if idx.is_multiple_of(2) {
+                theme.palette.surface.to_gpui_rgb()
+            } else {
+                theme.palette.background.with_alpha(0.35).into()
+            };
+            fissures_body = fissures_body.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .px(px(14.0))
+                    .py(px(8.0))
+                    .bg(bg)
+                    .border_b_1()
+                    .border_color(theme.palette.border.with_alpha(0.4))
+                    .child(
                         div()
-                            .text_xs()
-                            .child(format!("{} trades in ledger", market.trades.len())),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(status_pill(f.tier.clone(), t_col))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.palette.foreground.to_gpui_rgb())
+                                            .child(format!("{} · {}", f.mission_type, f.node)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.palette.muted.to_gpui_rgb())
+                                            .child(f.faction.clone()),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(if f.steel_path {
+                                status_pill("SP", theme.semantic.presence_ingame)
+                            } else {
+                                div().into_any_element()
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.palette.accent.to_gpui_rgb())
+                                    .child(format_countdown(f.expiry_ms, now_sec)),
+                            ),
                     ),
-                );
-            }
-            "mastery_progress" if has_inventory => {
-                let mastered = inv.mastery_xp.iter().filter(|m| m.mastered).count();
-                grid = grid.child(section_card(theme, "Mastery Progress").child(
-                    div().text_xs().child(format!(
-                        "{mastered} / {} items mastered",
-                        inv.mastery_xp.len()
-                    )),
-                ));
-            }
-            "run_pbs" => {
-                let sob = compute_pt_sum_of_best(&runs.pt_runs).map_or_else(
-                    || "No PT PB yet".to_owned(),
-                    |(ms, _)| format!("PT SoB {:.2}s", (ms as f64) / 1_000.0),
-                );
-                grid = grid.child(section_card(theme, "Run PBs").child(div().text_xs().child(
-                    format!(
-                        "{sob} · {} Mission · {} Arbi · {} PT runs",
-                        runs.mission_runs.len(),
-                        runs.arbi_runs.len(),
-                        runs.pt_runs.len()
-                    ),
-                )));
-            }
-            _ => {}
+            );
+        }
+    }
+    let fissures_panel = section_panel(
+        theme,
+        IconName::Flame,
+        "Active Void Fissures",
+        Some(status_pill(
+            format!("{} live", world.snapshot.fissures.len()),
+            theme.palette.primary,
+        )),
+    )
+    .flex_1()
+    .min_w(px(360.0))
+    .child(fissures_body);
+
+    // Panel 3: Foundry In-Progress + Baro Ki'Teer + Steel Path Honor.
+    let mut foundry_body = div().flex().flex_col().gap(px(8.0)).p(px(14.0));
+    if inv.pending_recipes.is_empty() {
+        foundry_body = foundry_body.child(
+            div()
+                .text_xs()
+                .text_color(theme.palette.muted.to_gpui_rgb())
+                .child("No active Foundry builds in current snapshot."),
+        );
+    } else {
+        for p in inv.pending_recipes.iter().take(6) {
+            let ready = (p.completion_at_ms as u64 / 1_000) <= now_sec;
+            let name = catalog.display_name_for(p.internal_path.as_str());
+            foundry_body = foundry_body.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .p(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(theme.palette.elevated.to_gpui_rgb())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(item_artwork(
+                                catalog,
+                                p.internal_path.as_str(),
+                                "Blueprint",
+                                28.0,
+                                theme,
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.palette.foreground.to_gpui_rgb())
+                                    .child(name),
+                            ),
+                    )
+                    .child(if ready {
+                        status_pill("Claimable", theme.palette.success)
+                    } else {
+                        status_pill(
+                            format_countdown(p.completion_at_ms as u64, now_sec),
+                            theme.palette.accent,
+                        )
+                    }),
+            );
         }
     }
 
-    root = root.child(grid);
-    root.into_any_element()
+    let baro_line = match &world.snapshot.baro {
+        Some(b) if b.active => format!(
+            "Active at {} ({} items) · departs in {}",
+            b.location,
+            b.inventory.len(),
+            format_countdown(b.expiry_ms, now_sec)
+        ),
+        Some(b) => format!(
+            "Arriving at {} in {}",
+            b.location,
+            format_countdown(b.activation_ms, now_sec)
+        ),
+        None => "Baro Ki'Teer schedule synced locally".to_owned(),
+    };
+    foundry_body = foundry_body.child(
+        div()
+            .mt(px(4.0))
+            .p(px(10.0))
+            .rounded(px(8.0))
+            .bg(theme.palette.primary.with_alpha(0.08))
+            .border_1()
+            .border_color(theme.palette.primary.with_alpha(0.24))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(ui_icon(IconName::Sparkles, 13.0, theme.palette.primary))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.palette.primary.to_gpui_rgb())
+                            .child("Baro Ki'Teer & Steel Path Honors"),
+                    ),
+            )
+            .child(div().text_xs().child(baro_line))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.palette.muted.to_gpui_rgb())
+                    .child(format!(
+                        "Teshin Honors: {} → Next: {}",
+                        world.snapshot.steel_path_honor, world.snapshot.steel_path_next_honor
+                    )),
+            ),
+    );
+
+    let foundry_panel = section_panel(
+        theme,
+        IconName::Hammer,
+        "Foundry & Void Trader",
+        Some(status_pill(
+            format!("{ready_builds} ready"),
+            if ready_builds > 0 {
+                theme.palette.success
+            } else {
+                theme.palette.muted
+            },
+        )),
+    )
+    .flex_1()
+    .min_w(px(340.0))
+    .child(foundry_body);
+
+    // Panel 4: Market & Runs Overview Strip.
+    let sob = compute_pt_sum_of_best(&runs.pt_runs).map_or_else(
+        || "No PT PB yet".to_owned(),
+        |(ms, _)| format!("PT SoB {:.2}s", (ms as f64) / 1_000.0),
+    );
+    let mastery_ratio = if inv.mastery_xp.is_empty() {
+        0.0
+    } else {
+        mastered_count as f32 / inv.mastery_xp.len() as f32
+    };
+    let bottom_row = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .gap(px(12.0))
+        .child(
+            section_panel(
+                theme,
+                IconName::Store,
+                "Warframe.Market & Trading",
+                Some(status_pill(
+                    if market.authenticated {
+                        "Connected"
+                    } else {
+                        "Signed Out"
+                    },
+                    if market.authenticated {
+                        theme.palette.success
+                    } else {
+                        theme.palette.muted
+                    },
+                )),
+            )
+            .flex_1()
+            .min_w(px(300.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .p(px(14.0))
+                    .child(div().text_xs().child(format!(
+                        "{} Active Orders · {} Riven Contracts · {} Recorded Trades",
+                        market.my_orders.len(),
+                        market.my_riven_contracts.len(),
+                        market.trades.len()
+                    )))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .justify_between()
+                                    .text_xs()
+                                    .child("Tracked Mastery Completion")
+                                    .child(format!("{:.0}%", mastery_ratio * 100.0)),
+                            )
+                            .child(progress_bar(
+                                mastery_ratio,
+                                theme.semantic.badge_mastered,
+                                theme.palette.elevated,
+                                6.0,
+                            )),
+                    ),
+            ),
+        )
+        .child(
+            section_panel(
+                theme,
+                IconName::Activity,
+                "Arbitrations & Run Records",
+                Some(status_pill(sob, theme.palette.accent)),
+            )
+            .flex_1()
+            .min_w(px(300.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .p(px(14.0))
+                    .child(div().text_xs().child(format!(
+                        "{} Upcoming Arbi Nodes · {} Favorites",
+                        format_int(world.arbi_schedule.len() as i64),
+                        world.favorite_arbi_nodes.len()
+                    )))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.palette.muted.to_gpui_rgb())
+                            .child(format!(
+                                "{} Mission Runs · {} Arbitration Runs · {} Profit-Taker Runs",
+                                runs.mission_runs.len(),
+                                runs.arbi_runs.len(),
+                                runs.pt_runs.len()
+                            )),
+                    ),
+            ),
+        );
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(16.0))
+        .child(header)
+        .child(kpis)
+        .child(cycles_panel)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(14.0))
+                .child(fissures_panel)
+                .child(foundry_panel),
+        )
+        .child(bottom_row)
+        .into_any_element()
 }
 
 #[cfg(test)]

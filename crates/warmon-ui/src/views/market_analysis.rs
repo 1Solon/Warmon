@@ -1,14 +1,20 @@
 //! Market Analysis view (`docs/spec/10-views-market-stats-wiki.md §2`):
-//! Date presets, FIFO Matched Flip P&L vs Farmed/Unmatched Sales, Market Pulse,
-//! dual-lens Worth Today (Instant Sell vs Listing), YoY comparison, and Trade Ledger.
+//! Interactive date range pills, KPI P&L strip, dual-lens Worth Today valuation, and Trade Ledger.
 
 use std::collections::BTreeMap;
 
-use gpui::{AnyElement, IntoElement, ParentElement, Styled, div, px};
+use gpui::{
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, div, px,
+};
+use gpui_kit::assets::IconName;
 use warmon_app::{InventoryState, MarketState};
 use warmon_domain::compute_fifo_pnl;
 
-use crate::components::{pill_badge, section_card};
+use crate::components::{
+    empty_state, format_int, kpi_card, page_header, section_panel, status_pill, table_row_shell,
+};
+use crate::shell::ShellRoot;
 use crate::theme::WarMonTheme;
 
 /// Dual-lens Worth Today valuation summary.
@@ -36,86 +42,133 @@ pub fn estimate_worth_today(inv: &InventoryState) -> WorthTodayDualLens {
 pub fn render_market_analysis_view(
     market: &MarketState,
     inv: &InventoryState,
+    active_range: &'static str,
     theme: &WarMonTheme,
+    cx: &mut Context<ShellRoot>,
 ) -> AnyElement {
     let pnl = compute_fifo_pnl(&market.trades, &BTreeMap::new(), 0, i64::MAX);
     let worth = estimate_worth_today(inv);
 
-    let mut root = div().flex().flex_col().gap(px(12.0));
+    let mut presets = div().flex().flex_row().gap(px(6.0));
+    for r in ["7D", "30D", "90D", "YoY", "All"] {
+        let active = active_range == r;
+        presets = presets.child(
+            div()
+                .id(format!("mkt-range-{r}"))
+                .cursor_pointer()
+                .px(px(10.0))
+                .py(px(5.0))
+                .rounded(px(6.0))
+                .bg(if active {
+                    theme.palette.primary.with_alpha(0.18)
+                } else {
+                    theme.palette.elevated.to_hsla()
+                })
+                .border_1()
+                .border_color(if active {
+                    theme.palette.primary.with_alpha(0.45)
+                } else {
+                    theme.palette.border.to_hsla()
+                })
+                .text_xs()
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if active {
+                    theme.palette.primary.to_gpui_rgb()
+                } else {
+                    theme.palette.foreground.to_gpui_rgb()
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.view_states.market_analysis_range = r;
+                    cx.notify();
+                }))
+                .child(r),
+        );
+    }
 
-    let presets = div()
+    let header = page_header(
+        IconName::TrendingUp,
+        "Market Analysis",
+        "FIFO matched flip profit, farmed trade revenue, dual-lens valuation, and full trade ledger",
+        Some(presets.into_any_element()),
+        theme,
+    );
+
+    let kpis = div()
         .flex()
         .flex_row()
-        .gap(px(6.0))
-        .child(pill_badge(
-            "7D",
-            theme.palette.primary,
-            theme.palette.elevated,
+        .flex_wrap()
+        .gap(px(10.0))
+        .child(kpi_card(
+            IconName::TrendingUp,
+            "MATCHED FLIP PROFIT",
+            format!("{:+.0}p", pnl.matched_profit_plat),
+            format!(
+                "{} matched lots · {} open",
+                pnl.matched_sold_qty,
+                pnl.open_lots.len()
+            ),
+            if pnl.matched_profit_plat >= 0.0 {
+                theme.palette.success
+            } else {
+                theme.palette.danger
+            },
+            theme,
         ))
-        .child(pill_badge(
-            "30D",
-            theme.palette.muted,
-            theme.palette.elevated,
+        .child(kpi_card(
+            IconName::Coins,
+            "FARMED REVENUE",
+            format!("{:.0}p", pnl.unmatched_farmed_revenue_plat),
+            format!("{} farmed items sold", pnl.unmatched_farmed_qty),
+            theme.semantic.currency_plat,
+            theme,
         ))
-        .child(pill_badge(
-            "90D",
-            theme.palette.muted,
-            theme.palette.elevated,
-        ))
-        .child(pill_badge(
-            "YoY",
+        .child(kpi_card(
+            IconName::Sparkles,
+            "WORTH TODAY (INSTANT)",
+            format!("{}p", format_int(worth.instant_sell_plat)),
+            "Buy-order instant liquidity lens",
             theme.palette.accent,
-            theme.palette.elevated,
+            theme,
         ))
-        .child(pill_badge(
-            "All",
-            theme.palette.muted,
-            theme.palette.elevated,
+        .child(kpi_card(
+            IconName::Store,
+            "WORTH TODAY (LISTING)",
+            format!("{}p", format_int(worth.listing_value_plat)),
+            "Min-sell listing lens",
+            theme.palette.primary,
+            theme,
         ));
-    root = root.child(presets);
 
-    let pnl_card = section_card(theme, "FIFO Matched Flip P&L vs Farmed/Unmatched Sales")
-        .child(div().text_xs().child(format!(
-            "Matched Flip Realized Profit: {:+.0}p · Farmed / Unmatched Revenue: {:.0}p",
-            pnl.matched_profit_plat, pnl.unmatched_farmed_revenue_plat
-        )))
-        .child(div().text_xs().child(format!(
-            "Net Plat Flow: {:+}p · Matched Qty: {} · Farmed Qty: {} · Open Lots: {}",
-            pnl.total_net_plat_flow,
-            pnl.matched_sold_qty,
-            pnl.unmatched_farmed_qty,
-            pnl.open_lots.len()
-        )));
-    root = root.child(pnl_card);
-
-    let worth_card = section_card(theme, "Worth Today (Dual Lens) & Market Pulse")
-        .child(div().text_xs().child(format!(
-            "Instant Sell Lens (Buy Orders): {}p · Listing Lens (Min Sell): {}p",
-            worth.instant_sell_plat, worth.listing_value_plat
-        )))
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.palette.muted.to_gpui_rgb())
-                .child(
-                    "Market Pulse tracks /v2/orders/recent volume spikes and 90-day local movers accrued in user.db.",
-                ),
-        );
-    root = root.child(worth_card);
-
-    let mut ledger = section_card(
+    let mut ledger = section_panel(
         theme,
-        format!("Trade Ledger ({} records)", market.trades.len()),
+        IconName::ChartColumn,
+        format!(
+            "Trade Ledger ({} records · Range: {active_range})",
+            market.trades.len()
+        ),
+        Some(status_pill(
+            format!("Net Flow {:+}p", pnl.total_net_plat_flow),
+            if pnl.total_net_plat_flow >= 0 {
+                theme.palette.success
+            } else {
+                theme.palette.warning
+            },
+        )),
     );
+
     if market.trades.is_empty() {
-        ledger = ledger.child(
-            div()
-                .text_xs()
-                .text_color(theme.palette.muted.to_gpui_rgb())
-                .child("No trades recorded yet. Live trades from EE.log and GDPR/AlecaFrame imports appear here."),
-        );
+        ledger = ledger.child(empty_state(
+            IconName::TrendingUp,
+            "No Trades Recorded Yet",
+            "Live trades from EE.log and staged GDPR/AlecaFrame imports appear here automatically.",
+            theme,
+        ));
     } else {
-        for tr in market.trades.iter().take(20) {
+        for (idx, tr) in market.trades.iter().take(40).enumerate() {
             let dir_color = match tr.trade_type.as_str() {
                 "sale" => theme.palette.success,
                 "purchase" => theme.palette.warning,
@@ -123,28 +176,46 @@ pub fn render_market_analysis_view(
             };
             let net_plat = tr.plat_gained - tr.plat_spent;
             ledger = ledger.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .justify_between()
-                    .items_center()
-                    .text_xs()
-                    .child(format!(
-                        "{} · {:+}p · {} item(s) · {}",
-                        tr.trade_type,
-                        net_plat,
-                        tr.items.len(),
-                        tr.source
-                    ))
-                    .child(pill_badge(
+                table_row_shell(idx, theme)
+                    .child(status_pill(tr.trade_type.to_uppercase(), dir_color))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(format!(
+                                "{} item(s) · Source: {}",
+                                tr.items.len(),
+                                tr.source
+                            )),
+                    )
+                    .child(
+                        div()
+                            .w(px(90.0))
+                            .text_right()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(if net_plat >= 0 {
+                                theme.palette.success.to_gpui_rgb()
+                            } else {
+                                theme.palette.danger.to_gpui_rgb()
+                            })
+                            .child(format!("{net_plat:+}p")),
+                    )
+                    .child(status_pill(
                         tr.partner_name.as_deref().unwrap_or("Private"),
-                        dir_color,
-                        theme.palette.elevated,
+                        theme.palette.muted,
                     )),
             );
         }
     }
-    root = root.child(ledger);
 
-    root.into_any_element()
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .child(header)
+        .child(kpis)
+        .child(ledger)
+        .into_any_element()
 }

@@ -1,10 +1,13 @@
-//! `Missions` view: status strip, `Latest Mission` hero, `Period Totals`, and mission log
-//! (`docs/spec/11-views-liveops-runs-settings.md §4`).
+//! `Missions` view: KPI strip, `Latest Mission` hero card, and dense Mission Log.
 
-use gpui::{AnyElement, IntoElement, ParentElement, Styled, div, px};
+use gpui::{AnyElement, FontWeight, IntoElement, ParentElement, Styled, div, px};
+use gpui_kit::assets::IconName;
 use warmon_app::{ConfigState, RunsState};
 
-use crate::components::{pill_badge, section_card};
+use crate::components::{
+    empty_state, format_compact, format_int, kpi_card, page_header, section_panel, status_pill,
+    table_row_shell,
+};
 use crate::i18n::{I18n, MsgKey};
 use crate::theme::WarMonTheme;
 
@@ -25,85 +28,163 @@ pub fn render_missions_view(
     let total_credits: i64 = runs.mission_runs.iter().map(|r| r.credits_gained).sum();
     let total_endo: i64 = runs.mission_runs.iter().map(|r| r.endo_gained).sum();
 
-    let status_strip = section_card(theme, "Mission Tracking Status").child(
-        div()
-            .flex()
-            .flex_row()
-            .gap(px(10.0))
-            .child(pill_badge(
-                mode_label,
-                theme.palette.accent,
-                theme.palette.elevated,
-            ))
-            .child(div().text_xs().child(format!(
-                "Recorded Missions: {} · Total Credits: {} · Total Endo: {}",
-                runs.mission_runs.len(),
-                total_credits,
-                total_endo
-            ))),
+    let header = page_header(
+        IconName::Crosshair,
+        "Missions",
+        "Zero-extra-HTTP post-EOM reward diffs and mission farming totals",
+        Some(status_pill(mode_label, theme.palette.accent)),
+        theme,
     );
 
-    let latest_card = match runs.mission_runs.first() {
-        Some(latest) => section_card(theme, "Latest Mission")
-            .child(div().text_xs().child(format!(
-                "{} @ {} — +{} Credits, +{} Endo, {} loot stacks",
-                latest.mission_type.as_deref().unwrap_or("Mission"),
-                latest.location.as_deref().unwrap_or("Unknown"),
-                latest.credits_gained,
-                latest.endo_gained,
-                latest.items.len()
-            )))
-            .child(if latest.is_approximate {
-                pill_badge(
-                    i18n.t(MsgKey::MissionsApproximate),
-                    theme.palette.warning,
-                    theme.palette.elevated,
-                )
+    let kpis = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .gap(px(10.0))
+        .child(kpi_card(
+            IconName::Crosshair,
+            "RECORDED MISSIONS",
+            runs.mission_runs.len().to_string(),
+            "Non-hub completed runs",
+            theme.palette.primary,
+            theme,
+        ))
+        .child(kpi_card(
+            IconName::Coins,
+            "CREDITS EARNED",
+            format_compact(total_credits),
+            format!("{} exact", format_int(total_credits)),
+            theme.semantic.currency_credits,
+            theme,
+        ))
+        .child(kpi_card(
+            IconName::Zap,
+            "ENDO EARNED",
+            format_compact(total_endo),
+            format!("{} exact", format_int(total_endo)),
+            theme.semantic.currency_endo,
+            theme,
+        ));
+
+    let latest_panel = match runs.mission_runs.first() {
+        Some(latest) => section_panel(
+            theme,
+            IconName::Sparkles,
+            "Latest Mission",
+            Some(if latest.is_approximate {
+                status_pill(i18n.t(MsgKey::MissionsApproximate), theme.palette.warning)
             } else {
-                pill_badge(
-                    "Exact Post-EOM Diff",
-                    theme.palette.success,
-                    theme.palette.elevated,
-                )
+                status_pill("Exact Post-EOM Diff", theme.palette.success)
             }),
-        None => section_card(theme, "Latest Mission").child(
+        )
+        .child(
             div()
-                .text_xs()
-                .text_color(theme.palette.muted.to_gpui_rgb())
-                .child("No completed non-hub missions recorded yet."),
+                .p(px(14.0))
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .justify_between()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .child(format!(
+                                    "{} @ {}",
+                                    latest.mission_type.as_deref().unwrap_or("Mission"),
+                                    latest.location.as_deref().unwrap_or("Unknown")
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.palette.muted.to_gpui_rgb())
+                                .child(format!("{} distinct loot stacks captured", latest.items.len())),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(8.0))
+                        .child(status_pill(
+                            format!("+{} Credits", format_int(latest.credits_gained)),
+                            theme.semantic.currency_credits,
+                        ))
+                        .child(status_pill(
+                            format!("+{} Endo", format_int(latest.endo_gained)),
+                            theme.semantic.currency_endo,
+                        )),
+                ),
+        ),
+        None => section_panel(theme, IconName::Sparkles, "Latest Mission", None).child(
+            empty_state(
+                IconName::Crosshair,
+                "No Missions Recorded Yet",
+                "Complete a non-hub mission in Warframe while Live Memory is active to capture exact reward diffs.",
+                theme,
+            ),
         ),
     };
 
-    let mut log_card = section_card(theme, "Mission Log");
-    for run in runs.mission_runs.iter().take(30) {
-        log_card = log_card.child(
+    let mut log_panel = section_panel(
+        theme,
+        IconName::Layers,
+        format!("Mission Log ({})", runs.mission_runs.len()),
+        None,
+    );
+    if runs.mission_runs.is_empty() {
+        log_panel = log_panel.child(
             div()
-                .flex()
-                .flex_row()
-                .justify_between()
-                .p(px(6.0))
-                .rounded(px(4.0))
-                .bg(theme.palette.elevated.to_gpui_rgb())
-                .child(div().text_xs().child(format!(
-                    "{} ({})",
-                    run.location.as_deref().unwrap_or("Mission"),
-                    run.mission_type.as_deref().unwrap_or("Standard")
-                )))
-                .child(div().text_xs().child(format!(
-                    "+{}cr · +{} Endo · {} items",
-                    run.credits_gained,
-                    run.endo_gained,
-                    run.items.len()
-                ))),
+                .p(px(14.0))
+                .text_xs()
+                .text_color(theme.palette.muted.to_gpui_rgb())
+                .child("Completed missions will appear here chronologically."),
         );
+    } else {
+        for (idx, run) in runs.mission_runs.iter().take(40).enumerate() {
+            log_panel = log_panel.child(
+                table_row_shell(idx, theme)
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!(
+                                "{} — {}",
+                                run.location.as_deref().unwrap_or("Mission"),
+                                run.mission_type.as_deref().unwrap_or("Standard")
+                            )),
+                    )
+                    .child(status_pill(
+                        format!("+{} cr", format_int(run.credits_gained)),
+                        theme.semantic.currency_credits,
+                    ))
+                    .child(status_pill(
+                        format!("+{} Endo", format_int(run.endo_gained)),
+                        theme.semantic.currency_endo,
+                    ))
+                    .child(status_pill(
+                        format!("{} items", run.items.len()),
+                        theme.palette.muted,
+                    )),
+            );
+        }
     }
 
     div()
         .flex()
         .flex_col()
-        .gap(px(12.0))
-        .child(status_strip)
-        .child(latest_card)
-        .child(log_card)
+        .gap(px(14.0))
+        .child(header)
+        .child(kpis)
+        .child(latest_panel)
+        .child(log_panel)
         .into_any_element()
 }
