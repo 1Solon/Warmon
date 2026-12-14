@@ -55,16 +55,24 @@ pub struct ShellRoot {
     rivens_search: Entity<InputState>,
     market_search: Entity<InputState>,
     wiki_search: Entity<InputState>,
+    dailies_search: Entity<InputState>,
+    dailies_custom_input: Entity<InputState>,
     palette_search: Entity<InputState>,
     palette_query: String,
     _subscriptions: Vec<Subscription>,
 }
 
 impl ShellRoot {
-    pub fn new(app: Arc<AppHandle>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        app: Arc<AppHandle>,
+        initial_route_override: Option<Route>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let store = cx.global::<UiStore>().clone();
         let initial_cfg = store.config.read(cx).snapshot().clone();
-        let initial_route = Route::smart_landing(&initial_cfg.config);
+        let initial_route =
+            initial_route_override.unwrap_or_else(|| Route::smart_landing(&initial_cfg.config));
         let i18n = I18n::new(initial_cfg.config.ui_locale.clone());
 
         cx.observe(&store.world, |_, _, cx| cx.notify()).detach();
@@ -107,6 +115,9 @@ impl ShellRoot {
             InputState::new(window, cx)
                 .placeholder("Type 2+ characters to search offline FTS5 catalog & drop tables…")
         });
+        let dailies_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search tasks…"));
+        let dailies_custom_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Add custom task…"));
         let palette_search = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Jump to any view or search catalog items…")
         });
@@ -176,6 +187,29 @@ impl ShellRoot {
                 }
             }
         }));
+        subscriptions.push(cx.subscribe_in(&dailies_search, window, {
+            let input = dailies_search.clone();
+            move |this, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.view_states.world.dailies_search_query =
+                        input.read(cx).value().to_string();
+                    cx.notify();
+                }
+            }
+        }));
+        subscriptions.push(cx.subscribe_in(&dailies_custom_input, window, {
+            let input = dailies_custom_input.clone();
+            move |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    this.view_states.world.dailies_draft_label = input.read(cx).value().to_string();
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.submit_custom_daily(window, cx);
+                }
+                _ => {}
+            }
+        }));
         subscriptions.push(cx.subscribe_in(&palette_search, window, {
             let input = palette_search.clone();
             move |this, _, ev: &InputEvent, _, cx| {
@@ -230,6 +264,8 @@ impl ShellRoot {
             rivens_search,
             market_search,
             wiki_search,
+            dailies_search,
+            dailies_custom_input,
             palette_search,
             palette_query: String::new(),
             _subscriptions: subscriptions,
@@ -238,6 +274,20 @@ impl ShellRoot {
 
     pub fn dispatch(&self, cmd: AppCommand) {
         self.app.dispatch(cmd);
+    }
+
+    pub fn submit_custom_daily(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let label = self.view_states.world.dailies_draft_label.trim().to_owned();
+        if label.is_empty() {
+            return;
+        }
+        let period = self.view_states.world.dailies_draft_period;
+        self.app
+            .dispatch(AppCommand::AddCustomDaily { label, period });
+        self.view_states.world.dailies_draft_label.clear();
+        self.dailies_custom_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        cx.notify();
     }
 
     fn show_toast(&mut self, msg: String, cx: &mut Context<Self>) {
@@ -1269,6 +1319,29 @@ impl ShellRoot {
                     .child(self.i18n.t(MsgKey::ActionRefresh).to_owned())
                     .into_any_element();
 
+                let dailies_search_slot = Self::render_search_box(&self.dailies_search, theme);
+                let dailies_custom_slot = div()
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .rounded(px(6.0))
+                    .bg(theme.bg_deep().to_gpui_rgb())
+                    .border_1()
+                    .border_color(theme.hairline_border())
+                    .child(Input::new(&self.dailies_custom_input).appearance(false))
+                    .into_any_element();
+                let (world_body, icon_keys) = world::render_world_view(
+                    tab,
+                    &world_state,
+                    &inv_state,
+                    &catalog_state,
+                    &self.view_states.world,
+                    dailies_search_slot,
+                    dailies_custom_slot,
+                    now_sec,
+                    theme,
+                    &self.i18n,
+                    cx,
+                );
                 let el = div()
                     .flex()
                     .flex_col()
@@ -1281,18 +1354,9 @@ impl ShellRoot {
                         theme,
                     ))
                     .child(bar)
-                    .child(world::render_world_view(
-                        tab,
-                        &world_state,
-                        &catalog_state,
-                        &self.view_states.world,
-                        now_sec,
-                        theme,
-                        &self.i18n,
-                        cx,
-                    ))
+                    .child(world_body)
                     .into_any_element();
-                (el, Vec::new())
+                (el, icon_keys)
             }
             Route::Wiki { mode } => {
                 let modes = [

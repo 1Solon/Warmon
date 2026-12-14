@@ -27,6 +27,14 @@ The ratio of expected Ducats to expected Platinum for a **Relic** or tradable Pr
 **World State**:
 The live, time-bound state of the Warframe universe, including planetary day/night cycles, Void Fissures, Invasions, Baro Ki'Teer visits, Sorties, Archon Hunts, Nightwave acts, Circuit rotations, and Arbitration schedules.
 
+**Checklist Task**:
+A recurring or live-ops Warframe activity tracked on the Dailies board—built-in, dynamic Nightwave or Alert, or user-defined—carrying a target count and optional **Inventory**-derived progress.
+_Avoid_: daily pin, tracker item, chore
+
+**Reset Window**:
+The UTC clock boundary or live **World State** expiry/activation key that scopes a **Checklist Task**'s progress so completions automatically clear on rollover.
+_Avoid_: period key, reset key, cycle bucket
+
 ### Inventory & Progression
 
 **Inventory**:

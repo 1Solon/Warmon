@@ -140,6 +140,83 @@ impl Route {
         }
     }
 
+    /// Parse a CLI `--route` spec such as `world:dailies`, `market:sell`, `settings:appearance`,
+    /// or any top-level sidebar ID (`inventory`, `foundry`, `dashboard`, etc.).
+    pub fn parse_cli_route(spec: &str) -> Option<Self> {
+        let trimmed = spec.trim().to_ascii_lowercase();
+        if let Some((base, sub)) = trimmed.split_once(':') {
+            match base {
+                "world" => {
+                    let tab = match sub {
+                        "world" => WorldTab::World,
+                        "arbis" | "arbitrations" => WorldTab::Arbis,
+                        "dailies" => WorldTab::Dailies,
+                        "baro" => WorldTab::Baro,
+                        _ => return None,
+                    };
+                    return Some(Self::World { tab });
+                }
+                "market" => {
+                    let tab = match sub {
+                        "browse" => MarketTab::Browse,
+                        "sell" => MarketTab::Sell,
+                        "buy" => MarketTab::Buy,
+                        "rivens" | "my_rivens" => MarketTab::MyRivens,
+                        "alerts" => MarketTab::Alerts,
+                        _ => return None,
+                    };
+                    return Some(Self::Market { tab });
+                }
+                "run_analysis" | "runs" => {
+                    let tab = match sub {
+                        "arbis" | "arbitrations" => RunAnalysisTab::Arbitrations,
+                        "pt" | "profit_taker" => RunAnalysisTab::ProfitTaker,
+                        _ => return None,
+                    };
+                    return Some(Self::RunAnalysis {
+                        tab,
+                        run_id: None,
+                        node_filter: None,
+                    });
+                }
+                "stats" => {
+                    let tab = match sub {
+                        "tracking" => StatsTab::Tracking,
+                        "personal" => StatsTab::Personal,
+                        _ => return None,
+                    };
+                    return Some(Self::Stats { tab });
+                }
+                "settings" => {
+                    let category = match sub {
+                        "general" => SettingsCategory::General,
+                        "notifications" => SettingsCategory::Notifications,
+                        "inventory" => SettingsCategory::Inventory,
+                        "overlay" => SettingsCategory::Overlay,
+                        "appearance" => SettingsCategory::Appearance,
+                        "about" => SettingsCategory::About,
+                        _ => return None,
+                    };
+                    return Some(Self::Settings { category });
+                }
+                _ => return None,
+            }
+        }
+        match trimmed.as_str() {
+            "dailies" => Some(Self::World {
+                tab: WorldTab::Dailies,
+            }),
+            "arbis" => Some(Self::World {
+                tab: WorldTab::Arbis,
+            }),
+            "baro" => Some(Self::World {
+                tab: WorldTab::Baro,
+            }),
+            "setup" => Some(Self::Setup),
+            other => Self::from_sidebar_id(other),
+        }
+    }
+
     /// Resolve smart landing route per `06-app-shell-theming-and-i18n.md §1`.
     pub fn smart_landing(cfg: &AppConfig) -> Self {
         if !cfg.setup_completed {
@@ -261,6 +338,18 @@ mod tests {
             hist.forward(),
             Some(&Route::Settings {
                 category: SettingsCategory::About
+            })
+        );
+        assert_eq!(
+            Route::parse_cli_route("world:dailies"),
+            Some(Route::World {
+                tab: WorldTab::Dailies
+            })
+        );
+        assert_eq!(
+            Route::parse_cli_route("dailies"),
+            Some(Route::World {
+                tab: WorldTab::Dailies
             })
         );
     }

@@ -1,5 +1,6 @@
 //! All 17 WarMon GPUI views (`M1`–`M5`) + shared interactive view filter/sort state.
 
+pub mod dailies;
 pub mod dashboard;
 pub mod foundry;
 pub mod inventory;
@@ -18,7 +19,9 @@ pub mod wiki;
 pub mod world;
 
 use std::collections::{HashMap, HashSet};
-use warmon_domain::{FoundryStatus, InternalPath, RelicPlannerRow, RelicQuality};
+use warmon_domain::{
+    ChecklistUserPeriod, FoundryStatus, InternalPath, RelicPlannerRow, RelicQuality,
+};
 
 use crate::components::MasterySummary;
 
@@ -68,6 +71,11 @@ pub struct WorldViewState {
     /// `0` = All, `1` = Normal, `2` = Steel Path.
     pub fissure_mode: u8,
     pub arbi_favorites_only: bool,
+    pub dailies_search_query: String,
+    pub dailies_editing: bool,
+    pub dailies_expanded: HashSet<String>,
+    pub dailies_draft_label: String,
+    pub dailies_draft_period: ChecklistUserPeriod,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

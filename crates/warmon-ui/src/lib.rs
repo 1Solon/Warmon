@@ -17,12 +17,18 @@ use std::sync::Arc;
 use gpui::{App, AppContext, Bounds, QuitMode, WindowBounds, WindowOptions, px, size};
 use warmon_app::AppHandle;
 
+use crate::router::Route;
 use crate::shell::ShellRoot;
 use crate::store::UiStore;
 use crate::theme::WarMonTheme;
 
 /// Launch the GPUI desktop application with `QuitMode::Explicit`, `UiStore`, and `WarMonTheme`.
 pub fn run_gui(app_handle: Arc<AppHandle>) {
+    run_gui_with_route(app_handle, None);
+}
+
+/// Launch the GPUI desktop application optionally opening directly to `initial_route`.
+pub fn run_gui_with_route(app_handle: Arc<AppHandle>, initial_route: Option<Route>) {
     gpui_platform::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx: &mut App| {
@@ -38,6 +44,7 @@ pub fn run_gui(app_handle: Arc<AppHandle>) {
             let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
             let handle = Arc::clone(&app_handle);
             let shutdown_handle = Arc::clone(&app_handle);
+            let boot_route = initial_route.clone();
 
             cx.on_window_closed(move |cx, _window_id| {
                 if cx.windows().is_empty() {
@@ -62,7 +69,7 @@ pub fn run_gui(app_handle: Arc<AppHandle>) {
                 cx,
                 move |window, cx| {
                     window.set_window_title("WarMon");
-                    cx.new(|cx| ShellRoot::new(handle, window, cx))
+                    cx.new(|cx| ShellRoot::new(handle, boot_route, window, cx))
                 },
             );
             cx.spawn(async move |cx| match open_task.await {

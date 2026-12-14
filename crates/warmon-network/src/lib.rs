@@ -39,8 +39,8 @@ pub use wfm_socket::{
     encode_auth_signin_cmd, encode_status_set_cmd, parse_wfm_socket_frame, run_wfm_socket_once,
 };
 pub use world_state::{
-    WorldStateClient, WorldStateEndpoints, extract_active_baro_visit, parse_de_date_ms,
-    world_state_poll_interval_ms,
+    ChallengeDictCache, WorldStateClient, WorldStateEndpoints, extract_active_baro_visit,
+    parse_de_date_ms, world_state_poll_interval_ms,
 };
 
 /// Shared deterministic clock seam for `warmon-network` and `warmon-app`.
@@ -268,6 +268,7 @@ mod tests {
                 bounty_cycle_url: format!("{base}/bounty-404"),
                 warframestat_base: format!("{base}/wfstat"),
                 sol_nodes_url: String::new(),
+                public_export_plus_base: String::new(),
             },
             clock.clone(),
         )
@@ -315,6 +316,7 @@ mod tests {
                 bounty_cycle_url: format!("{fb_base}/bounty-404"),
                 warframestat_base: format!("{fb_base}/wfstat"),
                 sol_nodes_url: String::new(),
+                public_export_plus_base: String::new(),
             },
             clock,
         )

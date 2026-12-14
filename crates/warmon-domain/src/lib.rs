@@ -4,6 +4,7 @@
 
 pub mod catalog;
 pub mod config;
+pub mod dailies;
 pub mod identifiers;
 pub mod import_export;
 pub mod inventory;
@@ -32,6 +33,13 @@ pub use config::{
     AnchorCorner, AppConfig, ContentDensity, HotkeyConfig, LandingRoutePref, NotificationsConfig,
     OverlayAnchor, OverlayConfig, OverlayRole, OverlayRoleConfig, PopoutWindowSpec, SoundMode,
     SourceRoutePref, WebhookTargetMeta, WorkspaceLayout, WorkspacesConfig,
+};
+pub use dailies::{
+    AutoDailiesSnapshot, AutoTaskProgress, BUILTIN_CHECKLIST_TASKS, BuiltinTaskDef,
+    CALENDAR_UPCOMING_DAY_CAP, ChecklistEntry, ChecklistGroup, ChecklistPeriod,
+    ChecklistUserPeriod, CustomChecklistTask, DailiesTrackerState, MAX_CUSTOM_LABEL_LEN,
+    MAX_CUSTOM_TASKS, MAX_TASK_TARGET, evaluate_auto_dailies, expiry_window_key, group_for_period,
+    reset_window_key, upcoming_calendar_days, utc_day_of_year,
 };
 pub use identifiers::{InternalPath, MarketSlug, MarketVariant};
 pub use import_export::{
@@ -93,10 +101,15 @@ pub use trading::{
     effective_daily_trades, match_trade_to_orders, reconcile_in_flight_intents,
 };
 pub use world::{
-    ArchonHunt, BaroItemHistoryStats, BaroLiveItem, BaroLiveState, CircuitRotation, DarvoDeal,
-    Invasion, NightwaveAct, NightwaveState, PlanetaryCycle, ResurgenceState, SortieInfo,
-    SyndicateBounty, VendorWeaponOffering, VoidFissure, WorldStateSnapshot,
-    compute_baro_item_history, offline_world_state,
+    AlertReward, ArchonHunt, BaroItemHistoryStats, BaroLiveItem, BaroLiveState, CODA_BATCH_A,
+    CODA_BATCH_B, CalendarDay, CalendarEvent, CalendarEventKind, CalendarSeason, CircuitRotation,
+    DarvoDeal, Invasion, NightwaveAct, NightwaveState, PlanetaryCycle, ResurgenceState,
+    STEEL_PATH_HONORS_COSTS, STEEL_PATH_HONORS_ROTATION, SortieInfo, SyndicateBounty,
+    TENET_MELEE_STOCK, VarziaLiveState, VarziaOfferItem, VendorWeaponOffering, VoidFissure,
+    WorldAlert, WorldStateSnapshot, WorldWindow, bird3_shard_color, coda_batch_at,
+    coda_batch_weapons, coda_reset_at_ms, compute_baro_item_history, daily_reset_at_ms,
+    offline_world_state, steel_path_honors, steel_path_honors_with_cost, tenet_reset_at_ms,
+    weekly_reset_at_ms,
 };
 
 /// Domain-level error type.

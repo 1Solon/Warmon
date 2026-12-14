@@ -19,6 +19,10 @@ pub struct CliArgs {
     #[arg(long, global = true)]
     pub safe_mode: bool,
 
+    /// Optional initial route to open on startup (e.g. `world:dailies`, `inventory`, `foundry`).
+    #[arg(long, global = true, value_name = "ROUTE")]
+    pub route: Option<String>,
+
     #[command(subcommand)]
     pub command: Option<CliCommand>,
 }
@@ -77,5 +81,12 @@ mod tests {
             parsed.command,
             Some(CliCommand::Replay { ref path }) if path == &PathBuf::from("sample.log")
         ));
+    }
+
+    #[test]
+    fn parses_initial_route_flag() {
+        let parsed =
+            CliArgs::try_parse_from(["warmon", "--route", "world:dailies"]).expect("parse");
+        assert_eq!(parsed.route.as_deref(), Some("world:dailies"));
     }
 }

@@ -15,7 +15,7 @@ use warmon_domain::{
 
 use crate::StorageError;
 
-pub const CACHE_SCHEMA_VERSION: u32 = 1;
+pub const CACHE_SCHEMA_VERSION: u32 = 2;
 const CACHE_SCHEMA_SQL: &str = include_str!("../schema/cache.sql");
 
 /// Search hit returned by `cache.db::catalog_search_fts` (Wiki `Item` mode & `Ctrl+K` Palette).
@@ -478,6 +478,45 @@ impl CacheDb {
             ],
         )?;
         Ok(())
+    }
+
+    /// Persist a zstd-compressed auxiliary cache blob (e.g. `ExportChallenges`, locale dictionary).
+    pub fn save_cached_blob(
+        &self,
+        cache_key: &str,
+        payload: &[u8],
+        updated_at_ms: i64,
+    ) -> Result<(), StorageError> {
+        let compressed = zstd::stream::encode_all(payload, 3)
+            .map_err(|e| StorageError::Schema(format!("zstd compress blob failed: {e}")))?;
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT OR REPLACE INTO cached_blobs (cache_key, payload_zstd, updated_at_ms)
+             VALUES (?1, ?2, ?3)",
+            params![cache_key, compressed, updated_at_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Load a zstd-compressed auxiliary cache blob and its last-updated timestamp.
+    pub fn load_cached_blob(
+        &self,
+        cache_key: &str,
+    ) -> Result<Option<(Vec<u8>, i64)>, StorageError> {
+        let conn = self.lock_conn()?;
+        let row: Option<(Vec<u8>, i64)> = conn
+            .query_row(
+                "SELECT payload_zstd, updated_at_ms FROM cached_blobs WHERE cache_key = ?1",
+                params![cache_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((blob, updated_at_ms)) = row else {
+            return Ok(None);
+        };
+        let raw = zstd::stream::decode_all(blob.as_slice())
+            .map_err(|e| StorageError::Schema(format!("zstd decompress blob failed: {e}")))?;
+        Ok(Some((raw, updated_at_ms)))
     }
 
     // ---- Catalog Readers & Partial Updaters ----
