@@ -17,6 +17,7 @@ pub mod progression;
 pub mod riven;
 pub mod run_parsers;
 pub mod runs;
+pub mod sidebar;
 pub mod telemetry;
 pub mod trading;
 pub mod world;
@@ -30,11 +31,9 @@ pub use catalog::{
     RivenAttributeMeta, RivenGoodRoll, RivenWeaponMeta, SeedBundle, WfmCatalogItem, WfmSetPart,
 };
 pub use config::{
-    AnchorCorner, AppConfig, ContentDensity, DEFAULT_SIDEBAR_ORDER, HotkeyConfig, LandingRoutePref,
-    NotificationsConfig, OverlayAnchor, OverlayConfig, OverlayRole, OverlayRoleConfig,
-    PopoutWindowSpec, SIDEBAR_RAIL_WIDTH, SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX,
-    SIDEBAR_WIDTH_MIN, SidebarDrag, SoundMode, SourceRoutePref, WebhookTargetMeta, WorkspaceLayout,
-    WorkspacesConfig, sidebar_drag_outcome,
+    AnchorCorner, AppConfig, ContentDensity, HotkeyConfig, LandingRoutePref, NotificationsConfig,
+    OverlayAnchor, OverlayConfig, OverlayRole, OverlayRoleConfig, PopoutWindowSpec, SoundMode,
+    SourceRoutePref, WebhookTargetMeta, WorkspaceLayout, WorkspacesConfig,
 };
 pub use dailies::{
     AutoDailiesSnapshot, AutoTaskProgress, BUILTIN_CHECKLIST_TASKS, BuiltinTaskDef,
@@ -91,6 +90,10 @@ pub use run_parsers::{
 };
 pub use runs::{
     ArbiRun, ImportBatch, MissionRun, MissionRunItem, NotificationLogEntry, ProfitTakerRun,
+};
+pub use sidebar::{
+    NavEntry, SIDEBAR_RAIL_WIDTH, SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN,
+    SidebarSize, SidebarState,
 };
 pub use telemetry::{
     BootstrapContext, GameEvent, GameEventKind, MissionEndKind, ParsedTrade, ParsedTradeItem,

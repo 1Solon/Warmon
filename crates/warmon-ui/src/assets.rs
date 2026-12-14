@@ -5,44 +5,28 @@ use std::borrow::Cow;
 
 use gpui::{AssetSource, Result, SharedString};
 
-/// Embedded path of the bundled icon for a **Nav Entry**, if it has one.
-pub fn nav_icon_path(id: &str) -> Option<&'static str> {
-    NAV_ICONS
-        .iter()
-        .find(|(path, _)| path.trim_start_matches("nav/").split('.').next() == Some(id))
-        .map(|(path, _)| *path)
+/// `("nav/<file>", bytes)`, written once per file.
+macro_rules! nav_icon {
+    ($file:literal) => {
+        (
+            concat!("nav/", $file),
+            include_bytes!(concat!("../assets/nav/", $file)).as_slice(),
+        )
+    };
 }
 
 const NAV_ICONS: &[(&str, &[u8])] = &[
-    (
-        "nav/inventory.png",
-        include_bytes!("../assets/nav/inventory.png"),
-    ),
-    (
-        "nav/foundry.png",
-        include_bytes!("../assets/nav/foundry.png"),
-    ),
-    (
-        "nav/mastery.png",
-        include_bytes!("../assets/nav/mastery.png"),
-    ),
-    ("nav/stats.png", include_bytes!("../assets/nav/stats.png")),
-    ("nav/world.png", include_bytes!("../assets/nav/world.png")),
-    ("nav/market.png", include_bytes!("../assets/nav/market.png")),
-    (
-        "nav/market_analysis.png",
-        include_bytes!("../assets/nav/market_analysis.png"),
-    ),
-    ("nav/relics.png", include_bytes!("../assets/nav/relics.png")),
-    ("nav/rivens.png", include_bytes!("../assets/nav/rivens.png")),
-    (
-        "nav/run_analysis.webp",
-        include_bytes!("../assets/nav/run_analysis.webp"),
-    ),
-    (
-        "nav/settings.png",
-        include_bytes!("../assets/nav/settings.png"),
-    ),
+    nav_icon!("inventory.png"),
+    nav_icon!("foundry.png"),
+    nav_icon!("mastery.png"),
+    nav_icon!("stats.png"),
+    nav_icon!("world.png"),
+    nav_icon!("market.png"),
+    nav_icon!("market_analysis.png"),
+    nav_icon!("relics.png"),
+    nav_icon!("rivens.png"),
+    nav_icon!("run_analysis.webp"),
+    nav_icon!("settings.png"),
 ];
 
 /// WarMon's asset source: bundled nav icons first, then `gpui_kit`'s icons.
@@ -71,34 +55,6 @@ impl AssetSource for WarMonAssets {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn every_wfhelper_nav_entry_has_a_bundled_icon_that_loads() {
-        for id in [
-            "inventory",
-            "foundry",
-            "mastery",
-            "stats",
-            "world",
-            "market",
-            "market_analysis",
-            "relics",
-            "rivens",
-            "run_analysis",
-            "settings",
-        ] {
-            let path = nav_icon_path(id).unwrap_or_else(|| panic!("no icon for {id}"));
-            let bytes = WarMonAssets.load(path).expect("load").expect("present");
-            assert!(bytes.len() > 100, "{id} icon is empty");
-        }
-    }
-
-    #[test]
-    fn hand_made_entries_keep_warmon_icons() {
-        for id in ["dashboard", "syndicates", "missions", "wiki"] {
-            assert_eq!(nav_icon_path(id), None, "{id} should not be bundled");
-        }
-    }
 
     #[test]
     fn lucide_icons_still_load_through_the_layered_source() {

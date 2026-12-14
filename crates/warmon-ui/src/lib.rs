@@ -5,6 +5,7 @@ pub mod cli;
 pub mod components;
 pub mod i18n;
 pub mod image_cache;
+pub mod nav;
 pub mod overlays;
 pub mod platform_window;
 pub mod router;

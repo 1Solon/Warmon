@@ -1,0 +1,139 @@
+//! How each **Nav Entry** looks: its label and icon. One exhaustive table, so a new
+//! [`NavEntry`] fails to compile until it is given both.
+
+use gpui::{
+    AnyElement, ImgResourceLoader, IntoElement, Resource, Styled, StyledImage as _, img, px,
+};
+use gpui_kit::assets::IconName;
+use warmon_app::CatalogState;
+use warmon_domain::NavEntry;
+
+use crate::components::{game_icon, ui_icon};
+use crate::i18n::MsgKey;
+use crate::theme::HexColor;
+
+/// Where a **Nav Entry**'s icon comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavIcon {
+    /// WFHelper art compiled into the app (`assets/nav`, see its `NOTICE.md`).
+    Bundled(&'static str),
+    /// A cached official game icon, with a Lucide glyph until it is on disk.
+    Game {
+        key: &'static str,
+        fallback: IconName,
+    },
+    Lucide(IconName),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct NavLook {
+    pub label: MsgKey,
+    pub icon: NavIcon,
+}
+
+pub fn nav_look(entry: NavEntry) -> NavLook {
+    let (label, icon) = match entry {
+        NavEntry::Dashboard => (
+            MsgKey::NavDashboard,
+            NavIcon::Lucide(IconName::LayoutDashboard),
+        ),
+        NavEntry::Inventory => (MsgKey::NavInventory, NavIcon::Bundled("nav/inventory.png")),
+        NavEntry::Foundry => (MsgKey::NavFoundry, NavIcon::Bundled("nav/foundry.png")),
+        NavEntry::Mastery => (MsgKey::NavMastery, NavIcon::Bundled("nav/mastery.png")),
+        NavEntry::Stats => (MsgKey::NavStats, NavIcon::Bundled("nav/stats.png")),
+        NavEntry::World => (MsgKey::NavWorld, NavIcon::Bundled("nav/world.png")),
+        NavEntry::Syndicates => (
+            MsgKey::NavSyndicates,
+            NavIcon::Game {
+                key: "nav_syndicates",
+                fallback: IconName::Shield,
+            },
+        ),
+        NavEntry::Market => (MsgKey::NavMarket, NavIcon::Bundled("nav/market.png")),
+        NavEntry::MarketAnalysis => (
+            MsgKey::NavMarketAnalysis,
+            NavIcon::Bundled("nav/market_analysis.png"),
+        ),
+        NavEntry::Relics => (MsgKey::NavRelics, NavIcon::Bundled("nav/relics.png")),
+        NavEntry::Wiki => (MsgKey::NavWiki, NavIcon::Lucide(IconName::BookOpen)),
+        NavEntry::Rivens => (MsgKey::NavRivens, NavIcon::Bundled("nav/rivens.png")),
+        NavEntry::RunAnalysis => (
+            MsgKey::NavRunAnalysis,
+            NavIcon::Bundled("nav/run_analysis.webp"),
+        ),
+        NavEntry::Missions => (
+            MsgKey::NavMissions,
+            NavIcon::Game {
+                key: "nav_missions",
+                fallback: IconName::Crosshair,
+            },
+        ),
+        NavEntry::Settings => (MsgKey::NavSettings, NavIcon::Bundled("nav/settings.png")),
+    };
+    NavLook { label, icon }
+}
+
+/// Render a **Nav Entry**'s icon. `color` tints the Lucide and fallback glyphs only; bundled
+/// art is drawn as-is, like WFHelper.
+pub fn nav_icon(
+    catalog: &CatalogState,
+    entry: NavEntry,
+    size_px: f32,
+    color: HexColor,
+) -> AnyElement {
+    match nav_look(entry).icon {
+        NavIcon::Bundled(path) => img(path)
+            .flex_shrink_0()
+            .size(px(size_px))
+            .object_fit(gpui::ObjectFit::Contain)
+            .into_any_element(),
+        NavIcon::Game { key, fallback } => game_icon(catalog, key, fallback, size_px, color),
+        NavIcon::Lucide(name) => ui_icon(name, size_px, color),
+    }
+}
+
+/// Start decoding the bundled **Nav Entry** icons so the **Sidebar** paints them on its first
+/// frame instead of a blank square.
+pub fn predecode_nav_icons(cx: &mut gpui::App) {
+    for entry in NavEntry::ALL {
+        if let NavIcon::Bundled(path) = nav_look(entry).icon {
+            let _ = cx.fetch_asset::<ImgResourceLoader>(&Resource::Embedded(path.into()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::AssetSource;
+
+    use super::*;
+    use crate::assets::WarMonAssets;
+
+    #[test]
+    fn every_bundled_nav_icon_loads_from_the_app_assets() {
+        let mut bundled = 0;
+        for entry in NavEntry::ALL {
+            if let NavIcon::Bundled(path) = nav_look(entry).icon {
+                let bytes = WarMonAssets.load(path).expect("load").expect("present");
+                assert!(bytes.len() > 100, "{entry:?} icon is empty");
+                bundled += 1;
+            }
+        }
+        assert_eq!(bundled, 11);
+    }
+
+    #[test]
+    fn wfhelpers_hand_made_entries_keep_warmon_icons() {
+        for entry in [
+            NavEntry::Dashboard,
+            NavEntry::Syndicates,
+            NavEntry::Missions,
+            NavEntry::Wiki,
+        ] {
+            assert!(
+                !matches!(nav_look(entry).icon, NavIcon::Bundled(_)),
+                "{entry:?} should keep WarMon's icon"
+            );
+        }
+    }
+}
