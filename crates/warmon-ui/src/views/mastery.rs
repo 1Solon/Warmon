@@ -4,6 +4,7 @@
 //! with 64×64 artwork, Mastered ribbon, Helminth badge, and bottom XP bar per card.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement,
@@ -35,15 +36,103 @@ const MASTERY_CATEGORIES: [Option<&str>; 6] = [
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_mastery_view(
-    inv: &InventoryState,
+    inv: &Arc<InventoryState>,
     catalog: &CatalogState,
-    view_state: &MasteryViewState,
+    view_state: &mut MasteryViewState,
     search_slot: AnyElement,
     theme: &WarMonTheme,
     i18n: &I18n,
     cx: &mut Context<ShellRoot>,
 ) -> (AnyElement, Vec<String>) {
-    let summary = compute_mastery_summary(inv, catalog);
+    let cache_key = (
+        Arc::as_ptr(inv) as usize,
+        Arc::as_ptr(&catalog.items) as usize,
+    );
+    if view_state.cache.key != cache_key || view_state.cache.summary.is_none() {
+        let summary = compute_mastery_summary(inv, catalog);
+        let xp_by_path: HashMap<&str, &MasteryXpRecord> = inv
+            .mastery_xp
+            .iter()
+            .map(|m| (m.internal_path.as_str(), m))
+            .collect();
+        let mut all_entries: Vec<(warmon_domain::InternalPath, String, String, i64, bool, bool)> =
+            Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut cat_totals: HashMap<&'static str, (usize, usize)> = HashMap::new();
+
+        for item in catalog.items.iter() {
+            let is_masterable = matches!(
+                item.category.as_str(),
+                "Warframe"
+                    | "Primary"
+                    | "Secondary"
+                    | "Melee"
+                    | "Weapon"
+                    | "Companion"
+                    | "Archgun"
+                    | "Archmelee"
+            );
+            if !is_masterable {
+                continue;
+            }
+            let rec = xp_by_path.get(item.internal_path.as_str()).copied();
+            let xp = rec.map_or(0, |r| r.xp);
+            let mastered = rec.is_some_and(|r| r.mastered);
+            let subsumed = rec.is_some_and(|r| r.helminth_subsumed);
+            seen.insert(item.internal_path.as_str().to_owned());
+            let bucket = match item.category.as_str() {
+                "Warframe" => "Warframe",
+                "Primary" | "Archgun" => "Primary",
+                "Secondary" => "Secondary",
+                "Melee" | "Archmelee" | "Weapon" => "Melee",
+                _ => "Companion",
+            };
+            let entry = cat_totals.entry(bucket).or_insert((0, 0));
+            entry.1 += 1;
+            if mastered {
+                entry.0 += 1;
+            }
+            all_entries.push((
+                item.internal_path.clone(),
+                item.name_en.clone(),
+                item.category.clone(),
+                xp,
+                mastered,
+                subsumed,
+            ));
+        }
+        for rec in &inv.mastery_xp {
+            if seen.contains(rec.internal_path.as_str()) {
+                continue;
+            }
+            let cat = catalog
+                .lookup_item(rec.internal_path.as_str())
+                .map_or_else(|| "Equipment".to_owned(), |i| i.category.clone());
+            all_entries.push((
+                rec.internal_path.clone(),
+                catalog.display_name_for(rec.internal_path.as_str()),
+                cat,
+                rec.xp,
+                rec.mastered,
+                rec.helminth_subsumed,
+            ));
+        }
+        all_entries.sort_by(|a, b| {
+            b.4.cmp(&a.4)
+                .then_with(|| b.3.cmp(&a.3))
+                .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
+        });
+        view_state.cache.key = cache_key;
+        view_state.cache.summary = Some(summary);
+        view_state.cache.cat_totals = cat_totals;
+        view_state.cache.entries = all_entries;
+    }
+
+    let summary = view_state
+        .cache
+        .summary
+        .clone()
+        .unwrap_or_else(|| compute_mastery_summary(inv, catalog));
     let mastered_count = summary.mastered_count;
     let subsumed_count = inv
         .mastery_xp
@@ -55,77 +144,8 @@ pub fn render_mastery_view(
     let progress = summary.progress;
     let xp_needed = summary.xp_needed;
     let mr_label = summary.label;
-
-    let xp_by_path: HashMap<&str, &MasteryXpRecord> = inv
-        .mastery_xp
-        .iter()
-        .map(|m| (m.internal_path.as_str(), m))
-        .collect();
-
-    // Build unified list of mastery-eligible items + per-category breakdown counts.
-    let mut all_entries: Vec<(warmon_domain::InternalPath, String, String, i64, bool, bool)> =
-        Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut cat_totals: HashMap<&str, (usize, usize)> = HashMap::new();
-
-    for item in &catalog.items {
-        let is_masterable = matches!(
-            item.category.as_str(),
-            "Warframe"
-                | "Primary"
-                | "Secondary"
-                | "Melee"
-                | "Weapon"
-                | "Companion"
-                | "Archgun"
-                | "Archmelee"
-        );
-        if !is_masterable {
-            continue;
-        }
-        let rec = xp_by_path.get(item.internal_path.as_str()).copied();
-        let xp = rec.map_or(0, |r| r.xp);
-        let mastered = rec.is_some_and(|r| r.mastered);
-        let subsumed = rec.is_some_and(|r| r.helminth_subsumed);
-        seen.insert(item.internal_path.as_str().to_owned());
-        let bucket = match item.category.as_str() {
-            "Warframe" => "Warframe",
-            "Primary" | "Archgun" => "Primary",
-            "Secondary" => "Secondary",
-            "Melee" | "Archmelee" | "Weapon" => "Melee",
-            _ => "Companion",
-        };
-        let entry = cat_totals.entry(bucket).or_insert((0, 0));
-        entry.1 += 1;
-        if mastered {
-            entry.0 += 1;
-        }
-        all_entries.push((
-            item.internal_path.clone(),
-            item.name_en.clone(),
-            item.category.clone(),
-            xp,
-            mastered,
-            subsumed,
-        ));
-    }
-
-    for rec in &inv.mastery_xp {
-        if seen.contains(rec.internal_path.as_str()) {
-            continue;
-        }
-        let cat = catalog
-            .lookup_item(rec.internal_path.as_str())
-            .map_or_else(|| "Equipment".to_owned(), |i| i.category.clone());
-        all_entries.push((
-            rec.internal_path.clone(),
-            catalog.display_name_for(rec.internal_path.as_str()),
-            cat,
-            rec.xp,
-            rec.mastered,
-            rec.helminth_subsumed,
-        ));
-    }
+    let cat_totals = &view_state.cache.cat_totals;
+    let all_entries_len = view_state.cache.entries.len();
 
     // 1. WFHelper Compact Hero MR Progress Card + Category Breakdown Mini-Bars
     let mut cat_bars = div().flex().flex_row().flex_wrap().gap(px(10.0));
@@ -259,7 +279,7 @@ pub fn render_mastery_view(
                         .child(status_pill(
                             format!(
                                 "{mastered_count} / {} Mastered",
-                                all_entries.len().max(inv.mastery_xp.len())
+                                all_entries_len.max(inv.mastery_xp.len())
                             ),
                             theme.semantic.badge_mastered,
                         ))
@@ -477,35 +497,33 @@ pub fn render_mastery_view(
             .child("Unmastered Only"),
     );
 
-    // Filter & sort entries
+    // Filter pre-sorted cached entries (zero catalog scan, zero sorting on scroll/hover!)
     let q = view_state.search_query.trim().to_ascii_lowercase();
-    let mut entries = all_entries;
-    entries.retain(|(_, name, cat, _, mastered, _)| {
-        if view_state.unmastered_only && *mastered {
-            return false;
-        }
-        if let Some(cf) = view_state.category_filter
-            && !cat.eq_ignore_ascii_case(cf)
-        {
-            return false;
-        }
-        if view_state.active_tab == 4 && !name.to_ascii_lowercase().contains("incarnon") {
-            return false;
-        }
-        if !q.is_empty()
-            && !name.to_ascii_lowercase().contains(&q)
-            && !cat.to_ascii_lowercase().contains(&q)
-        {
-            return false;
-        }
-        true
-    });
-
-    entries.sort_by(|a, b| {
-        b.4.cmp(&a.4)
-            .then_with(|| b.3.cmp(&a.3))
-            .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
-    });
+    let entries: Vec<_> = view_state
+        .cache
+        .entries
+        .iter()
+        .filter(|(_, name, cat, _, mastered, _)| {
+            if view_state.unmastered_only && *mastered {
+                return false;
+            }
+            if let Some(cf) = view_state.category_filter
+                && !cat.eq_ignore_ascii_case(cf)
+            {
+                return false;
+            }
+            if view_state.active_tab == 4 && !name.to_ascii_lowercase().contains("incarnon") {
+                return false;
+            }
+            if !q.is_empty()
+                && !name.to_ascii_lowercase().contains(&q)
+                && !cat.to_ascii_lowercase().contains(&q)
+            {
+                return false;
+            }
+            true
+        })
+        .collect();
 
     let mut missing_icons = Vec::new();
     let limit = view_state.visible_limit;
@@ -740,11 +758,11 @@ pub fn render_mastery_view(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.palette.primary.to_gpui_rgb())
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.view_states.mastery.visible_limit += 120;
+                            this.view_states.mastery.visible_limit += 48;
                             cx.notify();
                         }))
                         .child(ui_icon(IconName::ChevronDown, 14.0, theme.palette.primary))
-                        .child(format!("Load 120 More ({rem} remaining)")),
+                        .child(format!("Load 48 More ({rem} remaining)")),
                 ),
             );
         }
@@ -875,11 +893,11 @@ pub fn render_mastery_view(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.palette.primary.to_gpui_rgb())
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.view_states.mastery.visible_limit += 120;
+                            this.view_states.mastery.visible_limit += 48;
                             cx.notify();
                         }))
                         .child(ui_icon(IconName::ChevronDown, 14.0, theme.palette.primary))
-                        .child(format!("Show 120 More ({rem} remaining)")),
+                        .child(format!("Show 48 More ({rem} remaining)")),
                 ),
             );
         }

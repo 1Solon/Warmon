@@ -8836,6 +8836,7 @@ version = "0.1.0"
 dependencies = [
  "futures-util",
  "hex",
+ "image",
  "lzma-rs",
  "reqwest",
  "serde",

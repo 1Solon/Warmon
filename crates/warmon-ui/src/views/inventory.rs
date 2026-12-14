@@ -371,7 +371,7 @@ pub fn render_inventory_view(
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.view_states.inventory.active_tab = idx;
-                    this.view_states.inventory.visible_limit = 120;
+                    this.view_states.inventory.visible_limit = 48;
                     cx.notify();
                 }))
                 .child(
@@ -871,11 +871,11 @@ pub fn render_inventory_view(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.palette.primary.to_gpui_rgb())
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.view_states.inventory.visible_limit += 120;
+                            this.view_states.inventory.visible_limit += 48;
                             cx.notify();
                         }))
                         .child(ui_icon(IconName::ChevronDown, 14.0, theme.palette.primary))
-                        .child(format!("Load 120 More ({remaining} remaining)")),
+                        .child(format!("Load 48 More ({remaining} remaining)")),
                 ),
             );
         }

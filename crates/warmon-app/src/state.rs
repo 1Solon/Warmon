@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use warmon_domain::{
@@ -89,6 +90,8 @@ pub struct RunsState {
 }
 
 /// Slice 6: Static/semi-static catalog summary & saved wiki searches.
+/// Heavy immutable tables (`items`, `items_by_path`, `relics`, `recipes`) are `Arc`-shared so
+/// publishing icon path updates clones in O(1) with zero multi-megabyte heap copies.
 #[derive(Debug, Clone, Default)]
 pub struct CatalogState {
     pub item_count: usize,
@@ -96,34 +99,34 @@ pub struct CatalogState {
     pub recipe_count: usize,
     pub hydrated_from_seed: bool,
     pub syncing: bool,
-    pub items: Vec<CatalogItem>,
-    pub items_by_path: HashMap<String, CatalogItem>,
+    pub items: Arc<Vec<CatalogItem>>,
+    pub items_by_path: Arc<HashMap<String, usize>>,
     pub icon_paths: HashMap<String, PathBuf>,
     pub ui_icons: HashMap<String, PathBuf>,
-    pub relics: Vec<CatalogRelic>,
-    pub recipes: Vec<CatalogRecipe>,
+    pub relics: Arc<Vec<CatalogRelic>>,
+    pub recipes: Arc<Vec<CatalogRecipe>>,
     pub saved_wiki_searches: Vec<String>,
 }
 
 impl CatalogState {
-    /// Build an O(1) lookup table from `items`.
-    pub fn build_index(items: &[CatalogItem]) -> HashMap<String, CatalogItem> {
+    /// Build an O(1) index map from `items` (stores 8-byte indices instead of duplicating items).
+    pub fn build_index(items: &[CatalogItem]) -> HashMap<String, usize> {
         let mut map = HashMap::with_capacity(items.len());
-        for item in items {
-            map.insert(item.internal_path.as_str().to_owned(), item.clone());
+        for (idx, item) in items.iter().enumerate() {
+            map.insert(item.internal_path.as_str().to_owned(), idx);
         }
         map
     }
 
     /// Look up a `CatalogItem` by canonical `InternalPath` (handling `/Lotus/StoreItems/` aliases).
     pub fn lookup_item(&self, internal_path: &str) -> Option<&CatalogItem> {
-        if let Some(item) = self.items_by_path.get(internal_path) {
-            return Some(item);
+        if let Some(&idx) = self.items_by_path.get(internal_path) {
+            return self.items.get(idx);
         }
         if let Some(stripped) = internal_path.strip_prefix("/Lotus/StoreItems/") {
             let alt = format!("/Lotus/{stripped}");
-            if let Some(item) = self.items_by_path.get(&alt) {
-                return Some(item);
+            if let Some(&idx) = self.items_by_path.get(&alt) {
+                return self.items.get(idx);
             }
         }
         None

@@ -17,7 +17,10 @@ pub mod syndicates;
 pub mod wiki;
 pub mod world;
 
-use warmon_domain::RelicQuality;
+use std::collections::HashMap;
+use warmon_domain::{FoundryStatus, InternalPath, RelicPlannerRow, RelicQuality};
+
+use crate::components::MasterySummary;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum InventorySortCol {
@@ -53,7 +56,7 @@ impl Default for InventoryViewState {
             tradable_only: false,
             sort_col: InventorySortCol::Ducats,
             sort_desc: true,
-            visible_limit: 120,
+            visible_limit: 48,
         }
     }
 }
@@ -68,11 +71,20 @@ pub struct WorldViewState {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct FoundryCache {
+    pub key: (usize, usize, usize, usize),
+    pub ready_bp_count: usize,
+    /// `(recipe_index_in_catalog, display_name, status)` pre-sorted by readiness + name.
+    pub evaluated: Vec<(usize, String, FoundryStatus)>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct FoundryViewState {
     pub search_query: String,
     pub grid_mode: bool,
     pub ready_only: bool,
     pub visible_limit: usize,
+    pub cache: FoundryCache,
 }
 
 impl FoundryViewState {
@@ -81,9 +93,18 @@ impl FoundryViewState {
             search_query: String::new(),
             grid_mode: true,
             ready_only: false,
-            visible_limit: 96,
+            visible_limit: 48,
+            cache: FoundryCache::default(),
         }
     }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MasteryCache {
+    pub key: (usize, usize),
+    pub summary: Option<MasterySummary>,
+    pub cat_totals: HashMap<&'static str, (usize, usize)>,
+    pub entries: Vec<(InternalPath, String, String, i64, bool, bool)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -95,6 +116,7 @@ pub struct MasteryViewState {
     pub unmastered_only: bool,
     pub search_query: String,
     pub visible_limit: usize,
+    pub cache: MasteryCache,
 }
 
 impl MasteryViewState {
@@ -105,7 +127,27 @@ impl MasteryViewState {
             category_filter: None,
             unmastered_only: false,
             search_query: String::new(),
-            visible_limit: 120,
+            visible_limit: 48,
+            cache: MasteryCache::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RelicsCache {
+    pub key: (usize, usize, RelicQuality, u8),
+    pub total_owned_relics: i64,
+    pub owned_types: usize,
+    pub rows: Vec<RelicPlannerRow>,
+}
+
+impl Default for RelicsCache {
+    fn default() -> Self {
+        Self {
+            key: (0, 0, RelicQuality::Intact, 0),
+            total_owned_relics: 0,
+            owned_types: 0,
+            rows: Vec::new(),
         }
     }
 }
@@ -120,6 +162,7 @@ pub struct RelicsViewState {
     pub squad_size: u8,
     pub search_query: String,
     pub visible_limit: usize,
+    pub cache: RelicsCache,
 }
 
 impl Default for RelicsViewState {
@@ -132,7 +175,8 @@ impl Default for RelicsViewState {
             quality: RelicQuality::Radiant,
             squad_size: 4,
             search_query: String::new(),
-            visible_limit: 96,
+            visible_limit: 48,
+            cache: RelicsCache::default(),
         }
     }
 }

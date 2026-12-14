@@ -40,6 +40,7 @@ pub struct ShellRoot {
     wiki_result: WikiSearchResult,
     inspector: Option<InspectorTarget>,
     last_toast: Option<String>,
+    clock_subscribed: bool,
     pub view_states: ViewStates,
     requested_icons: HashSet<String>,
     last_catalog_count: usize,
@@ -72,9 +73,17 @@ impl ShellRoot {
             .detach();
         cx.observe(&store.market, |_, _, cx| cx.notify()).detach();
         cx.observe(&store.runs, |_, _, cx| cx.notify()).detach();
-        cx.observe(&store.clock, |_, _, cx| cx.notify()).detach();
+        cx.observe(&store.clock, |this, _, cx| {
+            if this.clock_subscribed {
+                cx.notify();
+            }
+        })
+        .detach();
 
-        store.clock.update(cx, crate::store::ClockSlice::subscribe);
+        let initial_clock = route_needs_live_clock(&initial_route);
+        if initial_clock {
+            store.clock.update(cx, crate::store::ClockSlice::subscribe);
+        }
 
         let inv_search = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search items, parts, mods, relics…")
@@ -105,7 +114,7 @@ impl ShellRoot {
             move |this, _, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
                     this.view_states.inventory.search_query = input.read(cx).value().to_string();
-                    this.view_states.inventory.visible_limit = 80;
+                    this.view_states.inventory.visible_limit = 48;
                     cx.notify();
                 }
             }
@@ -207,6 +216,7 @@ impl ShellRoot {
             wiki_result: WikiSearchResult::default(),
             inspector: None,
             last_toast: None,
+            clock_subscribed: initial_clock,
             view_states: ViewStates::default(),
             requested_icons: HashSet::new(),
             last_catalog_count: 0,
@@ -230,7 +240,22 @@ impl ShellRoot {
     pub fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
         self.history.push(route);
         self.command_palette_open = false;
+        self.sync_clock_subscription(cx);
         cx.notify();
+    }
+
+    fn sync_clock_subscription(&mut self, cx: &mut Context<Self>) {
+        let needed = route_needs_live_clock(self.history.current());
+        if needed == self.clock_subscribed {
+            return;
+        }
+        let clock = cx.global::<UiStore>().clock.clone();
+        if needed {
+            clock.update(cx, crate::store::ClockSlice::subscribe);
+        } else {
+            clock.update(cx, |c, _| c.unsubscribe());
+        }
+        self.clock_subscribed = needed;
     }
 
     pub fn open_inspector(&mut self, target: InspectorTarget, cx: &mut Context<Self>) {
@@ -1417,7 +1442,7 @@ impl ShellRoot {
                     &inv_state,
                     &catalog_state,
                     &cfg_state,
-                    &self.view_states.foundry,
+                    &mut self.view_states.foundry,
                     search_slot,
                     now_sec,
                     theme,
@@ -1430,7 +1455,7 @@ impl ShellRoot {
                 mastery::render_mastery_view(
                     &inv_state,
                     &catalog_state,
-                    &self.view_states.mastery,
+                    &mut self.view_states.mastery,
                     search_slot,
                     theme,
                     &self.i18n,
@@ -1457,7 +1482,7 @@ impl ShellRoot {
                     relics::render_relics_view(
                         &inv_state,
                         &catalog_state,
-                        &self.view_states.relics,
+                        &mut self.view_states.relics,
                         search_slot,
                         theme,
                         cx,
@@ -2072,5 +2097,36 @@ fn sidebar_label<'a>(i18n: &'a I18n, id: &str) -> &'a str {
         "wiki" => i18n.t(MsgKey::NavWiki),
         "settings" => i18n.t(MsgKey::NavSettings),
         _ => "View",
+    }
+}
+
+/// Only subscribe to the 1-second `ClockSlice` on views that display live second countdowns
+/// (`ADR-0006`) so dense views (`Inventory`, `Mastery`, `Relics`, `Rivens`, `Market`) stay at
+/// `0%` idle CPU.
+pub fn route_needs_live_clock(route: &Route) -> bool {
+    matches!(
+        route,
+        Route::Dashboard | Route::World { .. } | Route::Foundry
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_subscription_only_enabled_on_live_countdown_views() {
+        assert!(route_needs_live_clock(&Route::Dashboard));
+        assert!(route_needs_live_clock(&Route::World {
+            tab: WorldTab::World
+        }));
+        assert!(route_needs_live_clock(&Route::Foundry));
+        assert!(!route_needs_live_clock(&Route::Inventory));
+        assert!(!route_needs_live_clock(&Route::Mastery));
+        assert!(!route_needs_live_clock(&Route::Relics));
+        assert!(!route_needs_live_clock(&Route::Rivens));
+        assert!(!route_needs_live_clock(&Route::Market {
+            tab: MarketTab::Browse
+        }));
     }
 }

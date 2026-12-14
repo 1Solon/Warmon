@@ -24,7 +24,7 @@ use warmon_domain::{
 use warmon_network::{
     CatalogSyncClient, Clock, ICON_CACHE_MAX_BYTES, IconFetcher, NetworkHealth,
     OFFICIAL_WARFRAME_UI_ICONS, SystemClock, WarframeApiClient, WorldStateClient,
-    parse_wiki_baro_trades,
+    compact_oversized_cached_icons, parse_wiki_baro_trades,
 };
 use warmon_platform::ipc::{IpcCommand, IpcServerGuard, SingleInstanceAcquisition};
 use warmon_platform::{GameAuthToken, GameMemoryReader, GameProcessTracker, MemoryReadError};
@@ -214,6 +214,8 @@ impl AppHandle {
     pub fn boot_headless(config: &AppBootConfig) -> Result<Self, AppError> {
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .max_blocking_threads(4)
                 .enable_all()
                 .thread_name("warmon-tokio")
                 .build()
@@ -231,6 +233,8 @@ impl AppHandle {
 
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .max_blocking_threads(4)
                 .enable_all()
                 .thread_name("warmon-tokio")
                 .build()
@@ -393,12 +397,12 @@ impl AppHandle {
             recipe_count: catalog_recipes.len(),
             hydrated_from_seed,
             syncing: false,
-            items: catalog_items,
-            items_by_path: initial_catalog_index,
+            items: Arc::new(catalog_items),
+            items_by_path: Arc::new(initial_catalog_index),
             icon_paths: HashMap::new(),
             ui_icons: initial_ui_icons,
-            relics: catalog_relics,
-            recipes: catalog_recipes,
+            relics: Arc::new(catalog_relics),
+            recipes: Arc::new(catalog_recipes),
             saved_wiki_searches,
         });
 
@@ -489,6 +493,14 @@ impl AppHandle {
             cat_tx.borrow().item_count < 100 || initial_textured_count < 500;
 
         if enable_live_loops {
+            let icon_dir_compact = paths.icon_cache_dir();
+            runtime.spawn_blocking(move || {
+                let n = compact_oversized_cached_icons(&icon_dir_compact);
+                if n > 0 {
+                    tracing::info!(compacted = n, "compacted oversized cached icons to <=128px");
+                }
+            });
+
             let cmd_tx_boot = cmd_tx.clone();
             runtime.spawn(async move {
                 let _ = cmd_tx_boot.send(AppCommand::RefreshWorldState);
@@ -696,10 +708,10 @@ impl AppHandle {
                                     next_cat.relic_count = relics.len();
                                     next_cat.recipe_count = recipes.len();
                                     next_cat.syncing = false;
-                                    next_cat.items = items;
-                                    next_cat.items_by_path = index;
-                                    next_cat.relics = relics;
-                                    next_cat.recipes = recipes;
+                                    next_cat.items = Arc::new(items);
+                                    next_cat.items_by_path = Arc::new(index);
+                                    next_cat.relics = Arc::new(relics);
+                                    next_cat.recipes = Arc::new(recipes);
                                     let _ = cat_tx.send(Arc::new(next_cat));
 
                                     if !sched.is_empty() {

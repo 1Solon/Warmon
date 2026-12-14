@@ -4,6 +4,7 @@
 //! interactive search/filters, and click-to-inspect ingredients.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement,
@@ -26,25 +27,64 @@ use crate::views::FoundryViewState;
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_foundry_view(
-    inv: &InventoryState,
+    inv: &Arc<InventoryState>,
     catalog: &CatalogState,
     cfg: &ConfigState,
-    view_state: &FoundryViewState,
+    view_state: &mut FoundryViewState,
     search_slot: AnyElement,
     now_sec: u64,
     theme: &WarMonTheme,
     i18n: &I18n,
     cx: &mut Context<ShellRoot>,
 ) -> (AnyElement, Vec<String>) {
-    let mut pool = BTreeMap::new();
-    for h in &inv.holdings {
-        *pool.entry(h.internal_path.clone()).or_insert(0i64) += h.quantity;
+    // Memoize the expensive 1,914-recipe depth-4 buildability pass so 1s countdown ticks
+    // and UI scrolling/hovering do zero BTreeMap cloning or graph evaluation!
+    let cache_key = (
+        Arc::as_ptr(inv) as usize,
+        Arc::as_ptr(&catalog.recipes) as usize,
+        catalog.recipes.len(),
+        inv.holdings.len(),
+    );
+    if view_state.cache.key != cache_key {
+        let mut pool = BTreeMap::new();
+        for h in &inv.holdings {
+            *pool.entry(h.internal_path.clone()).or_insert(0i64) += h.quantity;
+        }
+        let recipes_by_result: BTreeMap<_, _> = catalog
+            .recipes
+            .iter()
+            .map(|r| (r.result_path.clone(), r.clone()))
+            .collect();
+        let mut ready_bp_count = 0usize;
+        let mut evaluated = Vec::with_capacity(catalog.recipes.len());
+        for (idx, rec) in catalog.recipes.iter().enumerate() {
+            let status =
+                evaluate_foundry_buildability(rec, &recipes_by_result, &pool, false, false);
+            if matches!(
+                status,
+                FoundryStatus::ReadyDirect | FoundryStatus::ReadyChain | FoundryStatus::Claimable
+            ) {
+                ready_bp_count += 1;
+            }
+            let name = catalog.display_name_for(rec.result_path.as_str());
+            evaluated.push((idx, name, status));
+        }
+        evaluated.sort_by(|a, b| {
+            let rank = |s: FoundryStatus| match s {
+                FoundryStatus::Claimable => 0,
+                FoundryStatus::ReadyDirect => 1,
+                FoundryStatus::ReadyChain => 2,
+                FoundryStatus::InProgress => 3,
+                FoundryStatus::NotReady => 4,
+            };
+            rank(a.2)
+                .cmp(&rank(b.2))
+                .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
+        });
+        view_state.cache.key = cache_key;
+        view_state.cache.ready_bp_count = ready_bp_count;
+        view_state.cache.evaluated = evaluated;
     }
-    let recipes_by_result: BTreeMap<_, _> = catalog
-        .recipes
-        .iter()
-        .map(|r| (r.result_path.clone(), r.clone()))
-        .collect();
 
     let claimable_count = inv
         .pending_recipes
@@ -53,44 +93,30 @@ pub fn render_foundry_view(
         .count();
     let crafting_count = inv.pending_recipes.len().saturating_sub(claimable_count);
 
+    let ready_bp_count = view_state.cache.ready_bp_count;
     let q = view_state.search_query.trim().to_ascii_lowercase();
-    let mut ready_bp_count = 0usize;
-    let mut filtered_recipes = Vec::new();
-    for rec in &catalog.recipes {
-        let status = evaluate_foundry_buildability(rec, &recipes_by_result, &pool, false, false);
-        let is_ready = matches!(
-            status,
-            FoundryStatus::ReadyDirect | FoundryStatus::ReadyChain | FoundryStatus::Claimable
-        );
-        if is_ready {
-            ready_bp_count += 1;
-        }
-        if view_state.ready_only && !is_ready {
-            continue;
-        }
-        let name = catalog.display_name_for(rec.result_path.as_str());
-        if !q.is_empty()
-            && !name.to_ascii_lowercase().contains(&q)
-            && !rec.result_path.as_str().to_ascii_lowercase().contains(&q)
-        {
-            continue;
-        }
-        filtered_recipes.push((rec, name, status));
-    }
-
-    // Prioritize ready blueprints first, then alphabetical.
-    filtered_recipes.sort_by(|a, b| {
-        let rank = |s: FoundryStatus| match s {
-            FoundryStatus::Claimable => 0,
-            FoundryStatus::ReadyDirect => 1,
-            FoundryStatus::ReadyChain => 2,
-            FoundryStatus::InProgress => 3,
-            FoundryStatus::NotReady => 4,
-        };
-        rank(a.2)
-            .cmp(&rank(b.2))
-            .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
-    });
+    let filtered_recipes: Vec<_> = view_state
+        .cache
+        .evaluated
+        .iter()
+        .filter_map(|(idx, name, status)| {
+            let is_ready = matches!(
+                status,
+                FoundryStatus::ReadyDirect | FoundryStatus::ReadyChain | FoundryStatus::Claimable
+            );
+            if view_state.ready_only && !is_ready {
+                return None;
+            }
+            let rec = catalog.recipes.get(*idx)?;
+            if !q.is_empty()
+                && !name.to_ascii_lowercase().contains(&q)
+                && !rec.result_path.as_str().to_ascii_lowercase().contains(&q)
+            {
+                return None;
+            }
+            Some((rec, name, *status))
+        })
+        .collect();
 
     let header = page_header_with_icon(
         game_icon(
@@ -536,7 +562,7 @@ pub fn render_foundry_view(
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(theme.palette.foreground.to_gpui_rgb())
-                                    .child(name.clone()),
+                                    .child((*name).clone()),
                             )
                             .child(
                                 div()
@@ -614,11 +640,11 @@ pub fn render_foundry_view(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.palette.primary.to_gpui_rgb())
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.view_states.foundry.visible_limit += 96;
+                            this.view_states.foundry.visible_limit += 48;
                             cx.notify();
                         }))
                         .child(ui_icon(IconName::ChevronDown, 14.0, theme.palette.primary))
-                        .child(format!("Load 96 More ({rem} remaining)")),
+                        .child(format!("Load 48 More ({rem} remaining)")),
                 ),
             );
         }
@@ -686,7 +712,7 @@ pub fn render_foundry_view(
                                 div()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(name.clone()),
+                                    .child((*name).clone()),
                             )
                             .child(
                                 div()
@@ -720,11 +746,11 @@ pub fn render_foundry_view(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.palette.primary.to_gpui_rgb())
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.view_states.foundry.visible_limit += 96;
+                            this.view_states.foundry.visible_limit += 48;
                             cx.notify();
                         }))
                         .child(ui_icon(IconName::ChevronDown, 14.0, theme.palette.primary))
-                        .child(format!("Show 96 More ({rem} remaining)")),
+                        .child(format!("Show 48 More ({rem} remaining)")),
                 ),
             );
         }

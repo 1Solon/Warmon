@@ -4,6 +4,7 @@
 //! simulator, and click-to-inspect 6-drop Relic drawer.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
@@ -49,44 +50,60 @@ fn era_color(era: &str, theme: &WarMonTheme) -> HexColor {
 }
 
 pub fn render_relics_view(
-    inv: &InventoryState,
+    inv: &Arc<InventoryState>,
     catalog: &CatalogState,
-    view_state: &RelicsViewState,
+    view_state: &mut RelicsViewState,
     search_slot: AnyElement,
     theme: &WarMonTheme,
     cx: &mut Context<ShellRoot>,
 ) -> AnyElement {
-    let mut owned_counts = BTreeMap::new();
-    let mut total_owned_relics = 0i64;
-    for h in &inv.holdings {
-        if h.category.eq_ignore_ascii_case("relic")
-            || h.internal_path
-                .as_str()
-                .to_ascii_lowercase()
-                .contains("voidprojection")
-        {
-            total_owned_relics += h.quantity;
+    let cache_key = (
+        Arc::as_ptr(inv) as usize,
+        Arc::as_ptr(&catalog.relics) as usize,
+        view_state.quality,
+        view_state.squad_size,
+    );
+    if view_state.cache.key != cache_key {
+        let mut owned_counts = BTreeMap::new();
+        let mut total_owned_relics = 0i64;
+        for h in &inv.holdings {
+            if h.category.eq_ignore_ascii_case("relic")
+                || h.internal_path
+                    .as_str()
+                    .to_ascii_lowercase()
+                    .contains("voidprojection")
+            {
+                total_owned_relics += h.quantity;
+            }
+            *owned_counts
+                .entry(h.internal_path.as_str().to_owned())
+                .or_insert(0) += h.quantity;
         }
-        *owned_counts
-            .entry(h.internal_path.as_str().to_owned())
-            .or_insert(0) += h.quantity;
+        let all_rows = select_relic_planner_rows(
+            &catalog.relics,
+            &owned_counts,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[],
+            view_state.quality,
+            view_state.squad_size,
+        );
+        let owned_types = all_rows.iter().filter(|r| r.owned_count > 0).count();
+        view_state.cache.key = cache_key;
+        view_state.cache.total_owned_relics = total_owned_relics;
+        view_state.cache.owned_types = owned_types;
+        view_state.cache.rows = all_rows;
     }
+
+    let total_owned_relics = view_state.cache.total_owned_relics;
+    let owned_types = view_state.cache.owned_types;
+    let all_rows = &view_state.cache.rows;
 
     let relic_by_name: HashMap<&str, &CatalogRelic> = catalog
         .relics
         .iter()
         .map(|r| (r.name_en.as_str(), r))
         .collect();
-
-    let all_rows = select_relic_planner_rows(
-        &catalog.relics,
-        &owned_counts,
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        &[],
-        view_state.quality,
-        view_state.squad_size,
-    );
 
     let q = view_state.search_query.trim().to_ascii_lowercase();
     let filtered: Vec<_> = all_rows
@@ -114,8 +131,6 @@ pub fn render_relics_view(
             })
         })
         .collect();
-
-    let owned_types = all_rows.iter().filter(|r| r.owned_count > 0).count();
 
     let header = page_header_with_icon(
         game_icon(
@@ -748,11 +763,11 @@ pub fn render_relics_view(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.palette.primary.to_gpui_rgb())
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.view_states.relics.visible_limit += 96;
+                            this.view_states.relics.visible_limit += 48;
                             cx.notify();
                         }))
                         .child(ui_icon(IconName::ChevronDown, 14.0, theme.palette.primary))
-                        .child(format!("Load 96 More ({rem} remaining)")),
+                        .child(format!("Load 48 More ({rem} remaining)")),
                 ),
             );
         }
@@ -905,11 +920,11 @@ pub fn render_relics_view(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.palette.primary.to_gpui_rgb())
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.view_states.relics.visible_limit += 96;
+                            this.view_states.relics.visible_limit += 48;
                             cx.notify();
                         }))
                         .child(ui_icon(IconName::ChevronDown, 14.0, theme.palette.primary))
-                        .child(format!("Show 96 More ({rem} remaining)")),
+                        .child(format!("Show 48 More ({rem} remaining)")),
                 ),
             );
         }
