@@ -7,13 +7,14 @@ use gpui::{
 };
 use gpui_kit::assets::IconName;
 use warmon_app::{CatalogState, ConfigState, InventoryState, MarketState, RunsState, WorldState};
-use warmon_domain::{InventorySource, compute_pt_sum_of_best};
+use warmon_domain::{InventorySource, NavEntry, compute_pt_sum_of_best};
 
 use crate::components::{
     compute_mastery_summary, empty_state, format_compact, format_countdown, format_int, game_icon,
     item_artwork, kpi_card_with_icon, page_header_with_icon, progress_bar, relic_era_icon_key,
     section_panel, status_pill, ui_icon, world_cycle_icon_key,
 };
+use crate::nav::nav_icon;
 use crate::platform_window::detect_presentation_tier;
 use crate::theme::{HexColor, WarMonTheme};
 
@@ -100,13 +101,7 @@ pub fn render_dashboard_view(
         .count();
 
     let header = page_header_with_icon(
-        game_icon(
-            catalog,
-            "nav_world",
-            IconName::LayoutDashboard,
-            22.0,
-            theme.palette.primary,
-        ),
+        nav_icon(catalog, NavEntry::Dashboard, 22.0, theme.palette.primary),
         "Command Center",
         format!(
             "Workspace: {} · {} catalog items · {} relics indexed",
