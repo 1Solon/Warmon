@@ -174,7 +174,83 @@ pub const OFFICIAL_WARFRAME_UI_ICONS: &[(&str, &str)] = &[
         "world_duviri",
         "https://wiki.warframe.com/w/Special:FilePath/DuviriIcon.png",
     ),
+    // Official Warframe Foundry Category Tabs & Equipment Card Emblems
+    (
+        "cat_all",
+        "https://wiki.warframe.com/w/Special:FilePath/IconInfinity(xWhite).png",
+    ),
+    (
+        "cat_warframe",
+        "https://wiki.warframe.com/w/Special:FilePath/IconCategoryWarframe(xWhite).png",
+    ),
+    (
+        "cat_primary",
+        "https://wiki.warframe.com/w/Special:FilePath/IconCategoryRifle(xWhite).png",
+    ),
+    (
+        "cat_secondary",
+        "https://wiki.warframe.com/w/Special:FilePath/IconCategoryPistol(xWhite).png",
+    ),
+    (
+        "cat_melee",
+        "https://wiki.warframe.com/w/Special:FilePath/IconCategoryMelee(xWhite).png",
+    ),
+    (
+        "cat_modular",
+        "https://wiki.warframe.com/w/Special:FilePath/IconCategoryModular(xWhite).png",
+    ),
+    (
+        "cat_arch",
+        "https://wiki.warframe.com/w/Special:FilePath/IconArchwing(xWhite).png",
+    ),
+    (
+        "cat_companion",
+        "https://wiki.warframe.com/w/Special:FilePath/IconSentinel(xWhite).png",
+    ),
+    (
+        "foundry_blueprint",
+        "https://wiki.warframe.com/w/Special:FilePath/Blueprint.png",
+    ),
+    (
+        "foundry_mastered",
+        "https://wiki.warframe.com/w/Special:FilePath/IconMastered(xWhite).png",
+    ),
+    (
+        "foundry_vault",
+        "https://wiki.warframe.com/w/Special:FilePath/IconVault(xWhite).png",
+    ),
+    (
+        "foundry_resurgence",
+        "https://wiki.warframe.com/w/Special:FilePath/IconVault(xWhite).png",
+    ),
+    (
+        "foundry_helminth",
+        "https://wiki.warframe.com/w/Special:FilePath/IconHelminth(xWhite).png",
+    ),
+    (
+        "foundry_relic",
+        "https://wiki.warframe.com/w/Special:FilePath/Relic.png",
+    ),
+    (
+        "foundry_relic_gold",
+        "https://wiki.warframe.com/w/Special:FilePath/Relic.png",
+    ),
+    (
+        "foundry_crafted",
+        "https://wiki.warframe.com/w/Special:FilePath/IconCrafted(xWhite).png",
+    ),
 ];
+
+/// Optional RGB tint applied once at disk-cache write time for white-mask Warframe HUD glyphs.
+fn ui_icon_tint(stem: &str) -> Option<[u8; 3]> {
+    match stem {
+        "foundry_mastered" | "foundry_resurgence" => Some([0xE5, 0xC7, 0x6B]),
+        "foundry_vault" => Some([0xDC, 0xE2, 0xEE]),
+        "foundry_helminth" => Some([0xE1, 0x5A, 0x64]),
+        "foundry_relic_gold" => Some([0xFF, 0xD2, 0x4D]),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct IconCdnEndpoints {
@@ -381,16 +457,40 @@ impl IconFetcher {
         }
         let bytes = resp.bytes().await.ok()?;
         let ext = detect_image_ext(&bytes)?;
+        let final_bytes: Vec<u8> = if ext == "png"
+            && let Some(rgb) = ui_icon_tint(stem)
+        {
+            tint_png_rgb(&bytes, rgb).unwrap_or_else(|| bytes.to_vec())
+        } else {
+            bytes.to_vec()
+        };
         let _ = fs::create_dir_all(cache_dir);
         let final_path = cache_dir.join(format!("{stem}.{ext}"));
         if !final_path.exists() {
             let tmp = cache_dir.join(format!("{stem}.{ext}.tmp"));
-            if fs::write(&tmp, &bytes).is_ok() {
+            if fs::write(&tmp, &final_bytes).is_ok() {
                 let _ = fs::rename(&tmp, &final_path);
             }
         }
         Some(final_path)
     }
+}
+
+/// Multiply RGB channels of a white/grayscale Warframe HUD PNG mask by `rgb`, preserving alpha.
+pub fn tint_png_rgb(png_bytes: &[u8], rgb: [u8; 3]) -> Option<Vec<u8>> {
+    let mut rgba = image::load_from_memory_with_format(png_bytes, ImageFormat::Png)
+        .ok()?
+        .to_rgba8();
+    for px in rgba.pixels_mut() {
+        px[0] = ((u16::from(px[0]) * u16::from(rgb[0])) / 255) as u8;
+        px[1] = ((u16::from(px[1]) * u16::from(rgb[1])) / 255) as u8;
+        px[2] = ((u16::from(px[2]) * u16::from(rgb[2])) / 255) as u8;
+    }
+    let mut out = Cursor::new(Vec::with_capacity(4 * 1024));
+    image::DynamicImage::ImageRgba8(rgba)
+        .write_to(&mut out, ImageFormat::Png)
+        .ok()?;
+    Some(out.into_inner())
 }
 
 /// If `png_bytes` decodes to a PNG larger than `MAX_ICON_THUMB_DIM` on either axis, downscale it
@@ -456,5 +556,19 @@ mod tests {
             downscale_png_if_oversized(&resized_bytes).is_none(),
             "already 128x128 must not re-encode"
         );
+    }
+
+    #[test]
+    fn tint_png_rgb_multiplies_channels_preserving_alpha() {
+        let mask = image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 255, 255, 180]));
+        let mut raw = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(mask)
+            .write_to(&mut raw, ImageFormat::Png)
+            .expect("encode");
+        let tinted = tint_png_rgb(&raw.into_inner(), [0xE5, 0xC7, 0x6B]).expect("tint");
+        let decoded = image::load_from_memory_with_format(&tinted, ImageFormat::Png)
+            .expect("decode")
+            .to_rgba8();
+        assert_eq!(decoded.get_pixel(0, 0).0, [0xE5, 0xC7, 0x6B, 180]);
     }
 }

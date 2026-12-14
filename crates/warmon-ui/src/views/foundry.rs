@@ -32,15 +32,45 @@ use crate::shell::ShellRoot;
 use crate::theme::{HexColor, WarMonTheme};
 use crate::views::{AlecaFoundryEntry, FoundryCategory, FoundryComponentSlot, FoundryViewState};
 
-const FOUNDRY_CATEGORIES: [(FoundryCategory, &str, IconName); 8] = [
-    (FoundryCategory::All, "All", IconName::LayoutGrid),
-    (FoundryCategory::Warframe, "Warframe", IconName::Shield),
-    (FoundryCategory::Primary, "Primary", IconName::Crosshair),
-    (FoundryCategory::Secondary, "Secondary", IconName::Target),
-    (FoundryCategory::Melee, "Melee", IconName::Swords),
-    (FoundryCategory::Modular, "Modular", IconName::Layers),
-    (FoundryCategory::Arch, "Arch", IconName::Compass),
-    (FoundryCategory::Companion, "Companion", IconName::Sparkles),
+const FOUNDRY_CATEGORIES: [(FoundryCategory, &str, &str, IconName); 8] = [
+    (FoundryCategory::All, "All", "cat_all", IconName::LayoutGrid),
+    (
+        FoundryCategory::Warframe,
+        "Warframe",
+        "cat_warframe",
+        IconName::Shield,
+    ),
+    (
+        FoundryCategory::Primary,
+        "Primary",
+        "cat_primary",
+        IconName::Crosshair,
+    ),
+    (
+        FoundryCategory::Secondary,
+        "Secondary",
+        "cat_secondary",
+        IconName::Target,
+    ),
+    (
+        FoundryCategory::Melee,
+        "Melee",
+        "cat_melee",
+        IconName::Swords,
+    ),
+    (
+        FoundryCategory::Modular,
+        "Modular",
+        "cat_modular",
+        IconName::Layers,
+    ),
+    (FoundryCategory::Arch, "Arch", "cat_arch", IconName::Compass),
+    (
+        FoundryCategory::Companion,
+        "Companion",
+        "cat_companion",
+        IconName::Sparkles,
+    ),
 ];
 
 fn classify_foundry_category(item: &CatalogItem) -> Option<FoundryCategory> {
@@ -211,7 +241,7 @@ fn build_foundry_cache(
             if let Some(&(unvaulted_n, vaulted_n)) = prime_vault_counts.get(name_low.as_str()) {
                 if vaulted_n > 0 && unvaulted_n == 0 {
                     (true, false)
-                } else if vaulted_n > 0 && unvaulted_n > 0 && vaulted_n >= unvaulted_n {
+                } else if vaulted_n >= unvaulted_n.saturating_mul(2) && unvaulted_n > 0 {
                     (false, true)
                 } else {
                     (item.vaulted, false)
@@ -446,7 +476,13 @@ pub fn render_foundry_view(
                                 !this.view_states.foundry.crafting_only;
                             cx.notify();
                         }))
-                        .child(ui_icon(IconName::Clock, 13.0, theme.palette.accent))
+                        .child(game_icon(
+                            catalog,
+                            "foundry_crafted",
+                            IconName::Clock,
+                            14.0,
+                            theme.palette.accent,
+                        ))
                         .child(format!("Crafting Now ({active_crafts})")),
                 ),
         );
@@ -458,7 +494,7 @@ pub fn render_foundry_view(
         .flex_wrap()
         .items_center()
         .gap(px(4.0));
-    for (cat, label, icon) in FOUNDRY_CATEGORIES {
+    for (cat, label, ui_key, fallback_icon) in FOUNDRY_CATEGORIES {
         let active = view_state.category == cat;
         cat_tabs = cat_tabs.child(
             div()
@@ -494,15 +530,21 @@ pub fn render_foundry_view(
                     this.view_states.foundry.visible_limit = 48;
                     cx.notify();
                 }))
-                .child(ui_icon(
-                    icon,
-                    14.0,
-                    if active {
-                        HexColor(0x00C4_CCF8)
-                    } else {
-                        theme.palette.muted
-                    },
-                ))
+                .child(
+                    div()
+                        .opacity(if active { 1.0 } else { 0.72 })
+                        .child(game_icon(
+                            catalog,
+                            ui_key,
+                            fallback_icon,
+                            15.0,
+                            if active {
+                                HexColor(0x00C4_CCF8)
+                            } else {
+                                theme.palette.muted
+                            },
+                        )),
+                )
                 .child(
                     div()
                         .text_xs()
@@ -1011,40 +1053,39 @@ pub fn render_foundry_view(
                 };
 
                 let slot_art: AnyElement = if slot.is_main_bp {
-                    // Authentic AlecaFrame circular Blueprint schematic disc!
-                    let disc_bg = if is_owned {
-                        HexColor(0x001D_4B46).to_hsla()
-                    } else if is_crafting {
-                        HexColor(0x0016_3C56).to_hsla()
+                    // Official Warframe Blueprint schematic icon (`Blueprint.png`)!
+                    if let Some(bp_path) = catalog.ui_icon_for("foundry_blueprint") {
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(30.0))
+                            .rounded(px(999.0))
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(if is_owned {
+                                HexColor(0x004A_D4A8).with_alpha(0.60)
+                            } else if is_crafting {
+                                theme.palette.accent.with_alpha(0.70)
+                            } else {
+                                HexColor(0x003A_5668).with_alpha(0.45)
+                            })
+                            .opacity(if is_owned || is_crafting { 1.0 } else { 0.48 })
+                            .child(
+                                img(bp_path.clone())
+                                    .size(px(32.0))
+                                    .object_fit(ObjectFit::Cover),
+                            )
+                            .into_any_element()
                     } else {
-                        HexColor(0x0014_232C).to_hsla()
-                    };
-                    let disc_ring = if is_owned {
-                        HexColor(0x004A_D4A8).with_alpha(0.65)
-                    } else if is_crafting {
-                        theme.palette.accent.with_alpha(0.75)
-                    } else {
-                        HexColor(0x0042_6778).with_alpha(0.45)
-                    };
-                    let grid_color = if is_owned {
-                        HexColor(0x00A7_F3D0)
-                    } else if is_crafting {
-                        theme.palette.accent
-                    } else {
-                        HexColor(0x006C_8FA3)
-                    };
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(26.0))
-                        .rounded(px(999.0))
-                        .bg(disc_bg)
-                        .border_1()
-                        .border_color(disc_ring)
-                        .opacity(if is_owned || is_crafting { 1.0 } else { 0.65 })
-                        .child(ui_icon(IconName::LayoutGrid, 13.0, grid_color))
-                        .into_any_element()
+                        div()
+                            .opacity(icon_opacity)
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme.palette.muted.to_gpui_rgb())
+                            .child("BP")
+                            .into_any_element()
+                    }
                 } else if let Some(lp) = catalog.local_icon_for(&slot.art_path) {
                     img(lp.clone())
                         .size(px(30.0))
@@ -1061,7 +1102,7 @@ pub fn render_foundry_view(
                         .into_any_element()
                 };
 
-                // AlecaFrame golden circular Relic badge at bottom-left when player owns a Relic
+                // Official Warframe Void Relic badge at bottom-left when player owns a Relic
                 // that drops this missing Prime part!
                 let relic_pip: AnyElement = if slot.has_owned_relic && !is_owned {
                     div()
@@ -1071,12 +1112,18 @@ pub fn render_foundry_view(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(15.0))
+                        .size(px(16.0))
                         .rounded(px(999.0))
                         .bg(HexColor(0x001E_190D).to_gpui_rgb())
                         .border_1()
                         .border_color(HexColor(0x00F5_C542).to_gpui_rgb())
-                        .child(ui_icon(IconName::Flame, 9.0, HexColor(0x00F5_C542)))
+                        .child(game_icon(
+                            catalog,
+                            "foundry_relic_gold",
+                            IconName::Flame,
+                            11.0,
+                            HexColor(0x00F5_C542),
+                        ))
                         .into_any_element()
                 } else {
                     div().into_any_element()
@@ -1285,25 +1332,21 @@ pub fn render_foundry_view(
                 .bg(HexColor(0x000A_0D14).with_alpha(0.36))
                 .border_t_1()
                 .border_color(HexColor(0x00FF_FFFF).with_alpha(0.06))
-                // Left slot: Golden Mastery Laurel emblem (matches AlecaFrame's gold wreath!)
+                // Left slot: Official Warframe Mastered Laurel Wreath (`IconMastered(xWhite).png` tinted gold)!
                 .child(div().w(px(28.0)).flex().items_center().child(
                     if entry.mastered {
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(20.0))
-                            .rounded(px(999.0))
-                            .bg(HexColor(0x00C8_A951).with_alpha(0.18))
-                            .border_1()
-                            .border_color(HexColor(0x00D4_B254).with_alpha(0.55))
-                            .child(ui_icon(IconName::Award, 12.0, HexColor(0x00E5_C76B)))
-                            .into_any_element()
+                        game_icon(
+                            catalog,
+                            "foundry_mastered",
+                            IconName::Award,
+                            18.0,
+                            HexColor(0x00E5_C76B),
+                        )
                     } else {
                         div().into_any_element()
                     },
                 ))
-                // Center slot: Prime Vault Chest / Resurgence Chest / Helminth Flame (icon-only like AlecaFrame!)
+                // Center slot: Official Warframe Prime Vault (`IconVault(xWhite).png`) & Helminth (`IconHelminth(xWhite).png`)!
                 .child(
                     div()
                         .flex()
@@ -1311,14 +1354,32 @@ pub fn render_foundry_view(
                         .items_center()
                         .gap(px(8.0))
                         .child(if entry.vaulted {
-                            ui_icon(IconName::Package, 15.0, HexColor(0x00D8_DFEC))
+                            game_icon(
+                                catalog,
+                                "foundry_vault",
+                                IconName::Package,
+                                16.0,
+                                HexColor(0x00D8_DFEC),
+                            )
                         } else if entry.resurgence {
-                            ui_icon(IconName::Package, 15.0, HexColor(0x00E5_C76B))
+                            game_icon(
+                                catalog,
+                                "foundry_resurgence",
+                                IconName::Package,
+                                16.0,
+                                HexColor(0x00E5_C76B),
+                            )
                         } else {
                             div().into_any_element()
                         })
                         .child(if entry.helminth_subsumed {
-                            ui_icon(IconName::Flame, 14.0, HexColor(0x00E1_5A64))
+                            game_icon(
+                                catalog,
+                                "foundry_helminth",
+                                IconName::Flame,
+                                16.0,
+                                HexColor(0x00E1_5A64),
+                            )
                         } else {
                             div().into_any_element()
                         }),
@@ -1413,8 +1474,14 @@ pub fn render_foundry_view(
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .opacity(0.65)
-                                    .child(ui_icon(IconName::Sparkles, 13.0, theme.palette.muted)),
+                                    .opacity(0.70)
+                                    .child(game_icon(
+                                        catalog,
+                                        "foundry_relic",
+                                        IconName::Sparkles,
+                                        15.0,
+                                        theme.palette.muted,
+                                    )),
                             ),
                     )
                     // Card Middle: Portrait left + 2×3 Component Slots right

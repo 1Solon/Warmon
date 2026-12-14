@@ -59,6 +59,7 @@ warmon-domain (pure, zero IO, zero async, zero OS, zero GPU)
 - Subscribe views only to the narrow `UiStore` slices they render; isolate 1-second timers into tiny leaf components subscribed to `ClockSlice`.
 - All user-facing UI strings go through the compile-time verified Fluent i18n module (`crates/warmon-ui/locales/en-US/*.ftl`).
 - Never use GPUI's unbounded `RetainAllImageCache` for catalog icons; use `WarMonImageCache` (`512` textures / `128 MiB` LRU) backed by local disk icons.
+- **Official Warframe icons wherever possible:** Use genuine Warframe HUD, category, currency, relic, mastery, vault, blueprint, polarity, and world-cycle icons sourced from Digital Extremes (`content.warframe.com` / `browse.wf`) or the official Warframe Wiki (`wiki.warframe.com/w/Special:FilePath/...`) via `OFFICIAL_WARFRAME_UI_ICONS` + `game_icon(...)` (using `tint_png_rgb` for colored white-mask HUD glyphs). Do **not** substitute generic `gpui_kit::assets::IconName` (Lucide) icons for Warframe game concepts when an official Warframe icon exists; reserve `ui_icon(IconName::...)` for pure desktop chrome (search, chevrons, close, settings) and offline fallback placeholders.
 
 ## 7. Testing Expectations
 
