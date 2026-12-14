@@ -4,6 +4,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{
     AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
@@ -29,6 +30,8 @@ use crate::views::{
     rivens, run_analysis, settings, setup, stats, syndicates, wiki, world,
 };
 
+const TOAST_AUTO_DISMISS: Duration = Duration::from_secs(5);
+
 pub struct ShellRoot {
     app: Arc<AppHandle>,
     i18n: I18n,
@@ -40,6 +43,7 @@ pub struct ShellRoot {
     wiki_result: WikiSearchResult,
     inspector: Option<InspectorTarget>,
     last_toast: Option<String>,
+    toast_seq: u64,
     clock_subscribed: bool,
     pub view_states: ViewStates,
     requested_icons: HashSet<String>,
@@ -193,8 +197,7 @@ impl ShellRoot {
                 };
                 if let Some(msg) = toast_msg {
                     let _ = this.update(cx, |view, cx| {
-                        view.last_toast = Some(msg);
-                        cx.notify();
+                        view.show_toast(msg, cx);
                     });
                 }
                 if should_focus {
@@ -215,6 +218,7 @@ impl ShellRoot {
             wiki_result: WikiSearchResult::default(),
             inspector: None,
             last_toast: None,
+            toast_seq: 0,
             clock_subscribed: initial_clock,
             view_states: ViewStates::default(),
             requested_icons: HashSet::new(),
@@ -234,6 +238,24 @@ impl ShellRoot {
 
     pub fn dispatch(&self, cmd: AppCommand) {
         self.app.dispatch(cmd);
+    }
+
+    fn show_toast(&mut self, msg: String, cx: &mut Context<Self>) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        let seq = self.toast_seq;
+        self.last_toast = Some(msg);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TOAST_AUTO_DISMISS).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.toast_seq == seq {
+                    view.last_toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
@@ -1985,23 +2007,34 @@ impl Render for ShellRoot {
         if let Some(ref toast) = self.last_toast {
             root = root.child(
                 div()
+                    .absolute()
+                    .bottom(px(16.0))
+                    .right(px(16.0))
+                    .max_w(px(520.0))
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .gap(px(12.0))
                     .px(px(14.0))
-                    .py(px(6.0))
-                    .flex_shrink_0()
-                    .bg(theme.palette.surface.to_gpui_rgb())
-                    .border_t_1()
-                    .border_color(theme.palette.border.to_gpui_rgb())
+                    .py(px(8.0))
+                    .rounded(px(9.0))
+                    .bg(theme.palette.elevated.to_gpui_rgb())
+                    .border_1()
+                    .border_color(theme.strong_border())
+                    .shadow_lg()
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap(px(8.0))
-                            .child(ui_icon(IconName::Info, 13.0, theme.palette.primary))
+                            .min_w_0()
+                            .child(div().flex_shrink_0().child(ui_icon(
+                                IconName::Info,
+                                13.0,
+                                theme.palette.primary,
+                            )))
                             .child(
                                 div()
                                     .text_xs()
@@ -2013,7 +2046,12 @@ impl Render for ShellRoot {
                         div()
                             .id("toast-dismiss")
                             .cursor_pointer()
+                            .flex_shrink_0()
+                            .p(px(2.0))
+                            .rounded(px(4.0))
+                            .hover(|s| s.bg(theme.palette.surface.to_gpui_rgb()))
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.toast_seq = this.toast_seq.wrapping_add(1);
                                 this.last_toast = None;
                                 cx.notify();
                             }))
