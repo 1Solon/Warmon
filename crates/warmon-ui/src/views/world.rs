@@ -7,7 +7,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, px,
 };
 use gpui_kit::assets::IconName;
-use warmon_app::{AppCommand, CatalogState, WorldState};
+use warmon_app::{AppCommand, CatalogState, InventoryState, WorldState};
 
 use crate::components::{
     empty_state, format_countdown, format_int, game_icon, kpi_card, progress_bar,
@@ -18,30 +18,6 @@ use crate::router::WorldTab;
 use crate::shell::ShellRoot;
 use crate::theme::{HexColor, WarMonTheme};
 use crate::views::WorldViewState;
-
-const DAILY_TASKS: &[(&str, &str)] = &[
-    ("daily:sortie", "Sortie"),
-    ("daily:syndicate_cap", "Syndicate Daily Standing Cap"),
-    ("daily:focus_cap", "Focus Daily Cap"),
-    ("daily:sp_incursions", "Steel Path Incursions (0/5)"),
-    ("daily:simaris", "Cephalon Simaris Target"),
-    ("daily:login_tribute", "Daily Tribute"),
-];
-
-const WEEKLY_TASKS: &[(&str, &str)] = &[
-    ("weekly:archon_hunt", "Archon Hunt"),
-    ("weekly:netracells", "Netracells (0/5)"),
-    ("weekly:archimedea", "Deep / Temporal Archimedea"),
-    ("weekly:kahl", "Kahl's Garrison"),
-    ("weekly:maroo", "Maroo's Ayatan Hunt"),
-    ("weekly:clem", "Help Clem"),
-    ("weekly:sp_honors", "Teshin Steel Path Honors"),
-    ("weekly:iron_wake", "Iron Wake (Palladino)"),
-    ("weekly:bird3_shard", "Bird 3 Archon Shard"),
-    ("weekly:circuit_normal", "The Circuit (Normal)"),
-    ("weekly:circuit_sp", "The Circuit (Steel Path)"),
-    ("weekly:calendar_1999", "1999 Calendar"),
-];
 
 const FISSURE_ERAS: [Option<&str>; 7] = [
     None,
@@ -87,20 +63,40 @@ fn tier_color(tier: &str, theme: &WarMonTheme) -> HexColor {
 pub fn render_world_view(
     tab: WorldTab,
     state: &WorldState,
+    inventory: &InventoryState,
     catalog: &CatalogState,
     view_state: &WorldViewState,
+    dailies_search_slot: AnyElement,
+    dailies_custom_slot: AnyElement,
     now_sec: u64,
     theme: &WarMonTheme,
     i18n: &I18n,
     cx: &mut Context<ShellRoot>,
-) -> AnyElement {
+) -> (AnyElement, Vec<String>) {
     match tab {
-        WorldTab::World => {
-            render_world_sections(state, catalog, view_state, now_sec, theme, i18n, cx)
-        }
-        WorldTab::Arbis => render_arbis_tab(state, view_state, now_sec, theme, cx),
-        WorldTab::Dailies => render_dailies_tab(state, now_sec, theme, cx),
-        WorldTab::Baro => render_baro_tab(state, catalog, now_sec, theme, i18n),
+        WorldTab::World => (
+            render_world_sections(state, catalog, view_state, now_sec, theme, i18n, cx),
+            Vec::new(),
+        ),
+        WorldTab::Arbis => (
+            render_arbis_tab(state, view_state, now_sec, theme, cx),
+            Vec::new(),
+        ),
+        WorldTab::Dailies => crate::views::dailies::render_dailies_view(
+            state,
+            inventory,
+            catalog,
+            view_state,
+            dailies_search_slot,
+            dailies_custom_slot,
+            now_sec,
+            theme,
+            cx,
+        ),
+        WorldTab::Baro => (
+            render_baro_tab(state, catalog, now_sec, theme, i18n),
+            Vec::new(),
+        ),
     }
 }
 
@@ -855,233 +851,6 @@ fn render_arbis_tab(
     }
 
     panel.into_any_element()
-}
-
-fn render_dailies_tab(
-    state: &WorldState,
-    now_sec: u64,
-    theme: &WarMonTheme,
-    cx: &mut Context<ShellRoot>,
-) -> AnyElement {
-    let daily_done = DAILY_TASKS
-        .iter()
-        .filter(|(k, _)| state.checked_dailies.contains(*k))
-        .count();
-    let weekly_done = WEEKLY_TASKS
-        .iter()
-        .filter(|(k, _)| state.checked_dailies.contains(*k))
-        .count();
-
-    let mut daily_body =
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .p(px(12.0))
-            .child(div().pb(px(6.0)).child(progress_bar(
-                daily_done as f32 / DAILY_TASKS.len() as f32,
-                theme.palette.success,
-                theme.palette.elevated,
-                6.0,
-            )));
-    for (key, label) in DAILY_TASKS {
-        let checked = state.checked_dailies.contains(*key);
-        let key_owned = (*key).to_owned();
-        daily_body = daily_body.child(
-            div()
-                .id(format!("daily-item-{key}"))
-                .cursor_pointer()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .p(px(10.0))
-                .rounded(px(8.0))
-                .bg(if checked {
-                    theme.palette.success.with_alpha(0.08)
-                } else {
-                    theme.bg_deep().to_hsla()
-                })
-                .border_1()
-                .border_color(if checked {
-                    theme.palette.success.with_alpha(0.40)
-                } else {
-                    theme.hairline_border()
-                })
-                .hover(|s| s.border_color(theme.strong_border()))
-                .on_click(cx.listener(move |this, _, _, _| {
-                    this.dispatch(AppCommand::ToggleDailyPin {
-                        key: key_owned.clone(),
-                        checked: !checked,
-                    });
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(ui_icon(
-                            if checked {
-                                IconName::CircleCheck
-                            } else {
-                                IconName::Clock
-                            },
-                            15.0,
-                            if checked {
-                                theme.palette.success
-                            } else {
-                                theme.palette.muted
-                            },
-                        ))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if checked {
-                                    theme.palette.muted.to_gpui_rgb()
-                                } else {
-                                    theme.palette.foreground.to_gpui_rgb()
-                                })
-                                .child(*label),
-                        ),
-                )
-                .child(status_pill(
-                    if checked { "Done" } else { "Pending" },
-                    if checked {
-                        theme.palette.success
-                    } else {
-                        theme.palette.muted
-                    },
-                )),
-        );
-    }
-
-    let mut weekly_body =
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .p(px(12.0))
-            .child(div().pb(px(6.0)).child(progress_bar(
-                weekly_done as f32 / WEEKLY_TASKS.len() as f32,
-                theme.palette.primary,
-                theme.palette.elevated,
-                6.0,
-            )));
-    for (key, label) in WEEKLY_TASKS {
-        let checked = state.checked_dailies.contains(*key);
-        let key_owned = (*key).to_owned();
-        weekly_body = weekly_body.child(
-            div()
-                .id(format!("weekly-item-{key}"))
-                .cursor_pointer()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .p(px(10.0))
-                .rounded(px(8.0))
-                .bg(if checked {
-                    theme.palette.primary.with_alpha(0.08)
-                } else {
-                    theme.bg_deep().to_hsla()
-                })
-                .border_1()
-                .border_color(if checked {
-                    theme.strong_border()
-                } else {
-                    theme.hairline_border()
-                })
-                .hover(|s| s.border_color(theme.strong_border()))
-                .on_click(cx.listener(move |this, _, _, _| {
-                    this.dispatch(AppCommand::ToggleDailyPin {
-                        key: key_owned.clone(),
-                        checked: !checked,
-                    });
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(ui_icon(
-                            if checked {
-                                IconName::CircleCheck
-                            } else {
-                                IconName::Clock
-                            },
-                            15.0,
-                            if checked {
-                                theme.palette.primary
-                            } else {
-                                theme.palette.muted
-                            },
-                        ))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if checked {
-                                    theme.palette.muted.to_gpui_rgb()
-                                } else {
-                                    theme.palette.foreground.to_gpui_rgb()
-                                })
-                                .child(*label),
-                        ),
-                )
-                .child(status_pill(
-                    if checked { "Done" } else { "Pending" },
-                    if checked {
-                        theme.palette.primary
-                    } else {
-                        theme.palette.muted
-                    },
-                )),
-        );
-    }
-
-    div()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .gap(px(14.0))
-        .child(
-            section_panel(
-                theme,
-                IconName::CircleCheck,
-                format!("Daily Checklist ({daily_done}/{})", DAILY_TASKS.len()),
-                Some(status_pill(
-                    format!(
-                        "Reset {}",
-                        format_countdown(state.snapshot.daily_reset_ms, now_sec)
-                    ),
-                    theme.palette.accent,
-                )),
-            )
-            .flex_1()
-            .min_w(px(340.0))
-            .child(daily_body),
-        )
-        .child(
-            section_panel(
-                theme,
-                IconName::CircleCheck,
-                format!("Weekly Checklist ({weekly_done}/{})", WEEKLY_TASKS.len()),
-                Some(status_pill(
-                    format!(
-                        "Reset {}",
-                        format_countdown(state.snapshot.weekly_reset_ms, now_sec)
-                    ),
-                    theme.palette.primary,
-                )),
-            )
-            .flex_1()
-            .min_w(px(340.0))
-            .child(weekly_body),
-        )
-        .into_any_element()
 }
 
 fn render_baro_tab(

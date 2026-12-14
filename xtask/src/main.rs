@@ -3,6 +3,7 @@
 mod assets;
 mod canary;
 mod check;
+mod dev;
 mod seed;
 
 use std::path::PathBuf;
@@ -44,6 +45,21 @@ enum XtaskCommand {
     TestOcr,
     /// Probe live read-only upstream endpoints for schema drift (non-blocking canary).
     CheckUpstreamSchemas,
+    /// Watch `crates/` and automatically rebuild + relaunch WarMon on file changes (`cargo dev`).
+    Dev {
+        /// Optional initial route to open on every relaunch (e.g. `world:dailies`, `inventory`).
+        #[arg(long, value_name = "ROUTE")]
+        route: Option<String>,
+        /// Override the profile data directory passed to the launched WarMon instance.
+        #[arg(long, value_name = "PATH")]
+        data_dir: Option<PathBuf>,
+        /// Launch WarMon in `--safe-mode`.
+        #[arg(long)]
+        safe_mode: bool,
+        /// Build and run the `--release` profile instead of debug.
+        #[arg(long)]
+        release: bool,
+    },
 }
 
 pub(crate) fn workspace_root() -> PathBuf {
@@ -81,5 +97,19 @@ fn main() -> Result<()> {
         }
         XtaskCommand::TestOcr => assets::run_test_ocr(&root),
         XtaskCommand::CheckUpstreamSchemas => canary::check_upstream_schemas(),
+        XtaskCommand::Dev {
+            route,
+            data_dir,
+            safe_mode,
+            release,
+        } => dev::run_dev(
+            &root,
+            &dev::DevOptions {
+                route,
+                data_dir,
+                safe_mode,
+                release,
+            },
+        ),
     }
 }

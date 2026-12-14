@@ -1,6 +1,8 @@
 //! Standalone `WorldStateClient`:
 //! - Primary: `api.warframe.com/cdn/worldState.php` (handling `text/html`, Mongo `$date.$numberLong`,
 //!   scalar-vs-array normalization, `/Lotus/StoreItems/` stripping, expired Nightwave filtering)
+//! - Challenge & localization metadata: `browse.wf/warframe-public-export-plus/` (`ExportChallenges.json`
+//!   + `dict.<lang>.json`, cached in `cache.db`) with `api.warframestat.us/pc/nightwave` fallback
 //! - Bounties: `oracle.browse.wf/bounty-cycle`
 //! - Pure-math baseline/fallback: `warmon_domain::offline_world_state`
 //! - Section fallback: `api.warframestat.us/pc` ONLY when DE fails or omits a section
@@ -13,9 +15,10 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::sync::RwLock;
 use warmon_domain::{
-    ArchonHunt, BaroLiveItem, BaroLiveState, BaroVisit, BaroVisitItem, DarvoDeal, InternalPath,
-    Invasion, NightwaveAct, NightwaveState, SortieInfo, SyndicateBounty, VoidFissure,
-    WorldStateSnapshot, offline_world_state,
+    AlertReward, ArchonHunt, BaroLiveItem, BaroLiveState, BaroVisit, BaroVisitItem, CalendarDay,
+    CalendarEvent, CalendarEventKind, CalendarSeason, CircuitRotation, DarvoDeal, InternalPath,
+    Invasion, NightwaveAct, NightwaveState, SortieInfo, SyndicateBounty, VarziaLiveState,
+    VarziaOfferItem, VoidFissure, WorldAlert, WorldStateSnapshot, WorldWindow, offline_world_state,
 };
 
 use crate::catalog_sync::WARMON_USER_AGENT;
@@ -27,6 +30,7 @@ pub struct WorldStateEndpoints {
     pub bounty_cycle_url: String,
     pub warframestat_base: String,
     pub sol_nodes_url: String,
+    pub public_export_plus_base: String,
 }
 
 impl Default for WorldStateEndpoints {
@@ -38,6 +42,7 @@ impl Default for WorldStateEndpoints {
             sol_nodes_url:
                 "https://cdn.jsdelivr.net/npm/warframe-worldstate-data@latest/data/solNodes.json"
                     .to_owned(),
+            public_export_plus_base: "https://browse.wf/warframe-public-export-plus".to_owned(),
         }
     }
 }
@@ -59,12 +64,68 @@ pub fn world_state_poll_interval_ms(
 
 type SolNodeMap = HashMap<String, (String, String)>;
 
+#[derive(Debug, Clone, Default)]
+pub struct ChallengeMeta {
+    pub name_key: Option<String>,
+    pub required_count: u32,
+    pub standing: Option<i64>,
+}
+
+/// Parsed `ExportChallenges.json` + localization dictionary (`dict.<lang>.json`) for resolving
+/// Nightwave acts and 1999 Calendar challenges.
+#[derive(Debug, Clone, Default)]
+pub struct ChallengeDictCache {
+    pub challenges: HashMap<String, ChallengeMeta>,
+    pub dict: HashMap<String, String>,
+}
+
+impl ChallengeDictCache {
+    pub fn from_raw_json(challenges_json: &[u8], dict_json: &[u8]) -> Self {
+        let mut challenges = HashMap::new();
+        if let Ok(doc) = serde_json::from_slice::<Value>(challenges_json)
+            && let Some(obj) = doc.as_object()
+        {
+            for (path, val) in obj {
+                let name_key = val
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let required_count = val
+                    .get("requiredCount")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u32;
+                let standing = val.get("standing").and_then(Value::as_i64);
+                challenges.insert(
+                    path.clone(),
+                    ChallengeMeta {
+                        name_key,
+                        required_count,
+                        standing,
+                    },
+                );
+            }
+        }
+        let dict = serde_json::from_slice::<HashMap<String, String>>(dict_json).unwrap_or_default();
+        Self { challenges, dict }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.challenges.is_empty() && self.dict.is_empty()
+    }
+
+    fn resolve_dict(&self, key: Option<&str>) -> Option<&str> {
+        let k = key?;
+        self.dict.get(k).map(String::as_str)
+    }
+}
+
 #[derive(Clone)]
 pub struct WorldStateClient {
     http: reqwest::Client,
     endpoints: WorldStateEndpoints,
     clock: Arc<dyn Clock>,
     sol_nodes: Arc<RwLock<Option<SolNodeMap>>>,
+    challenge_dict: Arc<RwLock<Option<Arc<ChallengeDictCache>>>>,
 }
 
 impl WorldStateClient {
@@ -81,11 +142,64 @@ impl WorldStateClient {
             endpoints,
             clock,
             sol_nodes: Arc::new(RwLock::new(None)),
+            challenge_dict: Arc::new(RwLock::new(None)),
         })
     }
 
     pub fn with_defaults() -> Result<Self, NetworkError> {
         Self::new(WorldStateEndpoints::default(), Arc::new(SystemClock))
+    }
+
+    /// Seed the in-memory challenge + localization dictionary cache from `cache.db`.
+    pub async fn seed_challenge_dict(&self, challenges_json: &[u8], dict_json: &[u8]) {
+        let parsed = ChallengeDictCache::from_raw_json(challenges_json, dict_json);
+        if !parsed.is_empty() {
+            *self.challenge_dict.write().await = Some(Arc::new(parsed));
+        }
+    }
+
+    /// Fetch raw `ExportChallenges.json` and `dict.<lang>.json` from `browse.wf/warframe-public-export-plus/`.
+    /// Returns raw UTF-8 JSON bytes suitable for zstd storage in `cache.db`.
+    pub async fn fetch_challenge_dict_raw(
+        &self,
+        locale_code: &str,
+    ) -> Result<(Vec<u8>, Vec<u8>), NetworkError> {
+        let base = self.endpoints.public_export_plus_base.trim_end_matches('/');
+        if base.is_empty() {
+            return Err(NetworkError::Upstream {
+                status: 0,
+                message: "public_export_plus_base is empty".to_owned(),
+            });
+        }
+        let ch_url = format!("{base}/ExportChallenges.json");
+        let ch_resp = self.http.get(&ch_url).send().await?;
+        if !ch_resp.status().is_success() {
+            return Err(NetworkError::Upstream {
+                status: ch_resp.status().as_u16(),
+                message: "ExportChallenges.json fetch failed".to_owned(),
+            });
+        }
+        let ch_bytes = ch_resp.bytes().await?.to_vec();
+
+        let lang = locale_code.trim().to_ascii_lowercase();
+        let dict_url = format!(
+            "{base}/dict.{}.json",
+            if lang.is_empty() { "en" } else { &lang }
+        );
+        let mut dict_resp = self.http.get(&dict_url).send().await?;
+        if !dict_resp.status().is_success() && lang != "en" {
+            let fallback_url = format!("{base}/dict.en.json");
+            dict_resp = self.http.get(&fallback_url).send().await?;
+        }
+        if !dict_resp.status().is_success() {
+            return Err(NetworkError::Upstream {
+                status: dict_resp.status().as_u16(),
+                message: "dict.<lang>.json fetch failed".to_owned(),
+            });
+        }
+        let dict_bytes = dict_resp.bytes().await?.to_vec();
+        self.seed_challenge_dict(&ch_bytes, &dict_bytes).await;
+        Ok((ch_bytes, dict_bytes))
     }
 
     /// Fetch live World State (DE primary + optional `warframestat.us` fallback on failure/omission)
@@ -98,7 +212,16 @@ impl WorldStateClient {
             Ok(doc) => {
                 "de-worldstate".clone_into(&mut snap.source);
                 let sol_nodes = self.load_sol_nodes_cached().await;
-                merge_de_worldstate(&mut snap, &doc, now_ms, &sol_nodes);
+                let challenge_dict = self.load_challenge_dict_cached().await;
+                merge_de_worldstate(
+                    &mut snap,
+                    &doc,
+                    now_ms,
+                    &sol_nodes,
+                    challenge_dict.as_deref(),
+                );
+                // Fallback enrichment ONLY for sections DE omitted or left unresolved.
+                self.enrich_missing_sections(&mut snap).await;
             }
             Err(err) => {
                 tracing::warn!(error = %err, "DE worldState.php failed; attempting warframestat.us fallback");
@@ -116,6 +239,98 @@ impl WorldStateClient {
 
         let baro_visit = extract_active_baro_visit(snap.baro.as_ref());
         Ok((snap, baro_visit))
+    }
+
+    async fn load_challenge_dict_cached(&self) -> Option<Arc<ChallengeDictCache>> {
+        if let Some(existing) = self.challenge_dict.read().await.as_ref() {
+            return Some(Arc::clone(existing));
+        }
+        if self.endpoints.public_export_plus_base.is_empty() {
+            return None;
+        }
+        let _ = self.fetch_challenge_dict_raw("en").await;
+        self.challenge_dict.read().await.clone()
+    }
+
+    async fn enrich_missing_sections(&self, snap: &mut WorldStateSnapshot) {
+        let base = self.endpoints.warframestat_base.trim_end_matches('/');
+        if base.is_empty() {
+            return;
+        }
+
+        // 1. If any Nightwave act still lacks a human-readable description, query warframestat.us/nightwave.
+        let needs_nw = snap
+            .nightwave
+            .as_ref()
+            .is_some_and(|nw| nw.active_acts.iter().any(|a| a.description.is_empty()));
+        if needs_nw
+            && let Ok(resp) = self.http.get(format!("{base}/nightwave")).send().await
+            && resp.status().is_success()
+            && let Ok(doc) = resp.json::<Value>().await
+            && let Some(nw) = snap.nightwave.as_mut()
+            && let Some(arr) = doc.get("activeChallenges").and_then(Value::as_array)
+        {
+            let mut by_id: HashMap<&str, (&str, &str, Option<i64>)> = HashMap::new();
+            for c in arr {
+                let Some(id) = c.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let title = c.get("title").and_then(Value::as_str).unwrap_or("");
+                let desc = c.get("desc").and_then(Value::as_str).unwrap_or("");
+                let standing = c.get("reputation").and_then(Value::as_i64);
+                by_id.insert(id, (title, desc, standing));
+            }
+            for act in &mut nw.active_acts {
+                if act.description.is_empty()
+                    && let Some(&(title, desc, standing)) = by_id.get(act.id.as_str())
+                {
+                    if !title.is_empty() {
+                        act.title = title.to_owned();
+                    }
+                    if !desc.is_empty() {
+                        act.description = desc.to_owned();
+                    }
+                    if let Some(rep) = standing {
+                        act.standing = rep;
+                    }
+                }
+            }
+        }
+
+        // 2. If Circuit choices were absent from DE worldState, fallback to warframestat.us/duviriCycle.
+        if snap.circuit.is_none()
+            && let Ok(resp) = self.http.get(format!("{base}/duviriCycle")).send().await
+            && resp.status().is_success()
+            && let Ok(doc) = resp.json::<Value>().await
+            && let Some(choices) = doc.get("choices").and_then(Value::as_array)
+        {
+            let mut normal = Vec::new();
+            let mut sp = Vec::new();
+            for entry in choices {
+                let cat = entry.get("category").and_then(Value::as_str).unwrap_or("");
+                let items: Vec<String> = entry
+                    .get("choices")
+                    .and_then(Value::as_array)
+                    .map_or_default(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToOwned::to_owned)
+                            .collect()
+                    });
+                if cat.eq_ignore_ascii_case("normal") {
+                    normal = items;
+                } else if cat.eq_ignore_ascii_case("hard") {
+                    sp = items;
+                }
+            }
+            if !normal.is_empty() || !sp.is_empty() {
+                snap.circuit = Some(CircuitRotation {
+                    normal_warframes: normal,
+                    steel_path_incarnons: sp,
+                    expiry_ms: snap.weekly_reset_ms,
+                });
+            }
+        }
     }
 
     async fn load_sol_nodes_cached(&self) -> HashMap<String, (String, String)> {
@@ -334,11 +549,25 @@ pub fn parse_de_date_ms(val: Option<&Value>) -> Option<u64> {
     v.as_u64()
 }
 
+fn active_entry(val: Option<&Value>, now_ms: u64) -> Option<&Value> {
+    let v = val?;
+    if let Some(arr) = v.as_array() {
+        arr.iter()
+            .find(|e| parse_de_date_ms(e.get("Expiry")).unwrap_or(0) > now_ms)
+            .or_else(|| arr.first())
+    } else if v.is_object() {
+        Some(v)
+    } else {
+        None
+    }
+}
+
 fn merge_de_worldstate(
     snap: &mut WorldStateSnapshot,
     doc: &Value,
     now_ms: u64,
     sol_nodes: &HashMap<String, (String, String)>,
+    challenge_dict: Option<&ChallengeDictCache>,
 ) {
     // 1. Void Fissures (`ActiveMissions` + `VoidStorms`).
     let mut fissures = Vec::new();
@@ -370,7 +599,8 @@ fn merge_de_worldstate(
                 mission_type: humanize_de_mission_type(raw_mt),
                 faction: faction_display,
                 tier: tier.to_owned(),
-                steel_path: m.get("Hard").and_then(Value::as_bool).unwrap_or(false),
+                steel_path: m.get("Hard").and_then(Value::as_bool).unwrap_or(false)
+                    || tier_raw.ends_with("Hard"),
                 is_storm: false,
                 activation_ms: parse_de_date_ms(m.get("Activation")).unwrap_or(now_ms),
                 expiry_ms,
@@ -400,7 +630,7 @@ fn merge_de_worldstate(
                 mission_type: "Void Storm".to_owned(),
                 faction: faction_display,
                 tier: map_void_tier(tier_raw).to_owned(),
-                steel_path: false,
+                steel_path: tier_raw.ends_with("Hard"),
                 is_storm: true,
                 activation_ms: parse_de_date_ms(s.get("Activation")).unwrap_or(now_ms),
                 expiry_ms,
@@ -410,11 +640,7 @@ fn merge_de_worldstate(
     snap.fissures = fissures;
 
     // 2. Baro Ki'Teer (`VoidTraders`) with `/Lotus/StoreItems/` normalization.
-    if let Some(vt) = doc
-        .get("VoidTraders")
-        .and_then(Value::as_array)
-        .and_then(|a| a.first())
-    {
+    if let Some(vt) = active_entry(doc.get("VoidTraders"), now_ms) {
         let activation_ms = parse_de_date_ms(vt.get("Activation")).unwrap_or(0);
         let expiry_ms = parse_de_date_ms(vt.get("Expiry")).unwrap_or(0);
         let active = now_ms >= activation_ms && now_ms < expiry_ms;
@@ -427,13 +653,11 @@ fn merge_de_worldstate(
                 arr.iter()
                     .filter_map(|it| {
                         let raw_type = it.get("ItemType").and_then(Value::as_str)?;
+                        if raw_type.contains("BaroTreasureBox") {
+                            return None;
+                        }
                         let path = InternalPath::normalize_lossy(raw_type);
-                        let item_name = path
-                            .as_str()
-                            .rsplit('/')
-                            .next()
-                            .unwrap_or(path.as_str())
-                            .to_owned();
+                        let item_name = prettify_path_slug(path.as_str());
                         Some(BaroLiveItem {
                             internal_path: path,
                             item_name,
@@ -453,40 +677,76 @@ fn merge_de_worldstate(
         });
     }
 
-    // 3. Darvo's Deal (`DailyDeals`).
-    if let Some(deal) = doc
-        .get("DailyDeals")
-        .and_then(Value::as_array)
-        .and_then(|a| a.first())
-    {
-        let raw_item = deal
-            .get("StoreItem")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let path = InternalPath::normalize(raw_item).ok();
-        let name = path
-            .as_ref()
-            .and_then(|p| p.as_str().rsplit('/').next())
-            .unwrap_or(raw_item)
-            .to_owned();
-        snap.darvo = Some(DarvoDeal {
-            item_name: name,
-            internal_path: path,
-            original_price: deal
-                .get("OriginalPrice")
-                .and_then(Value::as_i64)
-                .unwrap_or(0),
-            sale_price: deal.get("SalePrice").and_then(Value::as_i64).unwrap_or(0),
-            discount_pct: deal.get("Discount").and_then(Value::as_i64).unwrap_or(0) as i32,
-            total_stock: deal.get("AmountTotal").and_then(Value::as_i64).unwrap_or(0),
-            sold: deal.get("AmountSold").and_then(Value::as_i64).unwrap_or(0),
-            expiry_ms: parse_de_date_ms(deal.get("Expiry")).unwrap_or(now_ms),
+    // 2b. Varzia (`PrimeVaultTraders`).
+    if let Some(vz) = active_entry(doc.get("PrimeVaultTraders"), now_ms) {
+        let activation_ms = parse_de_date_ms(vz.get("Activation")).unwrap_or(0);
+        let expiry_ms = parse_de_date_ms(vz.get("Expiry")).unwrap_or(0);
+        let active = now_ms >= activation_ms && (expiry_ms == 0 || now_ms < expiry_ms);
+        let raw_loc = vz.get("Node").and_then(Value::as_str).unwrap_or("Varzia");
+        let (location, _) = resolve_de_node(raw_loc, sol_nodes);
+        let inventory = vz
+            .get("Manifest")
+            .and_then(Value::as_array)
+            .map_or_default(|arr| {
+                arr.iter()
+                    .filter_map(|it| {
+                        let raw_type = it.get("ItemType").and_then(Value::as_str)?;
+                        let path = InternalPath::normalize_lossy(raw_type);
+                        let item_name = prettify_path_slug(path.as_str());
+                        Some(VarziaOfferItem {
+                            internal_path: path,
+                            item_name,
+                        })
+                    })
+                    .collect()
+            });
+        snap.varzia = Some(VarziaLiveState {
+            active,
+            location,
+            activation_ms,
+            expiry_ms,
+            inventory,
         });
+    }
+
+    // 3. Darvo's Deal (`DailyDeals`).
+    if let Some(deal) = active_entry(doc.get("DailyDeals"), now_ms) {
+        let expiry_ms = parse_de_date_ms(deal.get("Expiry")).unwrap_or(0);
+        if expiry_ms == 0 || expiry_ms > now_ms {
+            let raw_item = deal
+                .get("StoreItem")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let path = InternalPath::normalize(raw_item).ok();
+            let name = path.as_ref().map_or_else(
+                || prettify_path_slug(raw_item),
+                |p| prettify_path_slug(p.as_str()),
+            );
+            snap.darvo = Some(DarvoDeal {
+                item_name: name,
+                internal_path: path,
+                original_price: deal
+                    .get("OriginalPrice")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+                sale_price: deal.get("SalePrice").and_then(Value::as_i64).unwrap_or(0),
+                discount_pct: deal.get("Discount").and_then(Value::as_i64).unwrap_or(0) as i32,
+                total_stock: deal.get("AmountTotal").and_then(Value::as_i64).unwrap_or(0),
+                sold: deal.get("AmountSold").and_then(Value::as_i64).unwrap_or(0),
+                expiry_ms,
+            });
+        }
     }
 
     // 4. Nightwave (`SeasonInfo`) — strictly filter out expired challenges (`expiry_ms > now_ms`).
     if let Some(nw) = doc.get("SeasonInfo") {
+        let activation_ms = parse_de_date_ms(nw.get("Activation")).unwrap_or(0);
         let expiry_ms = parse_de_date_ms(nw.get("Expiry")).unwrap_or(0);
+        let affiliation_tag = nw
+            .get("AffiliationTag")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
         let active_acts = nw
             .get("ActiveChallenges")
             .and_then(Value::as_array)
@@ -494,35 +754,41 @@ fn merge_de_worldstate(
                 arr.iter()
                     .filter_map(|c| {
                         let c_exp = parse_de_date_ms(c.get("Expiry")).unwrap_or(0);
-                        if c_exp <= now_ms {
+                        if c_exp > 0 && c_exp <= now_ms {
                             return None;
                         }
                         let challenge_path = c.get("Challenge").and_then(Value::as_str)?;
-                        let title = challenge_path
+                        let challenge_name = challenge_path
                             .rsplit('/')
                             .next()
                             .unwrap_or(challenge_path)
                             .to_owned();
                         let is_daily = c.get("Daily").and_then(Value::as_bool).unwrap_or(false);
-                        let is_elite = challenge_path.contains("Hard");
-                        let standing = if is_daily {
+                        let is_elite = challenge_path.contains("/WeeklyHard/")
+                            || challenge_path.contains("Hard");
+                        let (title, description, required_count, meta_standing) =
+                            resolve_challenge(challenge_path, challenge_dict);
+                        let standing = meta_standing.unwrap_or(if is_daily {
                             1_000
                         } else if is_elite {
                             7_000
                         } else {
                             4_500
-                        };
+                        });
                         Some(NightwaveAct {
                             id: c
                                 .pointer("/_id/$oid")
                                 .and_then(Value::as_str)
                                 .unwrap_or_default()
                                 .to_owned(),
+                            challenge_name,
                             title,
-                            description: challenge_path.to_owned(),
+                            description,
                             standing,
+                            required_count,
                             is_daily,
                             is_elite,
+                            activation_ms: parse_de_date_ms(c.get("Activation")).unwrap_or(0),
                             expiry_ms: c_exp,
                         })
                     })
@@ -531,13 +797,101 @@ fn merge_de_worldstate(
         snap.nightwave = Some(NightwaveState {
             season: nw.get("Season").and_then(Value::as_i64).unwrap_or(0) as i32,
             phase: nw.get("Phase").and_then(Value::as_i64).unwrap_or(0) as i32,
+            affiliation_tag,
+            activation_ms,
             expiry_ms,
             active_acts,
             cred_offerings: Vec::new(),
         });
     }
 
-    // 5. Invasions (scalar-vs-array normalization on `AttackerReward` / `DefenderReward`).
+    // 5. Alerts (`Alerts`).
+    if let Some(arr) = doc.get("Alerts").and_then(Value::as_array) {
+        snap.alerts = arr
+            .iter()
+            .filter_map(|a| {
+                let expiry_ms = parse_de_date_ms(a.get("Expiry")).unwrap_or(0);
+                if expiry_ms <= now_ms {
+                    return None;
+                }
+                let info = a.get("MissionInfo")?;
+                let raw_node = info.get("location").and_then(Value::as_str).unwrap_or("");
+                let (node, _) = resolve_de_node(raw_node, sol_nodes);
+                let raw_mt = info
+                    .get("missionType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let mission = humanize_de_mission_type(raw_mt);
+                let faction =
+                    humanize_faction(info.get("faction").and_then(Value::as_str).unwrap_or(""));
+                let min_level = info
+                    .get("minEnemyLevel")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u32;
+                let max_level = info
+                    .get("maxEnemyLevel")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u32;
+                let reward = info.get("missionReward");
+                let credits = reward
+                    .and_then(|r| r.get("credits"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let mut items = Vec::new();
+                if let Some(counted) = reward
+                    .and_then(|r| r.get("countedItems"))
+                    .and_then(Value::as_array)
+                {
+                    for ci in counted {
+                        if let Some(raw_type) = ci.get("ItemType").and_then(Value::as_str) {
+                            let norm = InternalPath::normalize_lossy(raw_type);
+                            let count = ci
+                                .get("ItemCount")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(1)
+                                .max(1) as u32;
+                            items.push(AlertReward {
+                                name: prettify_path_slug(norm.as_str()),
+                                count,
+                            });
+                        }
+                    }
+                }
+                if let Some(plain) = reward
+                    .and_then(|r| r.get("items"))
+                    .and_then(Value::as_array)
+                {
+                    for it in plain {
+                        if let Some(raw_type) = it.as_str() {
+                            let norm = InternalPath::normalize_lossy(raw_type);
+                            items.push(AlertReward {
+                                name: prettify_path_slug(norm.as_str()),
+                                count: 1,
+                            });
+                        }
+                    }
+                }
+                Some(WorldAlert {
+                    id: a
+                        .pointer("/_id/$oid")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    activation_ms: parse_de_date_ms(a.get("Activation")).unwrap_or(0),
+                    expiry_ms,
+                    node,
+                    mission,
+                    faction,
+                    min_level,
+                    max_level,
+                    credits,
+                    items,
+                })
+            })
+            .collect();
+    }
+
+    // 6. Invasions (scalar-vs-array normalization on `AttackerReward` / `DefenderReward`).
     if let Some(arr) = doc.get("Invasions").and_then(Value::as_array) {
         snap.invasions = arr
             .iter()
@@ -594,50 +948,46 @@ fn merge_de_worldstate(
             .collect();
     }
 
-    // 6. Sortie & Archon Hunt (`Sorties`, `LiteSorties`).
-    if let Some(s) = doc
-        .get("Sorties")
-        .and_then(Value::as_array)
-        .and_then(|a| a.first())
-    {
+    // 7. Sortie & Archon Hunt (`Sorties`, `LiteSorties`).
+    if let Some(s) = active_entry(doc.get("Sorties"), now_ms) {
         let missions = s
             .get("Variants")
             .and_then(Value::as_array)
             .map_or_default(|v| {
                 v.iter()
                     .filter_map(|m| {
-                        Some(format!(
-                            "{} ({})",
-                            m.get("missionType").and_then(Value::as_str)?,
-                            m.get("modifierType").and_then(Value::as_str).unwrap_or("")
-                        ))
+                        let mt =
+                            humanize_de_mission_type(m.get("missionType").and_then(Value::as_str)?);
+                        let raw_node = m.get("node").and_then(Value::as_str).unwrap_or("");
+                        let (node, _) = resolve_de_node(raw_node, sol_nodes);
+                        let modifier = humanize_sortie_modifier(
+                            m.get("modifierType").and_then(Value::as_str).unwrap_or(""),
+                        );
+                        Some(format!("{mt} - {node} - {modifier}"))
                     })
                     .collect()
             });
+        let raw_boss = s.get("Boss").and_then(Value::as_str).unwrap_or("");
         snap.sortie = Some(SortieInfo {
-            boss: s
-                .get("Boss")
+            id: s
+                .pointer("/_id/$oid")
                 .and_then(Value::as_str)
-                .unwrap_or("Boss")
+                .unwrap_or_default()
                 .to_owned(),
+            boss: humanize_boss(raw_boss),
             faction: String::new(),
+            activation_ms: parse_de_date_ms(s.get("Activation")).unwrap_or(0),
             expiry_ms: parse_de_date_ms(s.get("Expiry")).unwrap_or(now_ms),
             missions,
         });
     }
-    if let Some(ah) = doc
-        .get("LiteSorties")
-        .and_then(Value::as_array)
-        .and_then(|a| a.first())
-    {
-        let boss = ah
-            .get("Boss")
-            .and_then(Value::as_str)
-            .unwrap_or("Archon")
-            .to_owned();
-        let shard_color = if boss.contains("BOREAL") {
+    if let Some(ah) = active_entry(doc.get("LiteSorties"), now_ms) {
+        let raw_boss = ah.get("Boss").and_then(Value::as_str).unwrap_or("");
+        let boss = humanize_boss(raw_boss);
+        let upper = raw_boss.to_ascii_uppercase();
+        let shard_color = if upper.contains("BOREAL") {
             "Azure"
-        } else if boss.contains("AMAR") {
+        } else if upper.contains("AMAR") {
             "Crimson"
         } else {
             "Amber"
@@ -649,18 +999,370 @@ fn merge_de_worldstate(
             .map_or_default(|v| {
                 v.iter()
                     .filter_map(|m| {
-                        m.get("missionType")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned)
+                        let mt =
+                            humanize_de_mission_type(m.get("missionType").and_then(Value::as_str)?);
+                        let raw_node = m.get("node").and_then(Value::as_str).unwrap_or("");
+                        let (node, _) = resolve_de_node(raw_node, sol_nodes);
+                        Some(format!("{mt} - {node}"))
                     })
                     .collect()
             });
         snap.archon_hunt = Some(ArchonHunt {
+            id: ah
+                .pointer("/_id/$oid")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
             boss,
             shard_color,
+            activation_ms: parse_de_date_ms(ah.get("Activation")).unwrap_or(0),
             expiry_ms: parse_de_date_ms(ah.get("Expiry")).unwrap_or(now_ms),
             missions,
         });
+    }
+
+    // 8. The Circuit (`EndlessXpSchedule` / `EndlessXpChoices`).
+    if let Some(circuit) = parse_de_circuit(doc, now_ms, snap.weekly_reset_ms) {
+        snap.circuit = Some(circuit);
+    }
+
+    // 9. The Descendia (`Descents`).
+    if let Some(d) = active_entry(doc.get("Descents"), now_ms) {
+        let activation_ms = parse_de_date_ms(d.get("Activation")).unwrap_or(0);
+        let expiry_ms = parse_de_date_ms(d.get("Expiry")).unwrap_or(0);
+        if expiry_ms > 0 {
+            snap.descents = Some(WorldWindow {
+                activation_ms,
+                expiry_ms,
+            });
+        }
+    }
+
+    // 10. 1999 Calendar (`KnownCalendarSeasons`).
+    if let Some(cal) = active_entry(doc.get("KnownCalendarSeasons"), now_ms) {
+        let activation_ms = parse_de_date_ms(cal.get("Activation")).unwrap_or(0);
+        let expiry_ms = parse_de_date_ms(cal.get("Expiry")).unwrap_or(0);
+        let season_raw = cal.get("Season").and_then(Value::as_str).unwrap_or("");
+        let season = normalize_calendar_season(season_raw);
+        let days = parse_calendar_days(cal.get("Days"), challenge_dict);
+        snap.calendar_season = Some(CalendarSeason {
+            activation_ms,
+            expiry_ms,
+            season,
+            days,
+        });
+    }
+}
+
+fn parse_de_circuit(doc: &Value, now_ms: u64, fallback_expiry_ms: u64) -> Option<CircuitRotation> {
+    let active_sched = doc
+        .get("EndlessXpSchedule")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter().find(|e| {
+                let from = parse_de_date_ms(e.get("Activation")).unwrap_or(0);
+                let to = parse_de_date_ms(e.get("Expiry")).unwrap_or(0);
+                from <= now_ms && (to == 0 || to > now_ms)
+            })
+        });
+    let expiry_ms = active_sched
+        .and_then(|e| parse_de_date_ms(e.get("Expiry")))
+        .filter(|&v| v > 0)
+        .unwrap_or(fallback_expiry_ms);
+    let categories = active_sched
+        .and_then(|e| e.get("CategoryChoices"))
+        .or_else(|| doc.get("EndlessXpChoices"))
+        .and_then(Value::as_array)?;
+
+    let mut normal = Vec::new();
+    let mut hard = Vec::new();
+    for entry in categories {
+        let cat = entry.get("Category").and_then(Value::as_str).unwrap_or("");
+        let choices: Vec<String> = entry
+            .get("Choices")
+            .and_then(Value::as_array)
+            .map_or_default(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(split_camel_case)
+                    .collect()
+            });
+        if cat == "EXC_NORMAL" {
+            normal = choices;
+        } else if cat == "EXC_HARD" {
+            hard = choices;
+        }
+    }
+    if normal.is_empty() && hard.is_empty() {
+        None
+    } else {
+        Some(CircuitRotation {
+            normal_warframes: normal,
+            steel_path_incarnons: hard,
+            expiry_ms,
+        })
+    }
+}
+
+fn parse_calendar_days(
+    val: Option<&Value>,
+    challenge_dict: Option<&ChallengeDictCache>,
+) -> Vec<CalendarDay> {
+    let Some(arr) = val.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|entry| {
+            let day = entry.get("day").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let events: Vec<CalendarEvent> = entry
+                .get("events")
+                .and_then(Value::as_array)
+                .map_or_default(|ev_arr| {
+                    ev_arr
+                        .iter()
+                        .filter_map(|ev| parse_calendar_event(ev, challenge_dict))
+                        .collect()
+                });
+            if events.is_empty() {
+                None
+            } else {
+                Some(CalendarDay { day, events })
+            }
+        })
+        .collect()
+}
+
+fn parse_calendar_event(
+    ev: &Value,
+    challenge_dict: Option<&ChallengeDictCache>,
+) -> Option<CalendarEvent> {
+    if let Some(ch_path) = ev.get("challenge").and_then(Value::as_str) {
+        let (title, description, _req, _standing) = resolve_challenge(ch_path, challenge_dict);
+        let label = normalize_shouted(&title);
+        return Some(CalendarEvent {
+            kind: CalendarEventKind::Challenge,
+            label,
+            description: (!description.is_empty()).then_some(description),
+            internal_path: None,
+        });
+    }
+    if let Some(rew_raw) = ev.get("reward").and_then(Value::as_str) {
+        let path = InternalPath::normalize_lossy(rew_raw);
+        let label = normalize_shouted(&prettify_path_slug(path.as_str()));
+        return Some(CalendarEvent {
+            kind: CalendarEventKind::Reward,
+            label,
+            description: None,
+            internal_path: Some(path),
+        });
+    }
+    if let Some(upg_raw) = ev.get("upgrade").and_then(Value::as_str) {
+        return Some(CalendarEvent {
+            kind: CalendarEventKind::Upgrade,
+            label: prettify_path_slug(upg_raw),
+            description: None,
+            internal_path: None,
+        });
+    }
+    None
+}
+
+fn resolve_challenge(
+    challenge_path: &str,
+    cache: Option<&ChallengeDictCache>,
+) -> (String, String, u32, Option<i64>) {
+    if let Some(cd) = cache
+        && let Some(meta) = cd.challenges.get(challenge_path)
+    {
+        let count = meta.required_count;
+        let name_raw = cd.resolve_dict(meta.name_key.as_deref());
+        let title = name_raw
+            .map(|s| clean_challenge_text(s, count))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| prettify_path_slug(challenge_path));
+        let desc_key = meta
+            .name_key
+            .as_deref()
+            .and_then(|k| k.strip_suffix("_Name").map(|p| format!("{p}_Description")));
+        let desc = cd
+            .resolve_dict(desc_key.as_deref())
+            .map_or_default(|s| clean_challenge_text(s, count));
+        return (title, desc, count, meta.standing);
+    }
+    (prettify_path_slug(challenge_path), String::new(), 0, None)
+}
+
+fn clean_challenge_text(raw: &str, count: u32) -> String {
+    let mut s = if count > 0 {
+        raw.replace("|COUNT|", &count.to_string())
+    } else {
+        raw.replace("|COUNT|", "X")
+    };
+    s = s.replace("|ALLY|", "Ally");
+    // Strip |OPEN_COLOR|...|CLOSE_COLOR| tags.
+    while let Some(start) = s.find("|OPEN_COLOR|") {
+        if let Some(end_rel) = s[start..].find("|CLOSE_COLOR|") {
+            let end = start + end_rel + "|CLOSE_COLOR|".len();
+            s.replace_range(start..end, "");
+        } else {
+            break;
+        }
+    }
+    // Strip <DT_*> damage-type icon tags.
+    while let Some(start) = s.find("<DT_") {
+        if let Some(end_rel) = s[start..].find('>') {
+            s.replace_range(start..=start + end_rel, "");
+        } else {
+            break;
+        }
+    }
+    s.replace('\n', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn normalize_calendar_season(raw: &str) -> String {
+    let tail = raw.strip_prefix("CST_").unwrap_or(raw);
+    if tail.is_empty() {
+        return String::new();
+    }
+    let low = tail.to_ascii_lowercase();
+    let mut chars = low.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+fn normalize_shouted(s: &str) -> String {
+    if s.chars().any(|c| c.is_ascii_alphabetic()) && s == s.to_ascii_uppercase() {
+        title_case(s)
+    } else {
+        s.to_owned()
+    }
+}
+
+fn title_case(s: &str) -> String {
+    s.split_whitespace()
+        .map(|w| {
+            let low = w.to_ascii_lowercase();
+            let mut ch = low.chars();
+            match ch.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), ch.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn split_camel_case(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    let mut prev: Option<char> = None;
+    for c in s.chars() {
+        if let Some(p) = prev
+            && (p.is_ascii_lowercase() || p.is_ascii_digit())
+            && c.is_ascii_uppercase()
+        {
+            out.push(' ');
+        }
+        out.push(c);
+        prev = Some(c);
+    }
+    out
+}
+
+/// Readable tail of a Lotus path: `.../SeasonDailyAimGlide` -> `"Season Daily Aim Glide"`.
+pub fn prettify_path_slug(value: &str) -> String {
+    let tail = value.rsplit('/').next().unwrap_or(value);
+    let stripped = tail
+        .strip_suffix("StoreItems")
+        .or_else(|| tail.strip_suffix("StoreItem"))
+        .unwrap_or(tail);
+    let mut out = String::with_capacity(stripped.len() + 6);
+    let mut prev: Option<char> = None;
+    for c in stripped.chars() {
+        if let Some(p) = prev {
+            let boundary = ((p.is_ascii_lowercase() || p.is_ascii_digit())
+                && c.is_ascii_uppercase())
+                || (p.is_ascii_alphabetic() && c.is_ascii_digit())
+                || (p.is_ascii_digit() && c.is_ascii_alphabetic());
+            if boundary {
+                out.push(' ');
+            }
+        }
+        out.push(if c == '_' { ' ' } else { c });
+        prev = Some(c);
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn humanize_boss(raw: &str) -> String {
+    let tail = raw.strip_prefix("SORTIE_BOSS_").unwrap_or(raw);
+    if tail.is_empty() {
+        return String::new();
+    }
+    title_case(&tail.replace('_', " "))
+}
+
+fn humanize_faction(raw: &str) -> String {
+    match raw {
+        "FC_GRINEER" => "Grineer".to_owned(),
+        "FC_CORPUS" => "Corpus".to_owned(),
+        "FC_INFESTATION" => "Infested".to_owned(),
+        "FC_OROKIN" | "FC_CORRUPTED" => "Corrupted".to_owned(),
+        "FC_SENTIENT" => "Sentient".to_owned(),
+        "FC_NARMER" => "Narmer".to_owned(),
+        "FC_MITW" => "The Murmur".to_owned(),
+        "FC_SCALDRA" => "Scaldra".to_owned(),
+        "FC_TECHROT" => "Techrot".to_owned(),
+        other => title_case(&other.strip_prefix("FC_").unwrap_or(other).replace('_', " ")),
+    }
+}
+
+fn humanize_sortie_modifier(raw: &str) -> String {
+    match raw {
+        "SORTIE_MODIFIER_ARMOR" => "Enhanced Enemy Armor".to_owned(),
+        "SORTIE_MODIFIER_SHIELDS" => "Augmented Enemy Shields".to_owned(),
+        "SORTIE_MODIFIER_HEALTH" => "Enhanced Enemy Health".to_owned(),
+        "SORTIE_MODIFIER_EXIMUS" => "Eximus Stronghold".to_owned(),
+        "SORTIE_MODIFIER_LOW_ENERGY" => "Energy Reduction".to_owned(),
+        "SORTIE_MODIFIER_LOW_GRAVITY" => "Low Gravity".to_owned(),
+        "SORTIE_MODIFIER_HIGH_GRAVITY" => "High Gravity".to_owned(),
+        "SORTIE_MODIFIER_RADIATION" => "Enemy Elemental Enhancement: Radiation".to_owned(),
+        "SORTIE_MODIFIER_VIRAL" => "Enemy Elemental Enhancement: Viral".to_owned(),
+        "SORTIE_MODIFIER_CORROSIVE" => "Enemy Elemental Enhancement: Corrosive".to_owned(),
+        "SORTIE_MODIFIER_MAGNETIC" => "Enemy Elemental Enhancement: Magnetic".to_owned(),
+        "SORTIE_MODIFIER_GAS" => "Enemy Elemental Enhancement: Gas".to_owned(),
+        "SORTIE_MODIFIER_EXPLOSION" => "Enemy Elemental Enhancement: Blast".to_owned(),
+        "SORTIE_MODIFIER_FIRE" => "Enemy Elemental Enhancement: Heat".to_owned(),
+        "SORTIE_MODIFIER_FREEZE" => "Enemy Elemental Enhancement: Cold".to_owned(),
+        "SORTIE_MODIFIER_ELECTRICITY" => "Enemy Elemental Enhancement: Electricity".to_owned(),
+        "SORTIE_MODIFIER_POISON" => "Enemy Elemental Enhancement: Toxin".to_owned(),
+        "SORTIE_MODIFIER_IMPACT" => "Enemy Physical Enhancement: Impact".to_owned(),
+        "SORTIE_MODIFIER_PUNCTURE" => "Enemy Physical Enhancement: Puncture".to_owned(),
+        "SORTIE_MODIFIER_SLASH" => "Enemy Physical Enhancement: Slash".to_owned(),
+        "SORTIE_MODIFIER_SECONDARY_ONLY" => "Secondary Only".to_owned(),
+        "SORTIE_MODIFIER_RIFLE_ONLY" => "Assault Rifle Only".to_owned(),
+        "SORTIE_MODIFIER_SHOTGUN_ONLY" => "Shotgun Only".to_owned(),
+        "SORTIE_MODIFIER_SNIPER_ONLY" => "Sniper Only".to_owned(),
+        "SORTIE_MODIFIER_BOW_ONLY" => "Bow Only".to_owned(),
+        "SORTIE_MODIFIER_MELEE_ONLY" => "Melee Only".to_owned(),
+        "SORTIE_MODIFIER_HAZARD_RADIATION" => "Radiation Hazard".to_owned(),
+        "SORTIE_MODIFIER_HAZARD_MAGNETIC" => "Magnetic Anomaly".to_owned(),
+        "SORTIE_MODIFIER_HAZARD_FIRE" => "Fire Hazard".to_owned(),
+        "SORTIE_MODIFIER_HAZARD_ICE" | "SORTIE_MODIFIER_HAZARD_COLD" => {
+            "Cryogenic Leakage".to_owned()
+        }
+        "SORTIE_MODIFIER_HAZARD_ELECTRICITY" => "Electromagnetic Anomalies".to_owned(),
+        "SORTIE_MODIFIER_HAZARD_FOG" => "Dense Fog".to_owned(),
+        other => title_case(
+            &other
+                .strip_prefix("SORTIE_MODIFIER_")
+                .unwrap_or(other)
+                .replace('_', " "),
+        ),
     }
 }
 
@@ -673,12 +1375,12 @@ fn extract_de_invasion_reward(val: Option<&Value>) -> Option<String> {
         .filter_map(|it| {
             let raw = it.get("ItemType").and_then(Value::as_str)?;
             let norm = InternalPath::normalize_lossy(raw);
-            let name = norm.as_str().rsplit('/').next().unwrap_or(norm.as_str());
+            let name = prettify_path_slug(norm.as_str());
             let cnt = it.get("ItemCount").and_then(Value::as_i64).unwrap_or(1);
             Some(if cnt > 1 {
                 format!("{cnt}x {name}")
             } else {
-                name.to_owned()
+                name
             })
         })
         .collect();
@@ -701,7 +1403,7 @@ fn is_high_value_reward(reward: Option<&str>) -> bool {
 }
 
 fn map_void_tier(raw: &str) -> &'static str {
-    match raw {
+    match raw.strip_suffix("Hard").unwrap_or(raw) {
         "VoidT2" => "Meso",
         "VoidT3" => "Neo",
         "VoidT4" => "Axi",
@@ -739,21 +1441,7 @@ pub fn humanize_de_mission_type(raw: &str) -> String {
         "MT_ARENA" => "Arena".to_owned(),
         "MT_RACE" => "Rush".to_owned(),
         "MT_LANDSCAPE" => "Free Roam".to_owned(),
-        other => other
-            .strip_prefix("MT_")
-            .unwrap_or(other)
-            .split('_')
-            .filter(|w| !w.is_empty())
-            .map(|w| {
-                let low = w.to_ascii_lowercase();
-                let mut ch = low.chars();
-                match ch.next() {
-                    Some(first) => format!("{}{}", first.to_ascii_uppercase(), ch.as_str()),
-                    None => String::new(),
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" "),
+        other => title_case(&other.strip_prefix("MT_").unwrap_or(other).replace('_', " ")),
     }
 }
 
@@ -769,6 +1457,8 @@ fn resolve_de_node(raw: &str, sol_nodes: &HashMap<String, (String, String)>) -> 
         "EuropaHUB" => "Leonov Relay (Europa)".to_owned(),
         "PlutoHUB" => "Orcus Relay (Pluto)".to_owned(),
         "ErisHUB" => "Kuiper Relay (Eris)".to_owned(),
+        "IronWake" => "Iron Wake (Earth)".to_owned(),
+        "MarooBazaar" => "Maroo's Bazaar (Mars)".to_owned(),
         "TauNode155" => "Perita Defense (1999)".to_owned(),
         "TauNode156" => "Höllvania (1999)".to_owned(),
         other => other.to_owned(),
@@ -799,4 +1489,148 @@ pub fn extract_active_baro_visit(baro: Option<&BaroLiveState>) -> Option<BaroVis
             })
             .collect(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn merges_sortie_archon_alerts_nightwave_circuit_descents_calendar_and_varzia() {
+        let now_ms: u64 = 1_787_572_800_000;
+        let future = (now_ms + 86_400_000).to_string();
+        let past = (now_ms - 86_400_000).to_string();
+        let doc = json!({
+            "Sorties": [{
+                "_id": { "$oid": "sortie1" },
+                "Activation": { "$date": { "$numberLong": past } },
+                "Expiry": { "$date": { "$numberLong": future } },
+                "Boss": "SORTIE_BOSS_INFALAD",
+                "Variants": [{
+                    "missionType": "MT_SURVIVAL",
+                    "modifierType": "SORTIE_MODIFIER_EXIMUS",
+                    "node": "SolNode1"
+                }]
+            }],
+            "LiteSorties": [{
+                "_id": { "$oid": "archon1" },
+                "Activation": { "$date": { "$numberLong": past } },
+                "Expiry": { "$date": { "$numberLong": future } },
+                "Boss": "SORTIE_BOSS_BOREAL",
+                "Missions": [{ "missionType": "MT_EXTERMINATION", "node": "SolNode1" }]
+            }],
+            "Alerts": [{
+                "_id": { "$oid": "alert1" },
+                "Activation": { "$date": { "$numberLong": past } },
+                "Expiry": { "$date": { "$numberLong": future } },
+                "MissionInfo": {
+                    "location": "SolNode1",
+                    "missionType": "MT_DEFENSE",
+                    "faction": "FC_GRINEER",
+                    "minEnemyLevel": 10,
+                    "maxEnemyLevel": 15,
+                    "missionReward": {
+                        "credits": 10_000,
+                        "countedItems": [{ "ItemType": "/Lotus/StoreItems/Types/Items/CalibanSystems", "ItemCount": 1 }]
+                    }
+                }
+            }],
+            "SeasonInfo": {
+                "Season": 18,
+                "Phase": 0,
+                "AffiliationTag": "RadioLegionIntermission18Syndicate",
+                "Activation": { "$date": { "$numberLong": past } },
+                "Expiry": { "$date": { "$numberLong": future } },
+                "ActiveChallenges": [{
+                    "_id": { "$oid": "nw1" },
+                    "Daily": true,
+                    "Activation": { "$date": { "$numberLong": past } },
+                    "Expiry": { "$date": { "$numberLong": future } },
+                    "Challenge": "/Lotus/Types/Challenges/Seasons/Daily/SeasonDailyScan"
+                }]
+            },
+            "EndlessXpChoices": [
+                { "Category": "EXC_NORMAL", "Choices": ["Ash", "Frost", "Nyx"] },
+                { "Category": "EXC_HARD", "Choices": ["Zylok", "Sibear"] }
+            ],
+            "Descents": [{
+                "Activation": { "$date": { "$numberLong": past } },
+                "Expiry": { "$date": { "$numberLong": future } }
+            }],
+            "KnownCalendarSeasons": [{
+                "Activation": { "$date": { "$numberLong": past } },
+                "Expiry": { "$date": { "$numberLong": future } },
+                "Season": "CST_WINTER",
+                "Days": [{
+                    "day": 236,
+                    "events": [
+                        { "challenge": "/Lotus/Types/Challenges/Seasons/Daily/SeasonDailyScan" },
+                        { "reward": "/Lotus/StoreItems/Types/Items/Forma" },
+                        { "upgrade": "/Lotus/Upgrades/Calendar/OverclockPerk" }
+                    ]
+                }]
+            }],
+            "PrimeVaultTraders": [{
+                "Activation": { "$date": { "$numberLong": past } },
+                "Expiry": { "$date": { "$numberLong": future } },
+                "Node": "MarooBazaar",
+                "Manifest": [{ "ItemType": "/Lotus/StoreItems/Powersuits/Ash/AshPrime" }]
+            }]
+        });
+
+        let ch_json = br#"{"/Lotus/Types/Challenges/Seasons/Daily/SeasonDailyScan":{"name":"/Lotus/Language/Ch_Name","requiredCount":15,"standing":1000}}"#;
+        let dict_json = br#"{"/Lotus/Language/Ch_Name":"Researcher","/Lotus/Language/Ch_Description":"Scan |COUNT| Objects or Enemies."}"#;
+        let cd = ChallengeDictCache::from_raw_json(ch_json, dict_json);
+
+        let mut sol = HashMap::new();
+        sol.insert(
+            "SolNode1".to_owned(),
+            ("Cambria (Earth)".to_owned(), "Grineer".to_owned()),
+        );
+
+        let mut snap = offline_world_state(now_ms);
+        merge_de_worldstate(&mut snap, &doc, now_ms, &sol, Some(&cd));
+
+        let sortie = snap.sortie.expect("sortie");
+        assert_eq!(sortie.id, "sortie1");
+        assert_eq!(sortie.boss, "Infalad");
+        assert_eq!(
+            sortie.missions[0],
+            "Survival - Cambria (Earth) - Eximus Stronghold"
+        );
+
+        let archon = snap.archon_hunt.expect("archon");
+        assert_eq!(archon.id, "archon1");
+        assert_eq!(archon.boss, "Boreal");
+        assert_eq!(archon.shard_color, "Azure");
+        assert_eq!(archon.missions[0], "Exterminate - Cambria (Earth)");
+
+        assert_eq!(snap.alerts.len(), 1);
+        assert_eq!(snap.alerts[0].id, "alert1");
+        assert_eq!(snap.alerts[0].mission, "Defense");
+        assert_eq!(snap.alerts[0].node, "Cambria (Earth)");
+
+        let nw = snap.nightwave.expect("nightwave");
+        assert_eq!(nw.affiliation_tag, "RadioLegionIntermission18Syndicate");
+        assert_eq!(nw.active_acts[0].title, "Researcher");
+        assert_eq!(nw.active_acts[0].description, "Scan 15 Objects or Enemies.");
+        assert_eq!(nw.active_acts[0].required_count, 15);
+        assert_eq!(nw.active_acts[0].challenge_name, "SeasonDailyScan");
+
+        let circuit = snap.circuit.expect("circuit");
+        assert_eq!(circuit.normal_warframes, vec!["Ash", "Frost", "Nyx"]);
+        assert_eq!(circuit.steel_path_incarnons, vec!["Zylok", "Sibear"]);
+
+        assert!(snap.descents.is_some());
+        let cal = snap.calendar_season.expect("calendar");
+        assert_eq!(cal.season, "Winter");
+        assert_eq!(cal.days.len(), 1);
+        assert_eq!(cal.days[0].events.len(), 3);
+
+        let varzia = snap.varzia.expect("varzia");
+        assert!(varzia.active);
+        assert_eq!(varzia.inventory.len(), 1);
+    }
 }

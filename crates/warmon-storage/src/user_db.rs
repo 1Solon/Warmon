@@ -213,20 +213,32 @@ impl UserDb {
     pub fn load_latest_raw_inventory(
         &self,
     ) -> Result<Option<(Vec<u8>, i64, String)>, StorageError> {
+        let Some((raw, sync_at_ms, _captured_at_ms, sha)) =
+            self.load_latest_raw_inventory_with_capture()?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((raw, sync_at_ms, sha)))
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn load_latest_raw_inventory_with_capture(
+        &self,
+    ) -> Result<Option<(Vec<u8>, i64, i64, String)>, StorageError> {
         let conn = self.lock_conn()?;
-        let row: Option<(Vec<u8>, i64, String)> = conn
+        let row: Option<(Vec<u8>, i64, i64, String)> = conn
             .query_row(
-                "SELECT raw_json_zstd, sync_at_ms, sha256 FROM inventory_raw_snapshots WHERE slot = 'latest'",
+                "SELECT raw_json_zstd, sync_at_ms, captured_at_ms, sha256 FROM inventory_raw_snapshots WHERE slot = 'latest'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let Some((blob, sync_at_ms, sha)) = row else {
+        let Some((blob, sync_at_ms, captured_at_ms, sha)) = row else {
             return Ok(None);
         };
         let raw = zstd::stream::decode_all(blob.as_slice())
             .map_err(|e| StorageError::Schema(format!("zstd decompress inventory failed: {e}")))?;
-        Ok(Some((raw, sync_at_ms, sha)))
+        Ok(Some((raw, sync_at_ms, captured_at_ms, sha)))
     }
 
     /// Replace all normalized inventory tables atomically inside a single transaction.

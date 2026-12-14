@@ -12,7 +12,7 @@ const MS_PER_HOUR: u64 = 60 * MS_PER_MIN;
 const MS_PER_DAY: u64 = 24 * MS_PER_HOUR;
 const MS_PER_WEEK: u64 = 7 * MS_PER_DAY;
 
-/// Steel Path Honors 8-week rotation starting from known UTC epoch anchor (Monday 00:00 UTC).
+/// Steel Path Honors 8-week rotation starting from known UTC epoch anchor (Monday 2020-11-16 00:00 UTC).
 pub const STEEL_PATH_HONORS_ROTATION: [&str; 8] = [
     "Umbra Forma Blueprint",
     "50,000 Kuva",
@@ -22,6 +22,40 @@ pub const STEEL_PATH_HONORS_ROTATION: [&str; 8] = [
     "30,000 Endo",
     "Rifle Riven Mod",
     "Shotgun Riven Mod",
+];
+
+/// Steel Essence cost matching `STEEL_PATH_HONORS_ROTATION`.
+pub const STEEL_PATH_HONORS_COSTS: [u32; 8] = [150, 55, 75, 75, 75, 150, 75, 75];
+
+/// Ergo Glast always sells all five Tenet melee weapons; the 4-day rotation rerolls elements.
+pub const TENET_MELEE_STOCK: [&str; 5] = [
+    "Tenet Agendus",
+    "Tenet Exec",
+    "Tenet Ferrox",
+    "Tenet Grigori",
+    "Tenet Livia",
+];
+
+/// Eleanor Coda weapon Batch A (even 4-day periods).
+pub const CODA_BATCH_A: [&str; 7] = [
+    "Coda Hema",
+    "Coda Sporothrix",
+    "Coda Catabolyst",
+    "Coda Pox",
+    "Dual Coda Torxica",
+    "Coda Mire",
+    "Coda Motovore",
+];
+
+/// Eleanor Coda weapon Batch B (odd 4-day periods).
+pub const CODA_BATCH_B: [&str; 7] = [
+    "Coda Bassocyst",
+    "Coda Bubonico",
+    "Coda Synapse",
+    "Coda Tysis",
+    "Coda Caustacyst",
+    "Coda Hirudo",
+    "Coda Pathocyst",
 ];
 
 /// Duviri Mood 2-hour 5-spiral cycle.
@@ -82,11 +116,18 @@ pub struct DarvoDeal {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NightwaveAct {
     pub id: String,
+    /// DE challenge path tail (e.g. `SeasonDailyAimGlide`) used to join `ChallengeProgress`.
+    #[serde(default)]
+    pub challenge_name: String,
     pub title: String,
     pub description: String,
     pub standing: i64,
+    #[serde(default)]
+    pub required_count: u32,
     pub is_daily: bool,
     pub is_elite: bool,
+    #[serde(default)]
+    pub activation_ms: u64,
     pub expiry_ms: u64,
 }
 
@@ -94,6 +135,10 @@ pub struct NightwaveAct {
 pub struct NightwaveState {
     pub season: i32,
     pub phase: i32,
+    #[serde(default)]
+    pub affiliation_tag: String,
+    #[serde(default)]
+    pub activation_ms: u64,
     pub expiry_ms: u64,
     pub active_acts: Vec<NightwaveAct>,
     pub cred_offerings: Vec<String>,
@@ -141,18 +186,102 @@ pub struct CircuitRotation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArchonHunt {
+    /// World State Mongo `$oid`; inventory's `LastLiteSortieReward` joins on this ID.
+    #[serde(default)]
+    pub id: String,
     pub boss: String,
     pub shard_color: String,
+    #[serde(default)]
+    pub activation_ms: u64,
     pub expiry_ms: u64,
     pub missions: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SortieInfo {
+    /// World State Mongo `$oid`; inventory's `LastSortieReward` joins on this ID.
+    #[serde(default)]
+    pub id: String,
     pub boss: String,
     pub faction: String,
+    #[serde(default)]
+    pub activation_ms: u64,
     pub expiry_ms: u64,
     pub missions: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertReward {
+    pub name: String,
+    pub count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorldAlert {
+    pub id: String,
+    pub activation_ms: u64,
+    pub expiry_ms: u64,
+    pub node: String,
+    pub mission: String,
+    pub faction: String,
+    pub min_level: u32,
+    pub max_level: u32,
+    pub credits: i64,
+    pub items: Vec<AlertReward>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorldWindow {
+    pub activation_ms: u64,
+    pub expiry_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CalendarEventKind {
+    Challenge,
+    Reward,
+    Upgrade,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarEvent {
+    pub kind: CalendarEventKind,
+    pub label: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub internal_path: Option<InternalPath>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarDay {
+    pub day: u32,
+    pub events: Vec<CalendarEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarSeason {
+    pub activation_ms: u64,
+    pub expiry_ms: u64,
+    pub season: String,
+    #[serde(default)]
+    pub days: Vec<CalendarDay>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VarziaOfferItem {
+    pub internal_path: InternalPath,
+    pub item_name: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VarziaLiveState {
+    pub active: bool,
+    pub location: String,
+    pub activation_ms: u64,
+    pub expiry_ms: u64,
+    pub inventory: Vec<VarziaOfferItem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,21 +299,35 @@ pub struct WorldStateSnapshot {
     pub cycles: Vec<PlanetaryCycle>,
     pub fissures: Vec<VoidFissure>,
     pub invasions: Vec<Invasion>,
+    #[serde(default)]
+    pub alerts: Vec<WorldAlert>,
     pub darvo: Option<DarvoDeal>,
     pub nightwave: Option<NightwaveState>,
     pub baro: Option<BaroLiveState>,
+    #[serde(default)]
+    pub varzia: Option<VarziaLiveState>,
     pub vendor_weapons: Vec<VendorWeaponOffering>,
     pub bounties: Vec<SyndicateBounty>,
     pub circuit: Option<CircuitRotation>,
     pub archon_hunt: Option<ArchonHunt>,
     pub sortie: Option<SortieInfo>,
+    #[serde(default)]
+    pub descents: Option<WorldWindow>,
+    #[serde(default)]
+    pub calendar_season: Option<CalendarSeason>,
     pub resurgence: Option<ResurgenceState>,
     pub steel_path_honor: String,
+    #[serde(default)]
+    pub steel_path_cost: u32,
     pub steel_path_next_honor: String,
     pub steel_path_expiry_ms: u64,
     pub daily_reset_ms: u64,
     pub weekly_reset_ms: u64,
     pub coda_tenet_reset_ms: u64,
+    #[serde(default)]
+    pub tenet_reset_ms: u64,
+    #[serde(default)]
+    pub coda_reset_ms: u64,
 }
 
 /// Pure-math Earth 4h Day / 4h Night cycle.
@@ -303,33 +446,84 @@ pub fn weekly_reset_at_ms(now_ms: u64) -> u64 {
     FIRST_MONDAY_MS + (weeks_since + 1) * MS_PER_WEEK
 }
 
-/// Current and next Steel Path Honors item + weekly Monday 00:00 UTC expiry.
-pub fn steel_path_honors(now_ms: u64) -> (&'static str, &'static str, u64) {
-    const ANCHOR_MONDAY_MS: u64 = 1_609_718_400_000; // 2021-01-04T00:00:00Z (Monday)
+/// Current and next Steel Path Honors item, Steel Essence cost, and weekly Monday 00:00 UTC expiry.
+pub fn steel_path_honors_with_cost(now_ms: u64) -> (&'static str, u32, &'static str, u64) {
+    // Anchor: 2020-11-16T00:00:00Z (Monday) matching DE / Warframe Wiki / WFHelper rotation.
+    const ANCHOR_MONDAY_MS: u64 = 1_605_484_800_000;
     let weeks = now_ms.saturating_sub(ANCHOR_MONDAY_MS) / MS_PER_WEEK;
     let idx = (weeks as usize) % STEEL_PATH_HONORS_ROTATION.len();
     let next_idx = (idx + 1) % STEEL_PATH_HONORS_ROTATION.len();
     (
         STEEL_PATH_HONORS_ROTATION[idx],
+        STEEL_PATH_HONORS_COSTS[idx],
         STEEL_PATH_HONORS_ROTATION[next_idx],
         weekly_reset_at_ms(now_ms),
     )
 }
 
-/// Next 4-day Coda / Tenet Ergo Glast UTC rotation boundary.
+/// Current and next Steel Path Honors item + weekly Monday 00:00 UTC expiry.
+pub fn steel_path_honors(now_ms: u64) -> (&'static str, &'static str, u64) {
+    let (cur, _cost, next, exp) = steel_path_honors_with_cost(now_ms);
+    (cur, next, exp)
+}
+
+const FOUR_DAYS_MS: u64 = 4 * MS_PER_DAY;
+const TENET_ANCHOR_MS: i64 = 1_449_100_800_000; // 2015-12-03T00:00:00Z
+const CODA_ANCHOR_MS: i64 = 1_742_256_000_000; // 2025-03-18T00:00:00Z
+
+fn vendor_rotation_index(now_ms: u64, anchor_ms: i64) -> i64 {
+    (now_ms as i64 - anchor_ms).div_euclid(FOUR_DAYS_MS as i64)
+}
+
+/// Next 4-day Tenet Melee (Ergo Glast) UTC rotation boundary.
+pub fn tenet_reset_at_ms(now_ms: u64) -> u64 {
+    let idx = vendor_rotation_index(now_ms, TENET_ANCHOR_MS);
+    (TENET_ANCHOR_MS + (idx + 1) * (FOUR_DAYS_MS as i64)).max(0) as u64
+}
+
+/// Next 4-day Coda Weapons (Eleanor) UTC rotation boundary.
+pub fn coda_reset_at_ms(now_ms: u64) -> u64 {
+    let idx = vendor_rotation_index(now_ms, CODA_ANCHOR_MS);
+    (CODA_ANCHOR_MS + (idx + 1) * (FOUR_DAYS_MS as i64)).max(0) as u64
+}
+
+/// Active Eleanor Coda weapon batch (`"A"` or `"B"`) on the 8-day alternating 4-day grid.
+pub fn coda_batch_at(now_ms: u64) -> &'static str {
+    let idx = vendor_rotation_index(now_ms, CODA_ANCHOR_MS);
+    if idx.rem_euclid(2) == 0 { "A" } else { "B" }
+}
+
+/// Weapons currently sold by Eleanor for the active Coda batch.
+pub fn coda_batch_weapons(now_ms: u64) -> &'static [&'static str] {
+    if coda_batch_at(now_ms) == "A" {
+        &CODA_BATCH_A
+    } else {
+        &CODA_BATCH_B
+    }
+}
+
+/// Bird 3 weekly Archon Shard color (`Azure` -> `Amber` -> `Crimson`, anchored 2022-09-12T00:00Z).
+pub fn bird3_shard_color(now_ms: u64) -> &'static str {
+    const BIRD3_ANCHOR_MS: i64 = 1_662_940_800_000; // 2022-09-12T00:00:00Z
+    const SHARDS: [&str; 3] = ["Azure", "Amber", "Crimson"];
+    let period = (3 * MS_PER_WEEK) as i64;
+    let offset = (now_ms as i64 - BIRD3_ANCHOR_MS).rem_euclid(period);
+    let idx = (offset / (MS_PER_WEEK as i64)) as usize;
+    SHARDS[idx % SHARDS.len()]
+}
+
+/// Next 4-day Coda / Tenet Ergo Glast UTC rotation boundary (returns nearest of the two).
 pub fn coda_tenet_reset_at_ms(now_ms: u64) -> u64 {
-    const FOUR_DAYS_MS: u64 = 4 * MS_PER_DAY;
-    const ANCHOR_MS: u64 = 1_704_067_200_000; // 2024-01-01T00:00:00Z
-    let elapsed = now_ms.saturating_sub(ANCHOR_MS);
-    let periods = elapsed / FOUR_DAYS_MS;
-    ANCHOR_MS + (periods + 1) * FOUR_DAYS_MS
+    tenet_reset_at_ms(now_ms).min(coda_reset_at_ms(now_ms))
 }
 
 /// Build an offline pure-math baseline `WorldStateSnapshot` (usable with zero network).
 pub fn offline_world_state(now_ms: u64) -> WorldStateSnapshot {
     let cetus = cetus_cycle_math(now_ms);
     let cambion = cambion_drift_from_cetus(&cetus);
-    let (sp_cur, sp_next, sp_exp) = steel_path_honors(now_ms);
+    let (sp_cur, sp_cost, sp_next, sp_exp) = steel_path_honors_with_cost(now_ms);
+    let tenet_exp = tenet_reset_at_ms(now_ms);
+    let coda_exp = coda_reset_at_ms(now_ms);
     WorldStateSnapshot {
         fetched_at_ms: now_ms,
         source: "offline-math".to_owned(),
@@ -341,11 +535,14 @@ pub fn offline_world_state(now_ms: u64) -> WorldStateSnapshot {
             duviri_mood_cycle(now_ms),
         ],
         steel_path_honor: sp_cur.to_owned(),
+        steel_path_cost: sp_cost,
         steel_path_next_honor: sp_next.to_owned(),
         steel_path_expiry_ms: sp_exp,
         daily_reset_ms: daily_reset_at_ms(now_ms),
         weekly_reset_ms: weekly_reset_at_ms(now_ms),
-        coda_tenet_reset_ms: coda_tenet_reset_at_ms(now_ms),
+        coda_tenet_reset_ms: tenet_exp.min(coda_exp),
+        tenet_reset_ms: tenet_exp,
+        coda_reset_ms: coda_exp,
         ..Default::default()
     }
 }

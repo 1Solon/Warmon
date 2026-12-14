@@ -1,4 +1,5 @@
 [alias]
+dev = "run --package xtask -- dev"
 xtask = "run --package xtask --"
 test-headless = "test --workspace --exclude warmon-ui"
 

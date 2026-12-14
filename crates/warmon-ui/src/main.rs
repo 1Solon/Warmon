@@ -45,6 +45,10 @@ fn main() -> Result<()> {
         return Ok(());
     };
 
-    warmon_ui::run_gui(Arc::new(app_handle));
+    let initial_route = args
+        .route
+        .as_deref()
+        .and_then(warmon_ui::router::Route::parse_cli_route);
+    warmon_ui::run_gui_with_route(Arc::new(app_handle), initial_route);
     Ok(())
 }

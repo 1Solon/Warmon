@@ -14,17 +14,19 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot, watch};
 use warmon_domain::{
-    AccountBinding, AppConfig, ArbiRun, BulkSellIntent, InventorySource, MarketAlertRule,
-    MissionRun, MyMarketOrder, MyRivenContract, NotificationLogEntry, OverlayConfig, OverlayEffect,
-    OverlayInput, OverlayOrchestrator, OverlayRole, OverlaySnapshot, PresenceHold, PrivacyScrubber,
-    ProfitTakerRun, SeedBundle, TradeOrderMatch, TradeRecord, TriggerAction, WorkspacesConfig,
-    compute_baro_item_history, decode_inventory_payload, diff_inventory_snapshots,
-    match_trade_to_orders, offline_world_state, reconcile_in_flight_intents,
+    AccountBinding, AppConfig, ArbiRun, BulkSellIntent, ChecklistUserPeriod, DailiesTrackerState,
+    InventorySource, MarketAlertRule, MissionRun, MyMarketOrder, MyRivenContract,
+    NotificationLogEntry, OverlayConfig, OverlayEffect, OverlayInput, OverlayOrchestrator,
+    OverlayRole, OverlaySnapshot, PresenceHold, PrivacyScrubber, ProfitTakerRun, SeedBundle,
+    TradeOrderMatch, TradeRecord, TriggerAction, VendorWeaponOffering, WorkspacesConfig,
+    WorldStateSnapshot, compute_baro_item_history, decode_inventory_payload,
+    diff_inventory_snapshots, evaluate_auto_dailies, match_trade_to_orders, offline_world_state,
+    reconcile_in_flight_intents,
 };
 use warmon_network::{
     CatalogSyncClient, Clock, ICON_CACHE_MAX_BYTES, IconFetcher, NetworkHealth,
     OFFICIAL_WARFRAME_UI_ICONS, SystemClock, WarframeApiClient, WorldStateClient,
-    compact_oversized_cached_icons, parse_wiki_baro_trades,
+    compact_oversized_cached_icons, parse_wiki_baro_trades, parse_wiki_vendor_weapons,
 };
 use warmon_platform::ipc::{IpcCommand, IpcServerGuard, SingleInstanceAcquisition};
 use warmon_platform::{GameAuthToken, GameMemoryReader, GameProcessTracker, MemoryReadError};
@@ -98,6 +100,33 @@ pub enum AppCommand {
     ToggleDailyPin {
         key: String,
         checked: bool,
+    },
+    SetDailyCount {
+        id: String,
+        period_key: Option<String>,
+        count: u32,
+    },
+    ToggleDailyHidden {
+        id: String,
+    },
+    SetDailyPeriod {
+        id: String,
+        period: ChecklistUserPeriod,
+    },
+    SetDailyTarget {
+        id: String,
+        target: u32,
+    },
+    AddCustomDaily {
+        label: String,
+        period: ChecklistUserPeriod,
+    },
+    RemoveCustomDaily {
+        id: String,
+    },
+    ResetDailyCustomization,
+    ToggleDailySectionCollapsed {
+        section: String,
     },
     ToggleArbiFavorite {
         node_id: String,
@@ -313,6 +342,27 @@ impl AppHandle {
             .into_iter()
             .map(|(k, _, _)| k)
             .collect();
+        let dailies_state = load_dailies_state(&user_db);
+        let initial_raw_inv: Option<(serde_json::Value, u64)> = user_db
+            .load_latest_raw_inventory_with_capture()
+            .ok()
+            .flatten()
+            .and_then(|(bytes, sync_at_ms, captured_at_ms, _sha)| {
+                let parsed = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+                let freshness = if sync_at_ms > 0 {
+                    sync_at_ms as u64
+                } else {
+                    captured_at_ms.max(0) as u64
+                };
+                Some((parsed, freshness))
+            });
+        let initial_snapshot = offline_world_state(now_ms);
+        let initial_auto_dailies = evaluate_auto_dailies(
+            initial_raw_inv.as_ref().map(|(v, _)| v),
+            initial_raw_inv.as_ref().map(|(_, ts)| *ts),
+            &initial_snapshot,
+            now_ms,
+        );
 
         let ocr_assets_ready = check_ocr_assets_present();
         let mut overlay_warnings = Vec::new();
@@ -342,11 +392,13 @@ impl AppHandle {
         });
 
         let initial_world = Arc::new(WorldState {
-            snapshot: offline_world_state(now_ms),
+            snapshot: initial_snapshot,
             arbi_schedule,
             favorite_arbi_nodes,
             baro_history,
             checked_dailies,
+            dailies: dailies_state,
+            auto_dailies: initial_auto_dailies,
         });
 
         let initial_telemetry = Arc::new(TelemetryState {
@@ -484,6 +536,12 @@ impl AppHandle {
 
         let safe_mode = boot_cfg.safe_mode;
         let world_client = WorldStateClient::with_defaults().ok();
+        if let Some(ref wc) = world_client
+            && let Ok(Some((ch_bytes, _))) = cache_db.load_cached_blob("export_challenges")
+            && let Ok(Some((dict_bytes, _))) = cache_db.load_cached_blob("export_dict_en")
+        {
+            runtime.block_on(wc.seed_challenge_dict(&ch_bytes, &dict_bytes));
+        }
         let catalog_client = CatalogSyncClient::with_defaults().ok();
         let icon_fetcher = IconFetcher::with_defaults().ok();
         let wf_api_client = WarframeApiClient::with_defaults().ok();
@@ -603,6 +661,8 @@ impl AppHandle {
         runtime.spawn(async move {
             let mut world_poll_refs: usize = 0;
             let mut latest_baseline: Option<warmon_domain::NormalizedInventory> = None;
+            let mut latest_raw_inv: Option<(serde_json::Value, u64)> = initial_raw_inv;
+            let mut cached_vendor_weapons: Option<Vec<VendorWeaponOffering>> = None;
             let mut overlay_orch = OverlayOrchestrator::new();
             // Strictly RAM-only PID-scoped Warframe auth token (never written to disk/keyring/logs).
             let mut cached_auth: Option<GameAuthToken> = None;
@@ -637,19 +697,80 @@ impl AppHandle {
                     }
                     AppCommand::RefreshWorldState => {
                         if let Some(ref client) = world_client {
+                            // Ensure challenge + dict metadata is cached in cache.db for offline starts.
+                            if cache_db
+                                .load_cached_blob("export_challenges")
+                                .ok()
+                                .flatten()
+                                .is_none()
+                                && let Ok((ch, dict)) = client.fetch_challenge_dict_raw("en").await
+                            {
+                                let now_i64 = clock.now_ms() as i64;
+                                let _ = cache_db.save_cached_blob("export_challenges", &ch, now_i64);
+                                let _ = cache_db.save_cached_blob("export_dict_en", &dict, now_i64);
+                            }
+
                             match client.fetch().await {
-                                Ok((snap, baro_visit)) => {
+                                Ok((mut snap, baro_visit)) => {
+                                    // Enrich Baro, Varzia, Darvo, and 1999 Calendar reward names from catalog.
+                                    {
+                                        let cat = cat_tx.borrow();
+                                        enrich_world_state_names(&mut snap, &cat);
+                                    }
+
+                                    // Best-effort Wiki Tenet/Coda element & % bonus scrape (once per session).
+                                    if cached_vendor_weapons.is_none()
+                                        && let Some(ref cat_client) = catalog_client
+                                    {
+                                        let mut weapons = Vec::new();
+                                        if let Ok(raw) =
+                                            cat_client.fetch_wiki_raw("Ergo_Glast").await
+                                        {
+                                            weapons.extend(parse_wiki_vendor_weapons(
+                                                &raw,
+                                                "Ergo Glast",
+                                            ));
+                                        }
+                                        if let Ok(raw) =
+                                            cat_client.fetch_wiki_raw("Eleanor_Nightingale").await
+                                        {
+                                            weapons.extend(parse_wiki_vendor_weapons(
+                                                &raw,
+                                                "Eleanor",
+                                            ));
+                                        }
+                                        if !weapons.is_empty() {
+                                            cached_vendor_weapons = Some(weapons);
+                                        }
+                                    }
+                                    if let Some(ref weapons) = cached_vendor_weapons {
+                                        snap.vendor_weapons = weapons.clone();
+                                    }
+
                                     if let Some(visit) = baro_visit {
                                         let _ = user_db.upsert_baro_visits(&[visit]);
                                     }
                                     let baro_visits =
                                         user_db.load_baro_visits().unwrap_or_default();
+                                    let now_u64 = clock.now_ms();
                                     let mut next = (**world_tx.borrow()).clone();
-                                    next.baro_history = compute_baro_item_history(
-                                        &baro_visits,
-                                        clock.now_ms() as i64,
-                                    );
+                                    next.baro_history =
+                                        compute_baro_item_history(&baro_visits, now_u64 as i64);
                                     next.snapshot = snap;
+                                    next.auto_dailies = evaluate_auto_dailies(
+                                        latest_raw_inv.as_ref().map(|(v, _)| v),
+                                        latest_raw_inv.as_ref().map(|(_, ts)| *ts),
+                                        &next.snapshot,
+                                        now_u64,
+                                    );
+                                    let live_ids = collect_live_dynamic_ids(&next.snapshot);
+                                    if next.dailies.prune_dynamic_progress(&live_ids) {
+                                        persist_dailies_state(
+                                            &user_db,
+                                            &next.dailies,
+                                            now_u64 as i64,
+                                        );
+                                    }
                                     let _ = world_tx.send(Arc::new(next));
 
                                     let mut tel = (**tel_tx.borrow()).clone();
@@ -739,6 +860,16 @@ impl AppHandle {
                             let mut tel = (**tel_tx.borrow()).clone();
                             tel.network_health.last_catalog_sync_ms = Some(clock.now_ms());
                             let _ = tel_tx.send(Arc::new(tel));
+
+                            // Also refresh challenge & dictionary metadata for Nightwave / 1999 Calendar.
+                            if let Some(ref wc) = world_client
+                                && let Ok((ch, dict)) =
+                                    wc.fetch_challenge_dict_raw(locale.de_code()).await
+                            {
+                                let now_i64 = clock.now_ms() as i64;
+                                let _ = cache_db.save_cached_blob("export_challenges", &ch, now_i64);
+                                let _ = cache_db.save_cached_blob("export_dict_en", &dict, now_i64);
+                            }
                         }
                     }
                     AppCommand::SyncBaroHistory => {
@@ -808,7 +939,9 @@ impl AppHandle {
                                 wf_api_client.as_ref(),
                                 &mut cached_auth,
                                 &mut latest_baseline,
+                                &mut latest_raw_inv,
                                 &inv_tx,
+                                &world_tx,
                                 &tel_tx,
                                 clock.now_ms() as i64,
                             )
@@ -830,7 +963,9 @@ impl AppHandle {
                             wf_api_client.as_ref(),
                             &mut cached_auth,
                             &mut latest_baseline,
+                            &mut latest_raw_inv,
                             &inv_tx,
+                            &world_tx,
                             &tel_tx,
                             clock.now_ms() as i64,
                         )
@@ -873,6 +1008,60 @@ impl AppHandle {
                         } else {
                             next.checked_dailies.remove(&key);
                         }
+                        let _ = world_tx.send(Arc::new(next));
+                    }
+                    AppCommand::SetDailyCount {
+                        id,
+                        period_key,
+                        count,
+                    } => {
+                        let mut next = (**world_tx.borrow()).clone();
+                        next.dailies.set_count(&id, period_key.as_deref(), count);
+                        persist_dailies_state(&user_db, &next.dailies, clock.now_ms() as i64);
+                        let _ = world_tx.send(Arc::new(next));
+                    }
+                    AppCommand::ToggleDailyHidden { id } => {
+                        let mut next = (**world_tx.borrow()).clone();
+                        next.dailies.toggle_hidden(&id);
+                        persist_dailies_state(&user_db, &next.dailies, clock.now_ms() as i64);
+                        let _ = world_tx.send(Arc::new(next));
+                    }
+                    AppCommand::SetDailyPeriod { id, period } => {
+                        let mut next = (**world_tx.borrow()).clone();
+                        next.dailies.set_period(&id, period);
+                        persist_dailies_state(&user_db, &next.dailies, clock.now_ms() as i64);
+                        let _ = world_tx.send(Arc::new(next));
+                    }
+                    AppCommand::SetDailyTarget { id, target } => {
+                        let mut next = (**world_tx.borrow()).clone();
+                        next.dailies.set_target(&id, target);
+                        persist_dailies_state(&user_db, &next.dailies, clock.now_ms() as i64);
+                        let _ = world_tx.send(Arc::new(next));
+                    }
+                    AppCommand::AddCustomDaily { label, period } => {
+                        let mut next = (**world_tx.borrow()).clone();
+                        if next.dailies.add_custom(&label, period) {
+                            persist_dailies_state(&user_db, &next.dailies, clock.now_ms() as i64);
+                            let _ = world_tx.send(Arc::new(next));
+                        }
+                    }
+                    AppCommand::RemoveCustomDaily { id } => {
+                        let mut next = (**world_tx.borrow()).clone();
+                        if next.dailies.remove_custom(&id) {
+                            persist_dailies_state(&user_db, &next.dailies, clock.now_ms() as i64);
+                            let _ = world_tx.send(Arc::new(next));
+                        }
+                    }
+                    AppCommand::ResetDailyCustomization => {
+                        let mut next = (**world_tx.borrow()).clone();
+                        next.dailies.reset_customization();
+                        persist_dailies_state(&user_db, &next.dailies, clock.now_ms() as i64);
+                        let _ = world_tx.send(Arc::new(next));
+                    }
+                    AppCommand::ToggleDailySectionCollapsed { section } => {
+                        let mut next = (**world_tx.borrow()).clone();
+                        next.dailies.toggle_collapsed(&section);
+                        persist_dailies_state(&user_db, &next.dailies, clock.now_ms() as i64);
                         let _ = world_tx.send(Arc::new(next));
                     }
                     AppCommand::ToggleArbiFavorite { node_id } => {
@@ -959,8 +1148,24 @@ impl AppHandle {
                                         mastery_xp: normalized.mastery_xp.clone(),
                                         currencies: normalized.currencies.clone(),
                                     });
+                                    let sync_at = normalized.sync_at_ms;
                                     latest_baseline = Some(normalized);
                                     let _ = inv_tx.send(next_inv);
+                                    if let Ok(parsed_raw) =
+                                        serde_json::from_slice::<serde_json::Value>(&raw_utf8)
+                                    {
+                                        let freshness = if sync_at > 0 {
+                                            sync_at as u64
+                                        } else {
+                                            now.max(0) as u64
+                                        };
+                                        latest_raw_inv = Some((parsed_raw, freshness));
+                                        refresh_world_auto_dailies(
+                                            &world_tx,
+                                            latest_raw_inv.as_ref(),
+                                            now.max(0) as u64,
+                                        );
+                                    }
                                     Ok(count)
                                 }
                             }
@@ -999,7 +1204,23 @@ impl AppHandle {
                                         now,
                                     );
                                     let _ = user_db.replace_normalized_inventory(&next_inv);
+                                    let sync_at = next_inv.sync_at_ms;
                                     latest_baseline = Some(next_inv.clone());
+                                    if let Ok(parsed_raw) =
+                                        serde_json::from_slice::<serde_json::Value>(&raw_utf8)
+                                    {
+                                        let freshness = if sync_at > 0 {
+                                            sync_at as u64
+                                        } else {
+                                            now.max(0) as u64
+                                        };
+                                        latest_raw_inv = Some((parsed_raw, freshness));
+                                        refresh_world_auto_dailies(
+                                            &world_tx,
+                                            latest_raw_inv.as_ref(),
+                                            now.max(0) as u64,
+                                        );
+                                    }
 
                                     let mut runs_snap = (**runs_tx.borrow()).clone();
                                     runs_snap.mission_runs.insert(0, mission_run.clone());
@@ -1471,7 +1692,9 @@ async fn perform_inventory_sync(
     wf_api_client: Option<&WarframeApiClient>,
     cached_auth: &mut Option<GameAuthToken>,
     latest_baseline: &mut Option<warmon_domain::NormalizedInventory>,
+    latest_raw_inv: &mut Option<(serde_json::Value, u64)>,
     inv_tx: &watch::Sender<Arc<InventoryState>>,
+    world_tx: &watch::Sender<Arc<WorldState>>,
     tel_tx: &watch::Sender<Arc<TelemetryState>>,
     now_ms: i64,
 ) -> String {
@@ -1674,11 +1897,115 @@ async fn perform_inventory_sync(
                 mastery_xp: normalized.mastery_xp.clone(),
                 currencies: normalized.currencies.clone(),
             });
+            let sync_at = normalized.sync_at_ms;
             *latest_baseline = Some(normalized);
             let _ = inv_tx.send(next_inv);
+            if let Ok(parsed_raw) = serde_json::from_slice::<serde_json::Value>(&raw_utf8) {
+                let freshness = if sync_at > 0 {
+                    sync_at as u64
+                } else {
+                    now_ms.max(0) as u64
+                };
+                *latest_raw_inv = Some((parsed_raw, freshness));
+                refresh_world_auto_dailies(world_tx, latest_raw_inv.as_ref(), now_ms.max(0) as u64);
+            }
             let ok_msg = format!("Synced ({holdings_count} holdings · {plat}p)");
             set_status(&ok_msg);
             ok_msg
+        }
+    }
+}
+
+fn load_dailies_state(user_db: &UserDb) -> DailiesTrackerState {
+    user_db
+        .list_pins("dailies_state")
+        .ok()
+        .and_then(|rows| {
+            rows.into_iter()
+                .find(|(k, _, _)| k == "v1")
+                .and_then(|(_, payload, _)| payload)
+                .and_then(|json| serde_json::from_str::<DailiesTrackerState>(&json).ok())
+        })
+        .unwrap_or_default()
+}
+
+fn persist_dailies_state(user_db: &UserDb, state: &DailiesTrackerState, now_ms: i64) {
+    if let Ok(json) = serde_json::to_string(state) {
+        let _ = user_db.upsert_pin("dailies_state", "v1", Some(&json), now_ms);
+    }
+}
+
+fn collect_live_dynamic_ids(snap: &WorldStateSnapshot) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    if let Some(ref nw) = snap.nightwave {
+        for act in &nw.active_acts {
+            if !act.id.is_empty() {
+                ids.insert(format!("nw:{}", act.id));
+            }
+        }
+    }
+    for alert in &snap.alerts {
+        if !alert.id.is_empty() {
+            ids.insert(format!("alert:{}", alert.id));
+        }
+    }
+    ids
+}
+
+fn refresh_world_auto_dailies(
+    world_tx: &watch::Sender<Arc<WorldState>>,
+    latest_raw_inv: Option<&(serde_json::Value, u64)>,
+    now_ms: u64,
+) {
+    let mut next = (**world_tx.borrow()).clone();
+    next.auto_dailies = evaluate_auto_dailies(
+        latest_raw_inv.map(|(v, _)| v),
+        latest_raw_inv.map(|(_, ts)| *ts),
+        &next.snapshot,
+        now_ms,
+    );
+    let _ = world_tx.send(Arc::new(next));
+}
+
+fn enrich_world_state_names(snap: &mut WorldStateSnapshot, catalog: &CatalogState) {
+    if catalog.items.is_empty() {
+        return;
+    }
+    if let Some(ref mut baro) = snap.baro {
+        for item in &mut baro.inventory {
+            if let Some(cat) = catalog.lookup_item(item.internal_path.as_str())
+                && !cat.name_en.is_empty()
+            {
+                item.item_name = cat.name_en.clone();
+            }
+        }
+    }
+    if let Some(ref mut varzia) = snap.varzia {
+        for item in &mut varzia.inventory {
+            if let Some(cat) = catalog.lookup_item(item.internal_path.as_str())
+                && !cat.name_en.is_empty()
+            {
+                item.item_name = cat.name_en.clone();
+            }
+        }
+    }
+    if let Some(ref mut darvo) = snap.darvo
+        && let Some(ref path) = darvo.internal_path
+        && let Some(cat) = catalog.lookup_item(path.as_str())
+        && !cat.name_en.is_empty()
+    {
+        darvo.item_name = cat.name_en.clone();
+    }
+    if let Some(ref mut cal) = snap.calendar_season {
+        for day in &mut cal.days {
+            for ev in &mut day.events {
+                if let Some(ref path) = ev.internal_path
+                    && let Some(cat) = catalog.lookup_item(path.as_str())
+                    && !cat.name_en.is_empty()
+                {
+                    ev.label = cat.name_en.clone();
+                }
+            }
         }
     }
 }
@@ -2226,5 +2553,98 @@ mod tests {
         );
 
         app.dispatch(AppCommand::Shutdown);
+    }
+
+    #[test]
+    fn headless_e2e_dailies_auto_completion_and_customization_persist() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        {
+            let app = AppHandle::boot_headless(&AppBootConfig {
+                data_dir: tmp.path().to_path_buf(),
+                safe_mode: false,
+            })
+            .expect("boot");
+
+            let now_ms = SystemClock.now_ms();
+            let future_ms = now_ms + 86_400_000;
+            let raw_inv = serde_json::json!({
+                "AccountId": "507f1f77bcf86cd799439011",
+                "Suits": [],
+                "DailyAffiliation": 0,
+                "DailyFocus": 25_000,
+                "EntratiVaultCountLastPeriod": 4,
+                "EntratiVaultCountResetDate": { "$date": { "$numberLong": future_ms.to_string() } },
+                "PeriodicMissionCompletions": [
+                    { "tag": "GetClem", "date": { "$date": { "$numberLong": now_ms.to_string() } } }
+                ]
+            })
+            .to_string();
+
+            let (tx, rx) = oneshot::channel();
+            app.dispatch(AppCommand::ImportInventoryRaw {
+                bytes: raw_inv.into_bytes(),
+                is_alecaframe: false,
+                source: "inventory_file".into(),
+                force_rebind: false,
+                reply: tx,
+            });
+            app.tokio_handle()
+                .block_on(rx)
+                .expect("recv")
+                .expect("import");
+
+            app.dispatch(AppCommand::AddCustomDaily {
+                label: "Craft Forma".into(),
+                period: ChecklistUserPeriod::Daily,
+            });
+            app.dispatch(AppCommand::ToggleDailyHidden {
+                id: "simaris".into(),
+            });
+            app.dispatch(AppCommand::SetDailyCount {
+                id: "custom:1".into(),
+                period_key: Some("daily:9999999999999".into()),
+                count: 1,
+            });
+
+            let (ptx, prx) = oneshot::channel();
+            app.dispatch(AppCommand::Ping { reply: ptx });
+            assert!(app.tokio_handle().block_on(prx).expect("pong"));
+
+            let ws = app.slices().world.borrow().clone();
+            assert!(ws.auto_dailies.has_inventory);
+            assert_eq!(
+                ws.auto_dailies
+                    .tasks
+                    .get("syndicateStanding")
+                    .map(|t| t.count),
+                Some(1)
+            );
+            assert_eq!(
+                ws.auto_dailies.tasks.get("netracells").map(|t| t.count),
+                Some(4)
+            );
+            assert_eq!(ws.auto_dailies.tasks.get("clem").map(|t| t.count), Some(1));
+            assert!(ws.dailies.hidden.contains("simaris"));
+            assert_eq!(ws.dailies.custom.len(), 1);
+            assert_eq!(ws.dailies.custom[0].label, "Craft Forma");
+            app.dispatch(AppCommand::Shutdown);
+        }
+
+        // Reboot against same data_dir and verify customization + auto-dailies rehydrate cleanly.
+        let app2 = AppHandle::boot_headless(&AppBootConfig {
+            data_dir: tmp.path().to_path_buf(),
+            safe_mode: false,
+        })
+        .expect("reboot");
+        let ws2 = app2.slices().world.borrow().clone();
+        assert!(ws2.dailies.hidden.contains("simaris"));
+        assert_eq!(ws2.dailies.custom.len(), 1);
+        assert_eq!(ws2.dailies.custom[0].label, "Craft Forma");
+        assert!(ws2.auto_dailies.has_inventory);
+        assert_eq!(
+            ws2.auto_dailies.tasks.get("netracells").map(|t| t.count),
+            Some(4)
+        );
+        app2.dispatch(AppCommand::Shutdown);
     }
 }

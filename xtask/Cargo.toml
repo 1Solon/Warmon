@@ -11,6 +11,7 @@ anyhow = { workspace = true }
 clap = { workspace = true }
 flate2 = { workspace = true }
 hex = { workspace = true }
+notify = "9"
 reqwest = { workspace = true, features = ["blocking", "json", "gzip", "rustls-tls"] }
 serde = { workspace = true }
 serde_json = { workspace = true }

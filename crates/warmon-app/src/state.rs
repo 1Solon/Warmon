@@ -7,12 +7,12 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use warmon_domain::{
-    AccountBinding, AppConfig, ArbiRun, ArbiScheduleEntry, BaroItemHistoryStats, CatalogItem,
-    CatalogRecipe, CatalogRelic, CurrencyBalances, DailyWealthSnapshot, InventoryHolding,
-    MarketAlertHit, MarketAlertRule, MasteryXpRecord, MissionRun, MyMarketOrder, MyRivenContract,
-    NotificationLogEntry, OverlayConfig, OverlaySnapshot, OwnedRiven, PendingRecipe, PresenceHold,
-    ProfitTakerRun, SyndicateStanding, TradeRecord, TriggerAction, WorkspacesConfig,
-    WorldStateSnapshot,
+    AccountBinding, AppConfig, ArbiRun, ArbiScheduleEntry, AutoDailiesSnapshot,
+    BaroItemHistoryStats, CatalogItem, CatalogRecipe, CatalogRelic, CurrencyBalances,
+    DailiesTrackerState, DailyWealthSnapshot, InventoryHolding, MarketAlertHit, MarketAlertRule,
+    MasteryXpRecord, MissionRun, MyMarketOrder, MyRivenContract, NotificationLogEntry,
+    OverlayConfig, OverlaySnapshot, OwnedRiven, PendingRecipe, PresenceHold, ProfitTakerRun,
+    SyndicateStanding, TradeRecord, TriggerAction, WorkspacesConfig, WorldStateSnapshot,
 };
 use warmon_network::NetworkHealth;
 use warmon_storage::{CatalogSearchHit, DropSearchHit};
@@ -51,6 +51,8 @@ pub struct WorldState {
     pub favorite_arbi_nodes: BTreeSet<String>,
     pub baro_history: Vec<BaroItemHistoryStats>,
     pub checked_dailies: BTreeSet<String>,
+    pub dailies: DailiesTrackerState,
+    pub auto_dailies: AutoDailiesSnapshot,
 }
 
 /// Slice 4: Game telemetry, process, and health diagnostics.

@@ -8,6 +8,12 @@ CREATE TABLE IF NOT EXISTS upstream_sync_meta (
     expires_at_ms INTEGER
 );
 
+CREATE TABLE IF NOT EXISTS cached_blobs (
+    cache_key TEXT PRIMARY KEY,
+    payload_zstd BLOB NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS catalog_items (
     internal_path TEXT PRIMARY KEY,
     category TEXT NOT NULL,
