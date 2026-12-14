@@ -14,8 +14,8 @@ use warmon_app::{CatalogState, InventoryState};
 use warmon_domain::{OwnedRiven, RivenGrade, compute_riven_endo_dissolve, grade_riven_intensity};
 
 use crate::components::{
-    InspectorTarget, empty_state, format_compact, format_int, kpi_card, page_header, section_panel,
-    status_pill, table_row_shell, ui_icon,
+    InspectorTarget, empty_state, format_compact, format_int, game_icon, kpi_card_with_icon,
+    page_header_with_icon, polarity_icon_key, section_panel, status_pill, table_row_shell, ui_icon,
 };
 use crate::shell::ShellRoot;
 use crate::theme::WarMonTheme;
@@ -124,8 +124,14 @@ pub fn render_rivens_view(
         .sum();
     let total_rolls: i64 = unveiled.iter().map(|r| i64::from(r.rerolls)).sum();
 
-    let header = page_header(
-        IconName::Gem,
+    let header = page_header_with_icon(
+        game_icon(
+            catalog,
+            "nav_rivens",
+            IconName::Gem,
+            22.0,
+            theme.semantic.presence_ingame,
+        ),
         "Rivens",
         "Inspect rolled stats, Endo dissolve value, veiled challenges, and WFM Riven Finder budget",
         Some(status_pill(
@@ -140,24 +146,36 @@ pub fn render_rivens_view(
         .flex_row()
         .flex_wrap()
         .gap(px(10.0))
-        .child(kpi_card(
-            IconName::Gem,
+        .child(kpi_card_with_icon(
+            game_icon(
+                catalog,
+                "nav_rivens",
+                IconName::Gem,
+                18.0,
+                theme.semantic.presence_ingame,
+            ),
             "UNVEILED RIVENS",
             unveiled.len().to_string(),
             format!("{} total rolls invested", format_int(total_rolls)),
             theme.semantic.presence_ingame,
             theme,
         ))
-        .child(kpi_card(
-            IconName::Lock,
+        .child(kpi_card_with_icon(
+            ui_icon(IconName::Lock, 15.0, theme.palette.accent),
             "VEILED RIVENS",
             veiled.len().to_string(),
             "Grouped by unlock challenge",
             theme.palette.accent,
             theme,
         ))
-        .child(kpi_card(
-            IconName::Zap,
+        .child(kpi_card_with_icon(
+            game_icon(
+                catalog,
+                "endo",
+                IconName::Zap,
+                18.0,
+                theme.semantic.currency_endo,
+            ),
             "TOTAL ENDO DISSOLVE",
             format_compact(total_endo),
             format!("{} Endo exact", format_int(total_endo)),
@@ -356,17 +374,42 @@ pub fn render_rivens_view(
                                             )
                                             .child(
                                                 div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(6.0))
                                                     .text_xs()
                                                     .text_color(theme.palette.muted.to_gpui_rgb())
                                                     .child(format!(
-                                                        "MR {} · Rank {}/8 · {}",
+                                                        "MR {} · Rank {}/8",
                                                         r.mastery_req.unwrap_or(8),
-                                                        r.mod_rank,
-                                                        r.polarity
+                                                        r.mod_rank
+                                                    ))
+                                                    .child(
+                                                        if let Some(pol_key) = r
+                                                            .polarity
                                                             .as_deref()
-                                                            .unwrap_or("—")
-                                                            .trim_start_matches("AP_")
-                                                    )),
+                                                            .and_then(polarity_icon_key)
+                                                        {
+                                                            game_icon(
+                                                                catalog,
+                                                                pol_key,
+                                                                IconName::Sparkles,
+                                                                13.0,
+                                                                theme.palette.foreground,
+                                                            )
+                                                        } else {
+                                                            div()
+                                                                .child(
+                                                                    r.polarity
+                                                                        .as_deref()
+                                                                        .unwrap_or("—")
+                                                                        .trim_start_matches("AP_")
+                                                                        .to_owned(),
+                                                                )
+                                                                .into_any_element()
+                                                        },
+                                                    ),
                                             ),
                                     )
                                     .child(status_pill(
@@ -391,9 +434,20 @@ pub fn render_rivens_view(
                                     ))
                                     .child(
                                         div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.0))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.semantic.currency_endo.to_gpui_rgb())
-                                            .child(format!("{} Endo", format_int(endo))),
+                                            .child(game_icon(
+                                                catalog,
+                                                "endo",
+                                                IconName::Zap,
+                                                13.0,
+                                                theme.semantic.currency_endo,
+                                            ))
+                                            .child(format_int(endo)),
                                     ),
                             ),
                     );

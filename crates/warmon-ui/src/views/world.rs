@@ -6,11 +6,11 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, px,
 };
 use gpui_kit::assets::IconName;
-use warmon_app::{AppCommand, WorldState};
+use warmon_app::{AppCommand, CatalogState, WorldState};
 
 use crate::components::{
-    empty_state, format_countdown, format_int, kpi_card, progress_bar, section_panel, status_pill,
-    table_row_shell, ui_icon,
+    empty_state, format_countdown, format_int, game_icon, kpi_card, progress_bar,
+    relic_era_icon_key, section_panel, status_pill, table_row_shell, ui_icon, world_cycle_icon_key,
 };
 use crate::i18n::{I18n, MsgKey};
 use crate::router::WorldTab;
@@ -82,9 +82,11 @@ fn tier_color(tier: &str, theme: &WarMonTheme) -> HexColor {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_world_view(
     tab: WorldTab,
     state: &WorldState,
+    catalog: &CatalogState,
     view_state: &WorldViewState,
     now_sec: u64,
     theme: &WarMonTheme,
@@ -92,15 +94,18 @@ pub fn render_world_view(
     cx: &mut Context<ShellRoot>,
 ) -> AnyElement {
     match tab {
-        WorldTab::World => render_world_sections(state, view_state, now_sec, theme, i18n, cx),
+        WorldTab::World => {
+            render_world_sections(state, catalog, view_state, now_sec, theme, i18n, cx)
+        }
         WorldTab::Arbis => render_arbis_tab(state, view_state, now_sec, theme, cx),
         WorldTab::Dailies => render_dailies_tab(state, now_sec, theme, cx),
-        WorldTab::Baro => render_baro_tab(state, now_sec, theme, i18n),
+        WorldTab::Baro => render_baro_tab(state, catalog, now_sec, theme, i18n),
     }
 }
 
 fn render_world_sections(
     state: &WorldState,
+    catalog: &CatalogState,
     view_state: &WorldViewState,
     now_sec: u64,
     theme: &WarMonTheme,
@@ -144,7 +149,13 @@ fn render_world_sections(
                                 .flex_row()
                                 .items_center()
                                 .gap(px(6.0))
-                                .child(ui_icon(cycle_icon(&c.state), 14.0, col))
+                                .child(game_icon(
+                                    catalog,
+                                    world_cycle_icon_key(&c.label),
+                                    cycle_icon(&c.state),
+                                    20.0,
+                                    col,
+                                ))
                                 .child(
                                     div()
                                         .text_xs()
@@ -373,7 +384,22 @@ fn render_world_sections(
             let t_col = tier_color(&f.tier, theme);
             fissures_panel = fissures_panel.child(
                 table_row_shell(idx, theme)
-                    .child(div().w(px(90.0)).child(status_pill(f.tier.clone(), t_col)))
+                    .child(
+                        div()
+                            .w(px(90.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(game_icon(
+                                catalog,
+                                relic_era_icon_key(&f.tier),
+                                IconName::Sparkles,
+                                18.0,
+                                t_col,
+                            ))
+                            .child(status_pill(f.tier.clone(), t_col)),
+                    )
                     .child(
                         div().flex_1().flex().flex_col().child(
                             div()
@@ -946,6 +972,7 @@ fn render_dailies_tab(
 
 fn render_baro_tab(
     state: &WorldState,
+    catalog: &CatalogState,
     now_sec: u64,
     theme: &WarMonTheme,
     _i18n: &I18n,
@@ -998,10 +1025,24 @@ fn render_baro_tab(
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(it.item_name.clone()),
                         )
-                        .child(status_pill(
-                            format!("{} Ducats", format_int(i64::from(it.ducats))),
-                            theme.semantic.currency_ducats,
-                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(game_icon(
+                                    catalog,
+                                    "ducats",
+                                    IconName::Sparkles,
+                                    14.0,
+                                    theme.semantic.currency_ducats,
+                                ))
+                                .child(status_pill(
+                                    format!("{} Ducats", format_int(i64::from(it.ducats))),
+                                    theme.semantic.currency_ducats,
+                                )),
+                        )
                         .child(
                             div()
                                 .w(px(110.0))

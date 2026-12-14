@@ -22,8 +22,9 @@ use warmon_domain::{
     match_trade_to_orders, offline_world_state, reconcile_in_flight_intents,
 };
 use warmon_network::{
-    CatalogSyncClient, Clock, ICON_CACHE_MAX_BYTES, IconFetcher, NetworkHealth, SystemClock,
-    WarframeApiClient, WorldStateClient, parse_wiki_baro_trades,
+    CatalogSyncClient, Clock, ICON_CACHE_MAX_BYTES, IconFetcher, NetworkHealth,
+    OFFICIAL_WARFRAME_UI_ICONS, SystemClock, WarframeApiClient, WorldStateClient,
+    parse_wiki_baro_trades,
 };
 use warmon_platform::ipc::{IpcCommand, IpcServerGuard, SingleInstanceAcquisition};
 use warmon_platform::{GameAuthToken, GameMemoryReader, GameProcessTracker, MemoryReadError};
@@ -370,6 +371,21 @@ impl AppHandle {
             pt_runs: user_db.load_pt_runs()?,
         });
 
+        let ui_icons_dir = paths.icon_cache_dir().join("ui");
+        let mut initial_ui_icons = HashMap::new();
+        for &(stem, _) in OFFICIAL_WARFRAME_UI_ICONS {
+            for ext in ["png", "webp", "jpg", "gif"] {
+                let candidate = ui_icons_dir.join(format!("{stem}.{ext}"));
+                if candidate.exists() {
+                    initial_ui_icons.insert(stem.to_owned(), candidate);
+                    break;
+                }
+            }
+        }
+        let initial_textured_count = catalog_items
+            .iter()
+            .filter(|i| i.texture_path.as_deref().is_some_and(|s| !s.is_empty()))
+            .count();
         let initial_catalog_index = CatalogState::build_index(&catalog_items);
         let initial_catalog = Arc::new(CatalogState {
             item_count: catalog_items.len(),
@@ -380,6 +396,7 @@ impl AppHandle {
             items: catalog_items,
             items_by_path: initial_catalog_index,
             icon_paths: HashMap::new(),
+            ui_icons: initial_ui_icons,
             relics: catalog_relics,
             recipes: catalog_recipes,
             saved_wiki_searches,
@@ -468,7 +485,8 @@ impl AppHandle {
         let wf_api_client = WarframeApiClient::with_defaults().ok();
         let process_tracker: Arc<dyn GameProcessTracker> = default_process_tracker();
         let memory_reader: Arc<dyn GameMemoryReader> = default_memory_reader();
-        let needs_live_catalog_hydration = cat_tx.borrow().item_count < 100;
+        let needs_live_catalog_hydration =
+            cat_tx.borrow().item_count < 100 || initial_textured_count < 500;
 
         if enable_live_loops {
             let cmd_tx_boot = cmd_tx.clone();
@@ -479,6 +497,38 @@ impl AppHandle {
                     let _ = cmd_tx_boot.send(AppCommand::RefreshCatalog);
                 }
             });
+
+            // Hydrate official Warframe UI icons (currencies, relics, HUD nav, polarities, planets)
+            // into `<data_dir>/cache/icons/ui/` once and publish local disk paths to `CatalogState`.
+            if let Some(ref fetcher) = icon_fetcher {
+                let fetcher = fetcher.clone();
+                let cat_tx_ui = cat_tx.clone();
+                let dir = ui_icons_dir.clone();
+                runtime.spawn(async move {
+                    let mut set = tokio::task::JoinSet::new();
+                    for &(stem, url) in OFFICIAL_WARFRAME_UI_ICONS {
+                        let f = fetcher.clone();
+                        let d = dir.clone();
+                        set.spawn(async move {
+                            let path = f.fetch_direct_url_cached(&d, stem, url).await;
+                            (stem.to_owned(), path)
+                        });
+                    }
+                    let mut fetched = Vec::new();
+                    while let Some(joined) = set.join_next().await {
+                        if let Ok((stem, Some(path))) = joined {
+                            fetched.push((stem, path));
+                        }
+                    }
+                    if !fetched.is_empty() {
+                        let mut next_cat = (**cat_tx_ui.borrow()).clone();
+                        for (stem, path) in fetched {
+                            next_cat.ui_icons.insert(stem, path);
+                        }
+                        let _ = cat_tx_ui.send(Arc::new(next_cat));
+                    }
+                });
+            }
 
             // Background process-presence & periodic inventory sync ticker (every 5s).
             let cmd_tx_tick = cmd_tx.clone();

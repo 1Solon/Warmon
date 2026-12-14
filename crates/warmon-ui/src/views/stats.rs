@@ -8,8 +8,8 @@ use warmon_app::{CatalogState, InventoryState, MarketState, RunsState};
 use warmon_domain::effective_daily_trades;
 
 use crate::components::{
-    empty_state, format_compact, format_int, item_artwork, kpi_card, progress_bar, section_panel,
-    status_pill, table_row_shell,
+    empty_state, format_compact, format_int, game_icon, item_artwork, kpi_card, kpi_card_with_icon,
+    progress_bar, section_panel, status_pill, table_row_shell,
 };
 use crate::router::StatsTab;
 use crate::theme::WarMonTheme;
@@ -37,8 +37,14 @@ pub fn render_stats_view(
                 .flex_row()
                 .flex_wrap()
                 .gap(px(10.0))
-                .child(kpi_card(
-                    IconName::Coins,
+                .child(kpi_card_with_icon(
+                    game_icon(
+                        catalog,
+                        "platinum",
+                        IconName::Coins,
+                        18.0,
+                        theme.semantic.currency_plat,
+                    ),
                     "PLATINUM",
                     format!("{}p", format_int(inv.currencies.platinum)),
                     format!(
@@ -49,8 +55,14 @@ pub fn render_stats_view(
                     theme.semantic.currency_plat,
                     theme,
                 ))
-                .child(kpi_card(
-                    IconName::Coins,
+                .child(kpi_card_with_icon(
+                    game_icon(
+                        catalog,
+                        "credits",
+                        IconName::Coins,
+                        18.0,
+                        theme.semantic.currency_credits,
+                    ),
                     "CREDITS",
                     format_compact(inv.currencies.regular_credits),
                     format!("{} Endo", format_compact(inv.currencies.endo)),
@@ -65,8 +77,14 @@ pub fn render_stats_view(
                     theme.palette.accent,
                     theme,
                 ))
-                .child(kpi_card(
-                    IconName::Flame,
+                .child(kpi_card_with_icon(
+                    game_icon(
+                        catalog,
+                        "vitus",
+                        IconName::Flame,
+                        18.0,
+                        theme.semantic.currency_vitus,
+                    ),
                     "VITUS ESSENCE",
                     format_int(inv.currencies.vitus_essence),
                     format!("{} daily snapshots", market.daily_wealth.len()),

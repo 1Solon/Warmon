@@ -2,17 +2,18 @@
 
 use gpui::{AnyElement, FontWeight, IntoElement, ParentElement, Styled, div, px};
 use gpui_kit::assets::IconName;
-use warmon_app::{ConfigState, RunsState};
+use warmon_app::{CatalogState, ConfigState, RunsState};
 
 use crate::components::{
-    empty_state, format_compact, format_int, kpi_card, page_header, section_panel, status_pill,
-    table_row_shell,
+    empty_state, format_compact, format_int, game_icon, kpi_card_with_icon, page_header_with_icon,
+    section_panel, status_pill, table_row_shell,
 };
 use crate::i18n::{I18n, MsgKey};
 use crate::theme::WarMonTheme;
 
 pub fn render_missions_view(
     runs: &RunsState,
+    catalog: &CatalogState,
     cfg: &ConfigState,
     theme: &WarMonTheme,
     i18n: &I18n,
@@ -28,8 +29,14 @@ pub fn render_missions_view(
     let total_credits: i64 = runs.mission_runs.iter().map(|r| r.credits_gained).sum();
     let total_endo: i64 = runs.mission_runs.iter().map(|r| r.endo_gained).sum();
 
-    let header = page_header(
-        IconName::Crosshair,
+    let header = page_header_with_icon(
+        game_icon(
+            catalog,
+            "nav_missions",
+            IconName::Crosshair,
+            22.0,
+            theme.palette.primary,
+        ),
         "Missions",
         "Zero-extra-HTTP post-EOM reward diffs and mission farming totals",
         Some(status_pill(mode_label, theme.palette.accent)),
@@ -41,24 +48,42 @@ pub fn render_missions_view(
         .flex_row()
         .flex_wrap()
         .gap(px(10.0))
-        .child(kpi_card(
-            IconName::Crosshair,
+        .child(kpi_card_with_icon(
+            game_icon(
+                catalog,
+                "nav_missions",
+                IconName::Crosshair,
+                18.0,
+                theme.palette.primary,
+            ),
             "RECORDED MISSIONS",
             runs.mission_runs.len().to_string(),
             "Non-hub completed runs",
             theme.palette.primary,
             theme,
         ))
-        .child(kpi_card(
-            IconName::Coins,
+        .child(kpi_card_with_icon(
+            game_icon(
+                catalog,
+                "credits",
+                IconName::Coins,
+                18.0,
+                theme.semantic.currency_credits,
+            ),
             "CREDITS EARNED",
             format_compact(total_credits),
             format!("{} exact", format_int(total_credits)),
             theme.semantic.currency_credits,
             theme,
         ))
-        .child(kpi_card(
-            IconName::Zap,
+        .child(kpi_card_with_icon(
+            game_icon(
+                catalog,
+                "endo",
+                IconName::Zap,
+                18.0,
+                theme.semantic.currency_endo,
+            ),
             "ENDO EARNED",
             format_compact(total_endo),
             format!("{} exact", format_int(total_endo)),

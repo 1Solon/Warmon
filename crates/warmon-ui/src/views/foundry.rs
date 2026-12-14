@@ -12,8 +12,9 @@ use warmon_app::{CatalogState, ConfigState, InventoryState};
 use warmon_domain::{FoundryStatus, evaluate_foundry_buildability};
 
 use crate::components::{
-    InspectorTarget, empty_state, format_countdown, format_duration_sec, format_int, item_artwork,
-    kpi_card, page_header, section_panel, status_pill, table_row_shell, ui_icon,
+    InspectorTarget, empty_state, format_countdown, format_duration_sec, format_int, game_icon,
+    item_artwork, kpi_card, page_header_with_icon, section_panel, status_pill, table_row_shell,
+    ui_icon,
 };
 use crate::i18n::{I18n, MsgKey};
 use crate::shell::ShellRoot;
@@ -88,8 +89,14 @@ pub fn render_foundry_view(
             .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
     });
 
-    let header = page_header(
-        IconName::Hammer,
+    let header = page_header_with_icon(
+        game_icon(
+            catalog,
+            "nav_foundry",
+            IconName::Hammer,
+            22.0,
+            theme.palette.primary,
+        ),
         "Foundry",
         "Track active crafting timers, depth-4 component chains, and blueprint ingredients",
         None,

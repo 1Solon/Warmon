@@ -14,8 +14,8 @@ use warmon_domain::{
 };
 
 use crate::components::{
-    InspectorTarget, category_accent, empty_state, format_compact, format_int, item_artwork,
-    kpi_card, section_panel, status_pill, table_row_shell, ui_icon,
+    InspectorTarget, category_accent, empty_state, format_compact, format_int, game_icon,
+    item_artwork, kpi_card_with_icon, section_panel, status_pill, table_row_shell, ui_icon,
 };
 use crate::i18n::{I18n, MsgKey};
 use crate::shell::ShellRoot;
@@ -116,22 +116,34 @@ pub fn render_inventory_view(
     i18n: &I18n,
     cx: &mut Context<ShellRoot>,
 ) -> (AnyElement, Vec<String>) {
-    // 1. Portfolio Currency KPI Strip
+    // 1. Portfolio Currency KPI Strip (official Warframe currency icons)
     let kpi_strip = div()
         .flex()
         .flex_row()
         .flex_wrap()
         .gap(px(10.0))
-        .child(kpi_card(
-            IconName::Coins,
+        .child(kpi_card_with_icon(
+            game_icon(
+                catalog,
+                "platinum",
+                IconName::Coins,
+                18.0,
+                theme.semantic.currency_plat,
+            ),
             "PLATINUM",
             format!("{}p", format_int(inv.currencies.platinum)),
             "Trade currency balance",
             theme.semantic.currency_plat,
             theme,
         ))
-        .child(kpi_card(
-            IconName::Sparkles,
+        .child(kpi_card_with_icon(
+            game_icon(
+                catalog,
+                "ducats",
+                IconName::Sparkles,
+                18.0,
+                theme.semantic.currency_ducats,
+            ),
             "DUCATS",
             format_int(inv.currencies.ducats),
             format!(
@@ -141,16 +153,28 @@ pub fn render_inventory_view(
             theme.semantic.currency_ducats,
             theme,
         ))
-        .child(kpi_card(
-            IconName::Coins,
+        .child(kpi_card_with_icon(
+            game_icon(
+                catalog,
+                "credits",
+                IconName::Coins,
+                18.0,
+                theme.semantic.currency_credits,
+            ),
             "CREDITS",
             format_compact(inv.currencies.regular_credits),
             format!("{} exact", format_int(inv.currencies.regular_credits)),
             theme.semantic.currency_credits,
             theme,
         ))
-        .child(kpi_card(
-            IconName::Zap,
+        .child(kpi_card_with_icon(
+            game_icon(
+                catalog,
+                "endo",
+                IconName::Zap,
+                18.0,
+                theme.semantic.currency_endo,
+            ),
             "ENDO",
             format_compact(inv.currencies.endo),
             format!("{} holdings tracked", format_int(inv.holdings.len() as i64)),

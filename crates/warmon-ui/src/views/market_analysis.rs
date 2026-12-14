@@ -8,11 +8,12 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, px,
 };
 use gpui_kit::assets::IconName;
-use warmon_app::{InventoryState, MarketState};
+use warmon_app::{CatalogState, InventoryState, MarketState};
 use warmon_domain::compute_fifo_pnl;
 
 use crate::components::{
-    empty_state, format_int, kpi_card, page_header, section_panel, status_pill, table_row_shell,
+    empty_state, format_int, game_icon, kpi_card, kpi_card_with_icon, page_header_with_icon,
+    section_panel, status_pill, table_row_shell,
 };
 use crate::shell::ShellRoot;
 use crate::theme::WarMonTheme;
@@ -42,6 +43,7 @@ pub fn estimate_worth_today(inv: &InventoryState) -> WorthTodayDualLens {
 pub fn render_market_analysis_view(
     market: &MarketState,
     inv: &InventoryState,
+    catalog: &CatalogState,
     active_range: &'static str,
     theme: &WarMonTheme,
     cx: &mut Context<ShellRoot>,
@@ -89,8 +91,14 @@ pub fn render_market_analysis_view(
         );
     }
 
-    let header = page_header(
-        IconName::TrendingUp,
+    let header = page_header_with_icon(
+        game_icon(
+            catalog,
+            "nav_market_analysis",
+            IconName::TrendingUp,
+            22.0,
+            theme.palette.primary,
+        ),
         "Market Analysis",
         "FIFO matched flip profit, farmed trade revenue, dual-lens valuation, and full trade ledger",
         Some(presets.into_any_element()),
@@ -118,8 +126,14 @@ pub fn render_market_analysis_view(
             },
             theme,
         ))
-        .child(kpi_card(
-            IconName::Coins,
+        .child(kpi_card_with_icon(
+            game_icon(
+                catalog,
+                "platinum",
+                IconName::Coins,
+                18.0,
+                theme.semantic.currency_plat,
+            ),
             "FARMED REVENUE",
             format!("{:.0}p", pnl.unmatched_farmed_revenue_plat),
             format!("{} farmed items sold", pnl.unmatched_farmed_qty),

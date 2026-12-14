@@ -99,6 +99,7 @@ pub struct CatalogState {
     pub items: Vec<CatalogItem>,
     pub items_by_path: HashMap<String, CatalogItem>,
     pub icon_paths: HashMap<String, PathBuf>,
+    pub ui_icons: HashMap<String, PathBuf>,
     pub relics: Vec<CatalogRelic>,
     pub recipes: Vec<CatalogRecipe>,
     pub saved_wiki_searches: Vec<String>,
@@ -145,6 +146,11 @@ impl CatalogState {
                 .strip_prefix("/Lotus/StoreItems/")
                 .and_then(|s| self.icon_paths.get(&format!("/Lotus/{s}")))
         })
+    }
+
+    /// Look up a cached official Warframe UI icon (`platinum`, `ducats`, `nav_foundry`, `pol_madurai`, etc.).
+    pub fn ui_icon_for(&self, key: &str) -> Option<&PathBuf> {
+        self.ui_icons.get(key)
     }
 }
 

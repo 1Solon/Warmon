@@ -15,8 +15,8 @@ use warmon_app::{AppCommand, AppEvent, AppHandle, WikiSearchMode, WikiSearchResu
 use warmon_domain::{AppConfig, InventorySource};
 
 use crate::components::{
-    InspectorTarget, format_compact, format_int, page_header, render_inspector_body, status_pill,
-    ui_icon,
+    InspectorTarget, format_compact, format_int, game_icon, page_header, page_header_with_icon,
+    render_inspector_body, status_pill, ui_icon,
 };
 use crate::i18n::{I18n, MsgKey};
 use crate::router::{
@@ -42,6 +42,7 @@ pub struct ShellRoot {
     last_toast: Option<String>,
     pub view_states: ViewStates,
     requested_icons: HashSet<String>,
+    last_catalog_count: usize,
     inv_search: Entity<InputState>,
     foundry_search: Entity<InputState>,
     mastery_search: Entity<InputState>,
@@ -208,6 +209,7 @@ impl ShellRoot {
             last_toast: None,
             view_states: ViewStates::default(),
             requested_icons: HashSet::new(),
+            last_catalog_count: 0,
             inv_search,
             foundry_search,
             mastery_search,
@@ -476,7 +478,13 @@ impl ShellRoot {
                         .py(px(3.0))
                         .rounded(px(6.0))
                         .bg(theme.palette.elevated.to_gpui_rgb())
-                        .child(ui_icon(IconName::Coins, 12.0, theme.semantic.currency_plat))
+                        .child(game_icon(
+                            &cat,
+                            "platinum",
+                            IconName::Coins,
+                            15.0,
+                            theme.semantic.currency_plat,
+                        ))
                         .child(
                             div()
                                 .text_xs()
@@ -495,9 +503,11 @@ impl ShellRoot {
                         .py(px(3.0))
                         .rounded(px(6.0))
                         .bg(theme.palette.elevated.to_gpui_rgb())
-                        .child(ui_icon(
+                        .child(game_icon(
+                            &cat,
+                            "ducats",
                             IconName::Sparkles,
-                            12.0,
+                            15.0,
                             theme.semantic.currency_ducats,
                         ))
                         .child(
@@ -518,6 +528,13 @@ impl ShellRoot {
                         .py(px(3.0))
                         .rounded(px(6.0))
                         .bg(theme.palette.elevated.to_gpui_rgb())
+                        .child(game_icon(
+                            &cat,
+                            "credits",
+                            IconName::Coins,
+                            15.0,
+                            theme.semantic.currency_credits,
+                        ))
                         .child(
                             div()
                                 .text_xs()
@@ -787,6 +804,7 @@ impl ShellRoot {
     fn render_sidebar(&self, theme: &WarMonTheme, cx: &mut Context<Self>) -> AnyElement {
         let store = cx.global::<UiStore>();
         let cfg = store.config.read(cx).snapshot().clone();
+        let cat = store.catalog.read(cx).snapshot().clone();
         let active_id = self.history.current().sidebar_id();
         let hidden = &cfg.workspaces.active().hidden_routes;
 
@@ -839,7 +857,6 @@ impl ShellRoot {
                 };
                 let is_active = active_id == Some(id);
                 let label = sidebar_label(&self.i18n, id);
-                let icon = sidebar_icon(id);
 
                 let mut item_el = div()
                     .id(format!("nav-{id}"))
@@ -872,9 +889,10 @@ impl ShellRoot {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.navigate(route.clone(), cx);
                     }))
-                    .child(ui_icon(
-                        icon,
-                        15.0,
+                    .child(sidebar_icon_el(
+                        &cat,
+                        id,
+                        17.0,
                         if is_active {
                             theme.palette.primary
                         } else {
@@ -1073,6 +1091,11 @@ impl ShellRoot {
         let runs_state = store.runs.read(cx).snapshot().clone();
         let now_sec = store.clock.read(cx).now_epoch_sec();
 
+        if catalog_state.item_count != self.last_catalog_count {
+            self.last_catalog_count = catalog_state.item_count;
+            self.requested_icons.clear();
+        }
+
         match self.history.current().clone() {
             Route::Setup => {
                 let finish_cfg = cfg_state.config.clone();
@@ -1204,8 +1227,8 @@ impl ShellRoot {
                     .flex()
                     .flex_col()
                     .gap(px(14.0))
-                    .child(page_header(
-                        IconName::Globe,
+                    .child(page_header_with_icon(
+                        sidebar_icon_el(&catalog_state, "world", 22.0, theme.palette.primary),
                         "World State & Timers",
                         "Live planetary cycles, Void Fissures, Arbitration schedule, Dailies, and Baro Ki'Teer",
                         Some(refresh_btn),
@@ -1215,6 +1238,7 @@ impl ShellRoot {
                     .child(world::render_world_view(
                         tab,
                         &world_state,
+                        &catalog_state,
                         &self.view_states.world,
                         now_sec,
                         theme,
@@ -1373,8 +1397,8 @@ impl ShellRoot {
                     .flex()
                     .flex_col()
                     .gap(px(14.0))
-                    .child(page_header(
-                        IconName::Package,
+                    .child(page_header_with_icon(
+                        sidebar_icon_el(&catalog_state, "inventory", 22.0, theme.palette.primary),
                         "Inventory",
                         "Browse synced holdings, Safe-to-Sell quantities, Ducat values, and crafting usage",
                         None,
@@ -1414,11 +1438,17 @@ impl ShellRoot {
                 )
             }
             Route::Syndicates => (
-                syndicates::render_syndicates_view(&inv_state, theme),
+                syndicates::render_syndicates_view(&inv_state, &catalog_state, theme),
                 Vec::new(),
             ),
             Route::Missions => (
-                missions::render_missions_view(&runs_state, &cfg_state, theme, &self.i18n),
+                missions::render_missions_view(
+                    &runs_state,
+                    &catalog_state,
+                    &cfg_state,
+                    theme,
+                    &self.i18n,
+                ),
                 Vec::new(),
             ),
             Route::Relics => {
@@ -1487,8 +1517,8 @@ impl ShellRoot {
                     .flex()
                     .flex_col()
                     .gap(px(14.0))
-                    .child(page_header(
-                        IconName::Store,
+                    .child(page_header_with_icon(
+                        sidebar_icon_el(&catalog_state, "market", 22.0, theme.palette.primary),
                         "Warframe.Market",
                         "Browse tradables, manage inventory-backed orders, and monitor market alerts",
                         None,
@@ -1503,6 +1533,7 @@ impl ShellRoot {
                 market_analysis::render_market_analysis_view(
                     &mkt_state,
                     &inv_state,
+                    &catalog_state,
                     self.view_states.market_analysis_range,
                     theme,
                     cx,
@@ -1532,8 +1563,8 @@ impl ShellRoot {
                     .flex()
                     .flex_col()
                     .gap(px(14.0))
-                    .child(page_header(
-                        IconName::ChartColumn,
+                    .child(page_header_with_icon(
+                        sidebar_icon_el(&catalog_state, "stats", 22.0, theme.palette.primary),
                         "Stats & Wealth History",
                         "Gap-honest daily wealth tracking, anti-double-count trades, and active loadout showcase",
                         None,
@@ -1581,8 +1612,8 @@ impl ShellRoot {
                     .flex()
                     .flex_col()
                     .gap(px(14.0))
-                    .child(page_header(
-                        IconName::Activity,
+                    .child(page_header_with_icon(
+                        sidebar_icon_el(&catalog_state, "run_analysis", 22.0, theme.palette.primary),
                         "Run Analysis",
                         "Host-only Arbitration Vitus Luck analytics and Profit-Taker 4-phase splits",
                         None,
@@ -1592,6 +1623,7 @@ impl ShellRoot {
                     .child(run_analysis::render_run_analysis_view(
                         tab,
                         &runs_state,
+                        &catalog_state,
                         theme,
                     ))
                     .into_any_element();
@@ -1601,6 +1633,7 @@ impl ShellRoot {
     }
 
     fn render_command_palette(&self, theme: &WarMonTheme, cx: &mut Context<Self>) -> AnyElement {
+        let cat = cx.global::<UiStore>().catalog.read(cx).snapshot().clone();
         let q = self.palette_query.trim().to_ascii_lowercase();
         let all_routes = [
             ("dashboard", "Command Center / Dashboard"),
@@ -1643,7 +1676,7 @@ impl ShellRoot {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.navigate(route.clone(), cx);
                     }))
-                    .child(ui_icon(sidebar_icon(id), 14.0, theme.palette.primary))
+                    .child(sidebar_icon_el(&cat, id, 16.0, theme.palette.primary))
                     .child(div().text_xs().font_weight(FontWeight::MEDIUM).child(name)),
             );
         }
@@ -1971,6 +2004,33 @@ impl Render for ShellRoot {
 
         root
     }
+}
+
+fn sidebar_icon_el(
+    catalog: &warmon_app::CatalogState,
+    id: &str,
+    size_px: f32,
+    fallback_color: crate::theme::HexColor,
+) -> AnyElement {
+    let game_key = match id {
+        "inventory" => Some("nav_inventory"),
+        "foundry" => Some("nav_foundry"),
+        "mastery" => Some("nav_mastery"),
+        "relics" => Some("nav_relics"),
+        "rivens" => Some("nav_rivens"),
+        "market" => Some("nav_market"),
+        "market_analysis" => Some("nav_market_analysis"),
+        "world" => Some("nav_world"),
+        "syndicates" => Some("nav_syndicates"),
+        "missions" => Some("nav_missions"),
+        "run_analysis" => Some("nav_run_analysis"),
+        "stats" => Some("nav_stats"),
+        _ => None,
+    };
+    if let Some(k) = game_key {
+        return game_icon(catalog, k, sidebar_icon(id), size_px, fallback_color);
+    }
+    ui_icon(sidebar_icon(id), size_px, fallback_color)
 }
 
 fn sidebar_icon(id: &str) -> IconName {

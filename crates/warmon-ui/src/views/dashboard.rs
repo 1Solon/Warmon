@@ -8,8 +8,9 @@ use warmon_app::{CatalogState, ConfigState, InventoryState, MarketState, RunsSta
 use warmon_domain::{InventorySource, compute_pt_sum_of_best};
 
 use crate::components::{
-    empty_state, format_compact, format_countdown, format_int, item_artwork, kpi_card, page_header,
-    progress_bar, section_panel, status_pill, ui_icon,
+    empty_state, format_compact, format_countdown, format_int, game_icon, item_artwork,
+    kpi_card_with_icon, page_header, progress_bar, relic_era_icon_key, section_panel, status_pill,
+    ui_icon, world_cycle_icon_key,
 };
 use crate::platform_window::detect_presentation_tier;
 use crate::theme::{HexColor, WarMonTheme};
@@ -122,14 +123,20 @@ pub fn render_dashboard_view(
         theme,
     );
 
-    // Top KPI Strip (4 responsive cards).
+    // Top KPI Strip (4 responsive cards with official Warframe game icons).
     let kpis = div()
         .flex()
         .flex_row()
         .flex_wrap()
         .gap(px(12.0))
-        .child(kpi_card(
-            IconName::Coins,
+        .child(kpi_card_with_icon(
+            game_icon(
+                catalog,
+                "platinum",
+                IconName::Coins,
+                18.0,
+                theme.semantic.currency_plat,
+            ),
             "PLATINUM",
             if has_inventory {
                 format!("{}p", format_int(inv.currencies.platinum))
@@ -148,8 +155,14 @@ pub fn render_dashboard_view(
             theme.semantic.currency_plat,
             theme,
         ))
-        .child(kpi_card(
-            IconName::Package,
+        .child(kpi_card_with_icon(
+            game_icon(
+                catalog,
+                "nav_inventory",
+                IconName::Package,
+                18.0,
+                theme.palette.primary,
+            ),
             "INVENTORY",
             if has_inventory {
                 format_int(inv.holdings.len() as i64)
@@ -168,8 +181,14 @@ pub fn render_dashboard_view(
             theme.palette.primary,
             theme,
         ))
-        .child(kpi_card(
-            IconName::Award,
+        .child(kpi_card_with_icon(
+            game_icon(
+                catalog,
+                "nav_mastery",
+                IconName::Award,
+                18.0,
+                theme.semantic.badge_mastered,
+            ),
             "MASTERY RANK",
             if has_inventory {
                 format!("MR {est_mr}")
@@ -188,8 +207,14 @@ pub fn render_dashboard_view(
             theme.semantic.badge_mastered,
             theme,
         ))
-        .child(kpi_card(
-            IconName::Flame,
+        .child(kpi_card_with_icon(
+            game_icon(
+                catalog,
+                "relic_axi",
+                IconName::Flame,
+                18.0,
+                theme.palette.success,
+            ),
             "LIVE OPERATIONS",
             format!("{} Fissures", world.snapshot.fissures.len()),
             format!(
@@ -231,10 +256,24 @@ pub fn render_dashboard_view(
                         .items_center()
                         .child(
                             div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.palette.muted.to_gpui_rgb())
-                                .child(cyc.label.clone()),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(game_icon(
+                                    catalog,
+                                    world_cycle_icon_key(&cyc.label),
+                                    IconName::Globe,
+                                    18.0,
+                                    st_color,
+                                ))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.palette.muted.to_gpui_rgb())
+                                        .child(cyc.label.clone()),
+                                ),
                         )
                         .child(status_pill(cyc.state.clone(), st_color)),
                 )
@@ -302,6 +341,13 @@ pub fn render_dashboard_view(
                             .flex_row()
                             .items_center()
                             .gap(px(8.0))
+                            .child(game_icon(
+                                catalog,
+                                relic_era_icon_key(&f.tier),
+                                IconName::Sparkles,
+                                20.0,
+                                t_col,
+                            ))
                             .child(status_pill(f.tier.clone(), t_col))
                             .child(
                                 div()

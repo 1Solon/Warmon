@@ -22,6 +22,65 @@ pub fn ui_icon(name: IconName, size_px: f32, color: HexColor) -> AnyElement {
         .into_any_element()
 }
 
+/// Render an official cached Warframe game icon (`platinum`, `ducats`, `nav_foundry`, `relic_axi`,
+/// `pol_madurai`, `world_cetus`, etc.) with automatic crisp Lucide fallback while hydrating.
+pub fn game_icon(
+    catalog: &CatalogState,
+    key: &str,
+    fallback: IconName,
+    size_px: f32,
+    fallback_color: HexColor,
+) -> AnyElement {
+    if let Some(path) = catalog.ui_icon_for(key) {
+        return img(path.clone())
+            .flex_shrink_0()
+            .size(px(size_px))
+            .object_fit(ObjectFit::Contain)
+            .into_any_element();
+    }
+    ui_icon(fallback, size_px, fallback_color)
+}
+
+/// Map a Warframe relic era (`"Lith"`, `"Meso"`, `"Neo"`, `"Axi"`, `"Requiem"`) to its UI icon key.
+pub fn relic_era_icon_key(era: &str) -> &'static str {
+    match era.to_ascii_lowercase().as_str() {
+        "lith" => "relic_lith",
+        "meso" => "relic_meso",
+        "neo" => "relic_neo",
+        "requiem" => "relic_requiem",
+        _ => "relic_axi",
+    }
+}
+
+/// Map a Warframe planetary cycle label to its official world icon key.
+pub fn world_cycle_icon_key(label: &str) -> &'static str {
+    let low = label.to_ascii_lowercase();
+    if low.contains("cetus") || low.contains("eidolon") {
+        "world_cetus"
+    } else if low.contains("vallis") || low.contains("orb") {
+        "world_vallis"
+    } else if low.contains("cambion") || low.contains("deimos") {
+        "world_cambion"
+    } else if low.contains("duviri") {
+        "world_duviri"
+    } else {
+        "world_earth"
+    }
+}
+
+/// Map a Warframe polarity tag (`AP_ATTACK`, `madurai`, etc.) to its official polarity icon key.
+pub fn polarity_icon_key(raw: &str) -> Option<&'static str> {
+    match raw.to_ascii_lowercase().as_str() {
+        "ap_attack" | "madurai" | "v" => Some("pol_madurai"),
+        "ap_defense" | "vazarin" | "d" => Some("pol_vazarin"),
+        "ap_tactic" | "naramon" | "-" => Some("pol_naramon"),
+        "ap_power" | "zenurik" | "=" => Some("pol_zenurik"),
+        "ap_ward" | "unairu" => Some("pol_unairu"),
+        "ap_umbra" | "umbra" => Some("pol_umbra"),
+        _ => None,
+    }
+}
+
 /// Format an integer with thousands commas (`1245800` -> `"1,245,800"`).
 pub fn format_int(n: i64) -> String {
     let neg = n < 0;
@@ -197,9 +256,9 @@ pub fn item_artwork(
         .into_any_element()
 }
 
-/// WFHelper-style view header with icon tile, title, subtitle, and optional right action slot.
-pub fn page_header(
-    icon: IconName,
+/// WFHelper-style view header with official Warframe game icon (or Lucide fallback).
+pub fn page_header_with_icon(
+    icon_el: AnyElement,
     title: impl Into<String>,
     subtitle: impl Into<String>,
     right_slot: Option<AnyElement>,
@@ -226,12 +285,12 @@ pub fn page_header(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(36.0))
+                        .size(px(38.0))
                         .rounded(px(8.0))
                         .bg(theme.palette.primary.with_alpha(0.14))
                         .border_1()
                         .border_color(theme.palette.primary.with_alpha(0.32))
-                        .child(ui_icon(icon, 18.0, theme.palette.primary)),
+                        .child(icon_el),
                 )
                 .child(
                     div()
@@ -259,9 +318,26 @@ pub fn page_header(
     header
 }
 
-/// High-contrast KPI metric tile with accent icon, bold tabular number, and muted sub-label.
-pub fn kpi_card(
+/// WFHelper-style view header with icon tile, title, subtitle, and optional right action slot.
+pub fn page_header(
     icon: IconName,
+    title: impl Into<String>,
+    subtitle: impl Into<String>,
+    right_slot: Option<AnyElement>,
+    theme: &WarMonTheme,
+) -> Div {
+    page_header_with_icon(
+        ui_icon(icon, 18.0, theme.palette.primary),
+        title,
+        subtitle,
+        right_slot,
+        theme,
+    )
+}
+
+/// High-contrast KPI metric tile accepting a custom Warframe game icon element.
+pub fn kpi_card_with_icon(
+    icon_el: AnyElement,
     label: impl Into<String>,
     value: impl Into<String>,
     sub: impl Into<String>,
@@ -297,10 +373,10 @@ pub fn kpi_card(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(26.0))
+                        .size(px(28.0))
                         .rounded(px(6.0))
                         .bg(accent.with_alpha(0.14))
-                        .child(ui_icon(icon, 14.0, accent)),
+                        .child(icon_el),
                 ),
         )
         .child(
@@ -316,6 +392,25 @@ pub fn kpi_card(
                 .text_color(theme.palette.muted.to_gpui_rgb())
                 .child(sub.into()),
         )
+}
+
+/// High-contrast KPI metric tile with accent icon, bold tabular number, and muted sub-label.
+pub fn kpi_card(
+    icon: IconName,
+    label: impl Into<String>,
+    value: impl Into<String>,
+    sub: impl Into<String>,
+    accent: HexColor,
+    theme: &WarMonTheme,
+) -> Div {
+    kpi_card_with_icon(
+        ui_icon(icon, 14.0, accent),
+        label,
+        value,
+        sub,
+        accent,
+        theme,
+    )
 }
 
 /// Styled section panel with crisp header bar, icon, title, and optional right-hand badge/control.
@@ -726,10 +821,24 @@ pub fn render_inspector_body(
                 .gap(px(10.0))
                 .child(
                     div()
-                        .text_base()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme.palette.foreground.to_gpui_rgb())
-                        .child(relic.name_en.clone()),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(game_icon(
+                            catalog,
+                            relic_era_icon_key(&relic.tier),
+                            IconName::Sparkles,
+                            40.0,
+                            theme.palette.primary,
+                        ))
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme.palette.foreground.to_gpui_rgb())
+                                .child(relic.name_en.clone()),
+                        ),
                 )
                 .child(
                     div()

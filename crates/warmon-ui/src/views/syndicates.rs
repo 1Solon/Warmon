@@ -5,11 +5,12 @@ use std::collections::BTreeSet;
 
 use gpui::{AnyElement, FontWeight, IntoElement, ParentElement, Styled, div, px};
 use gpui_kit::assets::IconName;
-use warmon_app::InventoryState;
+use warmon_app::{CatalogState, InventoryState};
 use warmon_domain::{SyndicateGoalInput, daily_syndicate_cap, plan_syndicate_goals};
 
 use crate::components::{
-    format_int, kpi_card, page_header, progress_bar, section_panel, status_pill,
+    format_int, game_icon, kpi_card, kpi_card_with_icon, page_header_with_icon, progress_bar,
+    section_panel, status_pill,
 };
 use crate::theme::WarMonTheme;
 
@@ -109,7 +110,11 @@ fn render_syndicate_card(label: &str, rank: i32, standing: i64, theme: &WarMonTh
         .into_any_element()
 }
 
-pub fn render_syndicates_view(inv: &InventoryState, theme: &WarMonTheme) -> AnyElement {
+pub fn render_syndicates_view(
+    inv: &InventoryState,
+    catalog: &CatalogState,
+    theme: &WarMonTheme,
+) -> AnyElement {
     let total_xp: i64 = inv.mastery_xp.iter().map(|m| m.xp).sum();
     let est_mr = (((total_xp as f64) / 2_500.0).sqrt().floor() as i32).clamp(1, 34);
     let daily_cap = daily_syndicate_cap(est_mr);
@@ -151,8 +156,14 @@ pub fn render_syndicates_view(inv: &InventoryState, theme: &WarMonTheme) -> AnyE
 
     let plan = plan_syndicate_goals(&goals, est_mr, false);
 
-    let header = page_header(
-        IconName::Shield,
+    let header = page_header_with_icon(
+        game_icon(
+            catalog,
+            "nav_syndicates",
+            IconName::Shield,
+            22.0,
+            theme.palette.primary,
+        ),
         "Syndicates",
         "Relay, Open World, and Hub syndicate standing, rank progress, and Days-to-Goal estimates",
         Some(status_pill(
@@ -167,8 +178,14 @@ pub fn render_syndicates_view(inv: &InventoryState, theme: &WarMonTheme) -> AnyE
         .flex_row()
         .flex_wrap()
         .gap(px(10.0))
-        .child(kpi_card(
-            IconName::Shield,
+        .child(kpi_card_with_icon(
+            game_icon(
+                catalog,
+                "nav_syndicates",
+                IconName::Shield,
+                18.0,
+                theme.palette.primary,
+            ),
             "DAILY STANDING CAP",
             format_int(daily_cap),
             format!("Calculated at MR {est_mr}"),

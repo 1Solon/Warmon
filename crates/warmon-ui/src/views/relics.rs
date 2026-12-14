@@ -13,8 +13,8 @@ use warmon_app::{CatalogState, InventoryState};
 use warmon_domain::{RelicQuality, select_relic_planner_rows};
 
 use crate::components::{
-    InspectorTarget, empty_state, format_int, kpi_card, page_header, section_panel, status_pill,
-    table_row_shell, ui_icon,
+    InspectorTarget, empty_state, format_int, game_icon, kpi_card_with_icon, page_header_with_icon,
+    relic_era_icon_key, section_panel, status_pill, table_row_shell, ui_icon,
 };
 use crate::shell::ShellRoot;
 use crate::theme::{HexColor, WarMonTheme};
@@ -100,8 +100,14 @@ pub fn render_relics_view(
 
     let owned_types = all_rows.iter().filter(|r| r.owned_count > 0).count();
 
-    let header = page_header(
-        IconName::Sparkles,
+    let header = page_header_with_icon(
+        game_icon(
+            catalog,
+            "nav_relics",
+            IconName::Sparkles,
+            22.0,
+            theme.palette.primary,
+        ),
         "Relic Planner & Ducatonator",
         "1–4 player order-statistic Expected Value, refinement simulator, and drop table inspector",
         Some(status_pill(
@@ -119,24 +125,42 @@ pub fn render_relics_view(
         .flex_row()
         .flex_wrap()
         .gap(px(10.0))
-        .child(kpi_card(
-            IconName::Sparkles,
+        .child(kpi_card_with_icon(
+            game_icon(
+                catalog,
+                "relic_axi",
+                IconName::Sparkles,
+                18.0,
+                theme.palette.primary,
+            ),
             "OWNED RELICS",
             format_int(total_owned_relics),
             format!("{owned_types} unique catalog relics"),
             theme.palette.primary,
             theme,
         ))
-        .child(kpi_card(
-            IconName::Layers,
+        .child(kpi_card_with_icon(
+            game_icon(
+                catalog,
+                "relic_neo",
+                IconName::Layers,
+                18.0,
+                theme.palette.accent,
+            ),
             "CATALOG RELICS",
             format_int(catalog.relics.len() as i64),
             "WFCD drop-verified vaulted flags",
             theme.palette.accent,
             theme,
         ))
-        .child(kpi_card(
-            IconName::Coins,
+        .child(kpi_card_with_icon(
+            game_icon(
+                catalog,
+                "ducats",
+                IconName::Coins,
+                18.0,
+                theme.semantic.currency_ducats,
+            ),
             "SIMULATION MODE",
             format!("{:?} ({}p)", view_state.quality, view_state.squad_size),
             "Order-statistic EV calculation",
@@ -414,7 +438,22 @@ pub fn render_relics_view(
 
             table = table.child(
                 row_el
-                    .child(div().w(px(82.0)).child(status_pill(row.era.clone(), e_col)))
+                    .child(
+                        div()
+                            .w(px(96.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(game_icon(
+                                catalog,
+                                relic_era_icon_key(&row.era),
+                                IconName::Sparkles,
+                                22.0,
+                                e_col,
+                            ))
+                            .child(status_pill(row.era.clone(), e_col)),
+                    )
                     .child(
                         div()
                             .flex_1()

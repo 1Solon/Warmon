@@ -19,7 +19,8 @@ pub use catalog_sync::{
     parse_wfcd_relics, parse_wiki_baro_trades, parse_wiki_vendor_weapons, scrub_de_control_chars,
 };
 pub use icon_cache::{
-    FetchedIcon, ICON_CACHE_MAX_BYTES, IconCdnEndpoints, IconFetcher, detect_image_ext,
+    FetchedIcon, ICON_CACHE_MAX_BYTES, IconCdnEndpoints, IconFetcher, OFFICIAL_WARFRAME_UI_ICONS,
+    detect_image_ext,
 };
 pub use warframe_api::{
     InventoryPollFailure, MAX_INVENTORY_HTTP_BYTES, MAX_PROFILE_HTTP_BYTES,

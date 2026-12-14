@@ -25,6 +25,7 @@ pub const WARMON_USER_AGENT: &str = "WarMon/0.1.0 (+https://github.com/warmon-ap
 #[derive(Debug, Clone)]
 pub struct CatalogEndpoints {
     pub de_origin_base: String,
+    pub de_content_base: String,
     pub wfcd_drops_base: String,
     pub wfcd_items_base: String,
     pub browse_wf_base: String,
@@ -36,6 +37,7 @@ impl Default for CatalogEndpoints {
     fn default() -> Self {
         Self {
             de_origin_base: "https://origin.warframe.com/PublicExport".to_owned(),
+            de_content_base: "https://content.warframe.com/PublicExport".to_owned(),
             wfcd_drops_base: "https://drops.warframestat.us/data".to_owned(),
             wfcd_items_base: "https://cdn.jsdelivr.net/npm/@wfcd/items@latest".to_owned(),
             browse_wf_base: "https://browse.wf".to_owned(),
@@ -381,11 +383,11 @@ impl CatalogSyncClient {
         Ok(Some((manifests, next_etag)))
     }
 
-    /// Fetch and scrub a single DE Public Export JSON manifest.
+    /// Fetch and scrub a single DE Public Export JSON manifest from `content.warframe.com`.
     pub async fn fetch_de_manifest_json(&self, manifest_name: &str) -> Result<Value, NetworkError> {
         let url = format!(
             "{}/Manifest/{manifest_name}",
-            self.endpoints.de_origin_base.trim_end_matches('/')
+            self.endpoints.de_content_base.trim_end_matches('/')
         );
         let resp = self.http.get(&url).send().await?;
         if !resp.status().is_success() {

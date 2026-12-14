@@ -12,8 +12,9 @@ use warmon_app::{CatalogState, InventoryState};
 use warmon_domain::MasteryXpRecord;
 
 use crate::components::{
-    InspectorTarget, category_accent, empty_state, format_compact, format_int, item_artwork,
-    kpi_card, page_header, progress_bar, section_panel, status_pill, table_row_shell, ui_icon,
+    InspectorTarget, category_accent, empty_state, format_compact, format_int, game_icon,
+    item_artwork, kpi_card, kpi_card_with_icon, page_header_with_icon, progress_bar, section_panel,
+    status_pill, table_row_shell, ui_icon,
 };
 use crate::i18n::{I18n, MsgKey};
 use crate::shell::ShellRoot;
@@ -72,8 +73,14 @@ pub fn render_mastery_view(
         format!("MR {est_mr}")
     };
 
-    let header = page_header(
-        IconName::Award,
+    let header = page_header_with_icon(
+        game_icon(
+            catalog,
+            "nav_mastery",
+            IconName::Award,
+            22.0,
+            theme.palette.primary,
+        ),
         i18n.t(MsgKey::MasteryTitle),
         "Track Warframe, Weapon & Companion mastery progress, Helminth subsume state, and XP milestones",
         Some(status_pill(
@@ -88,8 +95,14 @@ pub fn render_mastery_view(
         .flex_row()
         .flex_wrap()
         .gap(px(10.0))
-        .child(kpi_card(
-            IconName::Award,
+        .child(kpi_card_with_icon(
+            game_icon(
+                catalog,
+                "nav_mastery",
+                IconName::Award,
+                18.0,
+                theme.palette.primary,
+            ),
             "MASTERY RANK",
             mr_label,
             format!("{} XP to next rank", format_int(xp_needed)),

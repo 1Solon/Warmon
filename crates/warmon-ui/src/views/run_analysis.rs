@@ -3,16 +3,20 @@
 
 use gpui::{AnyElement, FontWeight, IntoElement, ParentElement, Styled, div, px};
 use gpui_kit::assets::IconName;
-use warmon_app::RunsState;
+use warmon_app::{CatalogState, RunsState};
 use warmon_domain::{ProfitTakerPhaseSplit, SpawnCoord, compute_pt_sum_of_best};
 
-use crate::components::{empty_state, kpi_card, section_panel, status_pill, table_row_shell};
+use crate::components::{
+    empty_state, game_icon, kpi_card, kpi_card_with_icon, section_panel, status_pill,
+    table_row_shell,
+};
 use crate::router::RunAnalysisTab;
 use crate::theme::WarMonTheme;
 
 pub fn render_run_analysis_view(
     tab: RunAnalysisTab,
     runs: &RunsState,
+    catalog: &CatalogState,
     theme: &WarMonTheme,
 ) -> AnyElement {
     match tab {
@@ -33,8 +37,14 @@ pub fn render_run_analysis_view(
                 .flex_row()
                 .flex_wrap()
                 .gap(px(10.0))
-                .child(kpi_card(
-                    IconName::Activity,
+                .child(kpi_card_with_icon(
+                    game_icon(
+                        catalog,
+                        "nav_run_analysis",
+                        IconName::Activity,
+                        18.0,
+                        theme.palette.primary,
+                    ),
                     "HOST ARBI RUNS",
                     runs.arbi_runs.len().to_string(),
                     "Host-only accurate telemetry",
@@ -49,8 +59,14 @@ pub fn render_run_analysis_view(
                     theme.palette.accent,
                     theme,
                 ))
-                .child(kpi_card(
-                    IconName::Flame,
+                .child(kpi_card_with_icon(
+                    game_icon(
+                        catalog,
+                        "vitus",
+                        IconName::Flame,
+                        18.0,
+                        theme.semantic.currency_vitus,
+                    ),
                     "VITUS COLLECTED",
                     total_vitus.to_string(),
                     "Mission-diff auto-verified",
