@@ -47,7 +47,7 @@ pub fn render_wiki_view(
         .rounded(px(10.0))
         .bg(theme.palette.surface.to_gpui_rgb())
         .border_1()
-        .border_color(theme.palette.border.to_gpui_rgb())
+        .border_color(theme.hairline_border())
         .child(search_slot)
         .child(
             div()

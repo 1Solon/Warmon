@@ -2,7 +2,9 @@
 //! - `Tracking`: Wealth KPI cards, bar-chart wealth timeline, and anti-double-count Daily Trades.
 //! - `Personal`: Career metrics, Mastery summary, and Loadout Showcase with real catalog names & icons.
 
-use gpui::{AnyElement, FontWeight, IntoElement, ParentElement, Styled, div, px};
+use gpui::{
+    AnyElement, FontWeight, InteractiveElement, IntoElement, ParentElement, Styled, div, px,
+};
 use gpui_kit::assets::IconName;
 use warmon_app::{CatalogState, InventoryState, MarketState, RunsState};
 use warmon_domain::effective_daily_trades;
@@ -224,27 +226,70 @@ pub fn render_stats_view(
                     theme,
                 ));
             } else {
-                for (idx, h) in equipped.iter().take(16).enumerate() {
+                let mut loadout_grid = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(10.0))
+                    .p(px(12.0));
+                for h in equipped.iter().take(16) {
                     let path_str = h.internal_path.as_str();
                     let name = catalog.display_name_for(path_str);
-                    loadout = loadout.child(
-                        table_row_shell(idx, theme)
-                            .child(item_artwork(catalog, path_str, &h.category, 32.0, theme))
+                    loadout_grid = loadout_grid.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .w(px(236.0))
+                            .p(px(10.0))
+                            .rounded(px(9.0))
+                            .bg(theme.bg_deep().to_gpui_rgb())
+                            .border_1()
+                            .border_color(theme.hairline_border())
+                            .hover(|s| {
+                                s.bg(theme.palette.elevated.to_gpui_rgb())
+                                    .border_color(theme.strong_border())
+                            })
+                            .child(item_artwork(catalog, path_str, &h.category, 46.0, theme))
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(name),
-                            )
-                            .child(status_pill(h.category.clone(), theme.palette.accent))
-                            .child(if let Some(f) = h.forma_count.filter(|f| *f > 0) {
-                                status_pill(format!("{f} Forma"), theme.palette.primary)
-                            } else {
-                                div().into_any_element()
-                            }),
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme.palette.foreground.to_gpui_rgb())
+                                            .child(name),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .gap(px(4.0))
+                                            .child(status_pill(
+                                                h.category.clone(),
+                                                theme.palette.accent,
+                                            ))
+                                            .child(
+                                                if let Some(f) = h.forma_count.filter(|f| *f > 0) {
+                                                    status_pill(
+                                                        format!("{f}F"),
+                                                        theme.palette.primary,
+                                                    )
+                                                } else {
+                                                    div().into_any_element()
+                                                },
+                                            ),
+                                    ),
+                            ),
                     );
                 }
+                loadout = loadout.child(loadout_grid);
             }
             root = root.child(loadout);
         }

@@ -35,8 +35,8 @@ fn toggle_row(
         .px(px(14.0))
         .py(px(11.0))
         .border_b_1()
-        .border_color(theme.palette.border.with_alpha(0.5))
-        .hover(|s| s.bg(theme.palette.elevated.to_gpui_rgb()))
+        .border_color(theme.hairline_border())
+        .hover(|s| s.bg(theme.bg_hover().to_gpui_rgb()))
         .on_click(cx.listener(move |this, _, _, cx| {
             on_toggle(this, cx);
         }))
@@ -203,7 +203,7 @@ pub fn render_settings_view(
                         .rounded(px(8.0))
                         .bg(theme.palette.primary.with_alpha(0.18))
                         .border_1()
-                        .border_color(theme.palette.primary.with_alpha(0.45))
+                        .border_color(theme.strong_border())
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.palette.primary.to_gpui_rgb())
@@ -224,9 +224,9 @@ pub fn render_settings_view(
                         .px(px(12.0))
                         .py(px(7.0))
                         .rounded(px(8.0))
-                        .bg(theme.palette.elevated.to_gpui_rgb())
+                        .bg(theme.bg_deep().to_gpui_rgb())
                         .border_1()
-                        .border_color(theme.palette.border.to_gpui_rgb())
+                        .border_color(theme.hairline_border())
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -535,13 +535,13 @@ pub fn render_settings_view(
                         .bg(if active {
                             theme.palette.primary.with_alpha(0.18)
                         } else {
-                            theme.palette.elevated.to_hsla()
+                            theme.bg_deep().to_hsla()
                         })
                         .border_1()
                         .border_color(if active {
-                            theme.palette.primary.with_alpha(0.45)
+                            theme.strong_border()
                         } else {
-                            theme.palette.border.to_hsla()
+                            theme.hairline_border()
                         })
                         .text_xs()
                         .text_color(if active {

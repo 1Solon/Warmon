@@ -1,16 +1,18 @@
 //! 10-Widget `Dashboard` view (`M5.3`, `docs/spec/11-views-runs-dashboard-and-settings.md §2`):
-//! Modern WFHelper-grade Command Center with KPI tiles, live planetary cycle cards, active Void
-//! Fissures, Foundry builds, Baro Ki'Teer, Market overview, and Run PBs.
+//! WFHelper-style Orokin Dark Command Center with compact KPI tiles, rich planetary cycle cards,
+//! active Void Fissures, Foundry build cards, Baro Ki'Teer, Market overview, and Run PBs.
 
-use gpui::{AnyElement, FontWeight, IntoElement, ParentElement, Styled, div, px};
+use gpui::{
+    AnyElement, FontWeight, InteractiveElement, IntoElement, ParentElement, Styled, div, px,
+};
 use gpui_kit::assets::IconName;
 use warmon_app::{CatalogState, ConfigState, InventoryState, MarketState, RunsState, WorldState};
 use warmon_domain::{InventorySource, compute_pt_sum_of_best};
 
 use crate::components::{
     empty_state, format_compact, format_countdown, format_int, game_icon, item_artwork,
-    kpi_card_with_icon, page_header, progress_bar, relic_era_icon_key, section_panel, status_pill,
-    ui_icon, world_cycle_icon_key,
+    kpi_card_with_icon, page_header_with_icon, progress_bar, relic_era_icon_key, section_panel,
+    status_pill, ui_icon, world_cycle_icon_key,
 };
 use crate::platform_window::detect_presentation_tier;
 use crate::theme::{HexColor, WarMonTheme};
@@ -86,36 +88,60 @@ pub fn render_dashboard_view(
         cfg.config.inventory_source != InventorySource::None || !inv.holdings.is_empty();
     let mastered_count = inv.mastery_xp.iter().filter(|m| m.mastered).count();
     let total_xp: i64 = inv.mastery_xp.iter().map(|m| m.xp).sum();
-    let est_mr = ((total_xp as f64) / 2_500.0).sqrt().floor() as i32;
+    let est_mr = if total_xp >= 2_250_000 {
+        30 + ((total_xp - 2_250_000) / 147_500) as i32
+    } else {
+        ((total_xp as f64) / 2_500.0).sqrt().floor() as i32
+    };
+    let mr_label = if est_mr > 30 {
+        format!("LR {}", est_mr - 30)
+    } else {
+        format!("MR {est_mr}")
+    };
     let ready_builds = inv
         .pending_recipes
         .iter()
         .filter(|p| (p.completion_at_ms as u64 / 1_000) <= now_sec)
         .count();
 
-    let header = page_header(
-        IconName::LayoutDashboard,
+    let header = page_header_with_icon(
+        game_icon(
+            catalog,
+            "nav_world",
+            IconName::LayoutDashboard,
+            22.0,
+            theme.palette.primary,
+        ),
         "Command Center",
         format!(
-            "Workspace: {} · {} catalog items indexed · Live Warframe companion",
+            "Workspace: {} · {} catalog items · {} relics indexed",
             cfg.workspaces.active().name,
-            format_int(catalog.item_count as i64)
+            format_int(catalog.item_count as i64),
+            format_int(catalog.relic_count as i64),
         ),
         Some(
             div()
                 .flex()
                 .flex_row()
+                .items_center()
                 .gap(px(8.0))
+                .child(status_pill(
+                    format!(
+                        "Daily Reset {}",
+                        format_countdown(world.snapshot.daily_reset_ms, now_sec)
+                    ),
+                    theme.palette.accent,
+                ))
                 .child(status_pill(
                     if catalog.syncing {
                         "Syncing Catalog…".to_owned()
                     } else {
-                        format!("{} Relics", format_int(catalog.relic_count as i64))
+                        "Live Feed Ready".to_owned()
                     },
                     if catalog.syncing {
                         theme.palette.warning
                     } else {
-                        theme.palette.accent
+                        theme.palette.success
                     },
                 ))
                 .into_any_element(),
@@ -123,7 +149,7 @@ pub fn render_dashboard_view(
         theme,
     );
 
-    // Top KPI Strip (4 responsive cards with official Warframe game icons).
+    // Top KPI Strip (4 responsive Orokin cards with official Warframe game icons).
     let kpis = div()
         .flex()
         .flex_row()
@@ -145,9 +171,10 @@ pub fn render_dashboard_view(
             },
             if has_inventory {
                 format!(
-                    "{} Ducats · {} Credits",
+                    "{} Ducats · {} Credits · {} Aya",
                     format_int(inv.currencies.ducats),
-                    format_compact(inv.currencies.regular_credits)
+                    format_compact(inv.currencies.regular_credits),
+                    format_int(inv.currencies.aya)
                 )
             } else {
                 "Connect Inventory to track wealth".to_owned()
@@ -191,7 +218,7 @@ pub fn render_dashboard_view(
             ),
             "MASTERY RANK",
             if has_inventory {
-                format!("MR {est_mr}")
+                mr_label
             } else {
                 "—".to_owned()
             },
@@ -225,53 +252,69 @@ pub fn render_dashboard_view(
             theme,
         ));
 
-    // Panel 1: Planetary Cycles (5 cards).
+    // Panel 1: Planetary & Duviri Cycles (WFHelper rich 5-card grid with obsidian icon wells).
     let mut cycles_grid = div()
         .flex()
         .flex_row()
         .flex_wrap()
         .gap(px(10.0))
-        .p(px(14.0));
+        .p(px(12.0));
     for cyc in &world.snapshot.cycles {
         let st_color = cycle_state_color(&cyc.state, theme);
         cycles_grid = cycles_grid.child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(8.0))
                 .flex_1()
-                .min_w(px(155.0))
-                .p(px(10.0))
-                .rounded(px(8.0))
-                .bg(theme.palette.elevated.to_gpui_rgb())
+                .min_w(px(172.0))
+                .p(px(12.0))
+                .rounded(px(9.0))
+                .bg(theme.bg_deep().to_gpui_rgb())
                 .border_1()
-                .border_color(theme.palette.border.to_gpui_rgb())
+                .border_color(theme.hairline_border())
                 .border_t_2()
-                .border_color(st_color.with_alpha(0.65))
+                .border_color(st_color.with_alpha(0.75))
+                .hover(|s| {
+                    s.bg(theme.palette.elevated.to_gpui_rgb())
+                        .border_color(theme.strong_border())
+                })
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .justify_between()
                         .items_center()
+                        .gap(px(8.0))
                         .child(
                             div()
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(6.0))
-                                .child(game_icon(
-                                    catalog,
-                                    world_cycle_icon_key(&cyc.label),
-                                    IconName::Globe,
-                                    18.0,
-                                    st_color,
-                                ))
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(px(30.0))
+                                        .rounded(px(7.0))
+                                        .bg(theme.palette.surface.to_gpui_rgb())
+                                        .border_1()
+                                        .border_color(theme.hairline_border())
+                                        .child(game_icon(
+                                            catalog,
+                                            world_cycle_icon_key(&cyc.label),
+                                            IconName::Globe,
+                                            20.0,
+                                            st_color,
+                                        )),
+                                )
                                 .child(
                                     div()
                                         .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.palette.muted.to_gpui_rgb())
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.palette.foreground.to_gpui_rgb())
                                         .child(cyc.label.clone()),
                                 ),
                         )
@@ -279,16 +322,23 @@ pub fn render_dashboard_view(
                 )
                 .child(
                     div()
-                        .text_base()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme.palette.foreground.to_gpui_rgb())
-                        .child(format_countdown(cyc.expiry_ms, now_sec)),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.palette.muted.to_gpui_rgb())
-                        .child(format!("Next: {}", cyc.next_state)),
+                        .flex()
+                        .flex_row()
+                        .items_baseline()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme.palette.foreground.to_gpui_rgb())
+                                .child(format_countdown(cyc.expiry_ms, now_sec)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.palette.muted.to_gpui_rgb())
+                                .child(format!("→ {}", cyc.next_state)),
+                        ),
                 ),
         );
     }
@@ -298,31 +348,26 @@ pub fn render_dashboard_view(
         "Planetary & Duviri Cycles",
         Some(status_pill(
             format!(
-                "Reset: {}",
-                format_countdown(world.snapshot.daily_reset_ms, now_sec)
+                "Weekly Reset: {}",
+                format_countdown(world.snapshot.weekly_reset_ms, now_sec)
             ),
             theme.palette.muted,
         )),
     )
     .child(cycles_grid);
 
-    // Panel 2: Active Void Fissures (top 7).
-    let mut fissures_body = div().flex().flex_col();
+    // Panel 2: Active Void Fissures (WFHelper compact fissure mini-cards grid).
+    let mut fissures_body = div().flex().flex_row().flex_wrap().gap(px(8.0)).p(px(12.0));
     if world.snapshot.fissures.is_empty() {
-        fissures_body = fissures_body.child(empty_state(
+        fissures_body = div().child(empty_state(
             IconName::Flame,
             "No Active Fissures Loaded",
             "Click Refresh in World State or check network connectivity.",
             theme,
         ));
     } else {
-        for (idx, f) in world.snapshot.fissures.iter().take(7).enumerate() {
+        for f in world.snapshot.fissures.iter().take(8) {
             let t_col = fissure_tier_color(&f.tier, theme);
-            let bg = if idx.is_multiple_of(2) {
-                theme.palette.surface.to_gpui_rgb()
-            } else {
-                theme.palette.background.with_alpha(0.35).into()
-            };
             fissures_body = fissures_body.child(
                 div()
                     .flex()
@@ -330,11 +375,17 @@ pub fn render_dashboard_view(
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
-                    .px(px(14.0))
-                    .py(px(8.0))
-                    .bg(bg)
-                    .border_b_1()
-                    .border_color(theme.palette.border.with_alpha(0.4))
+                    .flex_1()
+                    .min_w(px(230.0))
+                    .p(px(9.0))
+                    .rounded(px(8.0))
+                    .bg(theme.bg_deep().to_gpui_rgb())
+                    .border_1()
+                    .border_color(theme.hairline_border())
+                    .hover(|s| {
+                        s.bg(theme.palette.elevated.to_gpui_rgb())
+                            .border_color(theme.strong_border())
+                    })
                     .child(
                         div()
                             .flex()
@@ -345,44 +396,54 @@ pub fn render_dashboard_view(
                                 catalog,
                                 relic_era_icon_key(&f.tier),
                                 IconName::Sparkles,
-                                20.0,
+                                22.0,
                                 t_col,
                             ))
-                            .child(status_pill(f.tier.clone(), t_col))
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
+                                    .gap(px(2.0))
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.palette.foreground.to_gpui_rgb())
-                                            .child(format!("{} · {}", f.mission_type, f.node)),
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(
+                                                        theme.palette.foreground.to_gpui_rgb(),
+                                                    )
+                                                    .child(f.mission_type.clone()),
+                                            )
+                                            .child(if f.steel_path {
+                                                status_pill("SP", theme.semantic.presence_ingame)
+                                            } else {
+                                                div().into_any_element()
+                                            }),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(theme.palette.muted.to_gpui_rgb())
-                                            .child(f.faction.clone()),
+                                            .child(format!("{} · {}", f.node, f.faction)),
                                     ),
                             ),
                     )
                     .child(
                         div()
                             .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(if f.steel_path {
-                                status_pill("SP", theme.semantic.presence_ingame)
-                            } else {
-                                div().into_any_element()
-                            })
+                            .flex_col()
+                            .items_end()
+                            .gap(px(2.0))
+                            .child(status_pill(f.tier.clone(), t_col))
                             .child(
                                 div()
                                     .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font_weight(FontWeight::BOLD)
                                     .text_color(theme.palette.accent.to_gpui_rgb())
                                     .child(format_countdown(f.expiry_ms, now_sec)),
                             ),
@@ -400,32 +461,46 @@ pub fn render_dashboard_view(
         )),
     )
     .flex_1()
-    .min_w(px(360.0))
+    .min_w(px(380.0))
     .child(fissures_body);
 
     // Panel 3: Foundry In-Progress + Baro Ki'Teer + Steel Path Honor.
-    let mut foundry_body = div().flex().flex_col().gap(px(8.0)).p(px(14.0));
+    let mut foundry_body = div().flex().flex_col().gap(px(8.0)).p(px(12.0));
     if inv.pending_recipes.is_empty() {
         foundry_body = foundry_body.child(
             div()
+                .p(px(10.0))
+                .rounded(px(8.0))
+                .bg(theme.bg_deep().to_gpui_rgb())
+                .border_1()
+                .border_color(theme.hairline_border())
                 .text_xs()
                 .text_color(theme.palette.muted.to_gpui_rgb())
                 .child("No active Foundry builds in current snapshot."),
         );
     } else {
+        let mut build_grid = div().flex().flex_row().flex_wrap().gap(px(8.0));
         for p in inv.pending_recipes.iter().take(6) {
             let ready = (p.completion_at_ms as u64 / 1_000) <= now_sec;
             let name = catalog.display_name_for(p.internal_path.as_str());
-            foundry_body = foundry_body.child(
+            build_grid = build_grid.child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
+                    .flex_1()
+                    .min_w(px(210.0))
                     .p(px(8.0))
-                    .rounded(px(6.0))
-                    .bg(theme.palette.elevated.to_gpui_rgb())
+                    .rounded(px(8.0))
+                    .bg(theme.bg_deep().to_gpui_rgb())
+                    .border_1()
+                    .border_color(if ready {
+                        theme.palette.success.with_alpha(0.40)
+                    } else {
+                        theme.hairline_border()
+                    })
                     .child(
                         div()
                             .flex()
@@ -436,13 +511,13 @@ pub fn render_dashboard_view(
                                 catalog,
                                 p.internal_path.as_str(),
                                 "Blueprint",
-                                28.0,
+                                32.0,
                                 theme,
                             ))
                             .child(
                                 div()
                                     .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.palette.foreground.to_gpui_rgb())
                                     .child(name),
                             ),
@@ -457,6 +532,7 @@ pub fn render_dashboard_view(
                     }),
             );
         }
+        foundry_body = foundry_body.child(build_grid);
     }
 
     let baro_line = match &world.snapshot.baro {
@@ -475,26 +551,32 @@ pub fn render_dashboard_view(
     };
     foundry_body = foundry_body.child(
         div()
-            .mt(px(4.0))
+            .mt(px(2.0))
             .p(px(10.0))
             .rounded(px(8.0))
             .bg(theme.palette.primary.with_alpha(0.08))
             .border_1()
-            .border_color(theme.palette.primary.with_alpha(0.24))
+            .border_color(theme.strong_border())
             .flex()
             .flex_col()
-            .gap(px(4.0))
+            .gap(px(5.0))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
-                    .child(ui_icon(IconName::Sparkles, 13.0, theme.palette.primary))
+                    .child(game_icon(
+                        catalog,
+                        "ducats",
+                        IconName::Sparkles,
+                        15.0,
+                        theme.palette.primary,
+                    ))
                     .child(
                         div()
                             .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(FontWeight::BOLD)
                             .text_color(theme.palette.primary.to_gpui_rgb())
                             .child("Baro Ki'Teer & Steel Path Honors"),
                     ),
@@ -528,7 +610,7 @@ pub fn render_dashboard_view(
     .min_w(px(340.0))
     .child(foundry_body);
 
-    // Panel 4: Market & Runs Overview Strip.
+    // Panel 4: Market, Mastery & Runs Overview Strip.
     let sob = compute_pt_sum_of_best(&runs.pt_runs).map_or_else(
         || "No PT PB yet".to_owned(),
         |(ms, _)| format!("PT SoB {:.2}s", (ms as f64) / 1_000.0),
@@ -547,7 +629,7 @@ pub fn render_dashboard_view(
             section_panel(
                 theme,
                 IconName::Store,
-                "Warframe.Market & Trading",
+                "Warframe.Market & Mastery",
                 Some(status_pill(
                     if market.authenticated {
                         "Connected"
@@ -562,24 +644,42 @@ pub fn render_dashboard_view(
                 )),
             )
             .flex_1()
-            .min_w(px(300.0))
+            .min_w(px(320.0))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
-                    .p(px(14.0))
-                    .child(div().text_xs().child(format!(
-                        "{} Active Orders · {} Riven Contracts · {} Recorded Trades",
-                        market.my_orders.len(),
-                        market.my_riven_contracts.len(),
-                        market.trades.len()
-                    )))
+                    .gap(px(10.0))
+                    .p(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(status_pill(
+                                format!("{} Orders", market.my_orders.len()),
+                                theme.palette.primary,
+                            ))
+                            .child(status_pill(
+                                format!("{} Riven Contracts", market.my_riven_contracts.len()),
+                                theme.semantic.presence_ingame,
+                            ))
+                            .child(status_pill(
+                                format!("{} Trades", market.trades.len()),
+                                theme.palette.accent,
+                            )),
+                    )
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap(px(4.0))
+                            .p(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(theme.bg_deep().to_gpui_rgb())
+                            .border_1()
+                            .border_color(theme.hairline_border())
                             .child(
                                 div()
                                     .flex()
@@ -587,7 +687,12 @@ pub fn render_dashboard_view(
                                     .justify_between()
                                     .text_xs()
                                     .child("Tracked Mastery Completion")
-                                    .child(format!("{:.0}%", mastery_ratio * 100.0)),
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme.semantic.badge_mastered.to_gpui_rgb())
+                                            .child(format!("{:.0}%", mastery_ratio * 100.0)),
+                                    ),
                             )
                             .child(progress_bar(
                                 mastery_ratio,
@@ -606,28 +711,69 @@ pub fn render_dashboard_view(
                 Some(status_pill(sob, theme.palette.accent)),
             )
             .flex_1()
-            .min_w(px(300.0))
+            .min_w(px(320.0))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
-                    .p(px(14.0))
-                    .child(div().text_xs().child(format!(
-                        "{} Upcoming Arbi Nodes · {} Favorites",
-                        format_int(world.arbi_schedule.len() as i64),
-                        world.favorite_arbi_nodes.len()
-                    )))
+                    .gap(px(8.0))
+                    .p(px(12.0))
                     .child(
                         div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .p(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(theme.bg_deep().to_gpui_rgb())
+                            .border_1()
+                            .border_color(theme.hairline_border())
+                            .child(game_icon(
+                                catalog,
+                                "vitus",
+                                IconName::Activity,
+                                20.0,
+                                theme.semantic.currency_vitus,
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(format!(
+                                                "{} Upcoming Arbi Nodes · {} Favorites",
+                                                format_int(world.arbi_schedule.len() as i64),
+                                                world.favorite_arbi_nodes.len()
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.palette.muted.to_gpui_rgb())
+                                            .child(format!(
+                                                "{} Mission Runs · {} Arbi Runs · {} Profit-Taker Runs",
+                                                runs.mission_runs.len(),
+                                                runs.arbi_runs.len(),
+                                                runs.pt_runs.len()
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
                             .text_xs()
                             .text_color(theme.palette.muted.to_gpui_rgb())
-                            .child(format!(
-                                "{} Mission Runs · {} Arbitration Runs · {} Profit-Taker Runs",
-                                runs.mission_runs.len(),
-                                runs.arbi_runs.len(),
-                                runs.pt_runs.len()
-                            )),
+                            .child(ui_icon(IconName::Shield, 13.0, theme.palette.muted))
+                            .child(popout_pin_tooltip()),
                     ),
             ),
         );
@@ -635,7 +781,7 @@ pub fn render_dashboard_view(
     div()
         .flex()
         .flex_col()
-        .gap(px(16.0))
+        .gap(px(14.0))
         .child(header)
         .child(kpis)
         .child(cycles_panel)

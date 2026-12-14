@@ -1,6 +1,6 @@
-//! `Rivens` view: authentic violet-accented Riven Mod cards with real decoded buffs/curses,
-//! catalog weapon names, Endo dissolve values, interactive Unveiled / Veiled / Riven Finder tabs,
-//! and search filtering.
+//! WFHelper-style `Rivens` view: authentic violet-obsidian Riven Mod cards with WFHelper grade
+//! colors (`S..F`), white polarity icons, real decoded buffs/curses, Endo dissolve values,
+//! interactive Unveiled / Veiled / Riven Finder tabs, and search filtering.
 
 use std::collections::BTreeMap;
 
@@ -133,7 +133,7 @@ pub fn render_rivens_view(
             theme.semantic.presence_ingame,
         ),
         "Rivens",
-        "Inspect rolled stats, Endo dissolve value, veiled challenges, and WFM Riven Finder budget",
+        "Inspect rolled stats, WFHelper grade ratings, Endo dissolve value, and veiled challenges",
         Some(status_pill(
             format!("{} Total Rivens", inv.rivens.len()),
             theme.semantic.presence_ingame,
@@ -183,41 +183,45 @@ pub fn render_rivens_view(
             theme,
         ));
 
-    // Sub-tabs + search bar
+    // Sub-tabs rail + search bar
     let tabs = [
         (0usize, format!("Unveiled ({})", unveiled.len())),
         (1usize, format!("Veiled ({})", veiled.len())),
         (2usize, "Riven Finder".to_owned()),
     ];
-    let mut tab_row = div()
+    let mut tab_pill_rail = div()
         .flex()
         .flex_row()
         .flex_wrap()
-        .items_center()
-        .gap(px(8.0));
+        .gap(px(4.0))
+        .p(px(4.0))
+        .rounded(px(9.0))
+        .bg(theme.bg_deep().to_gpui_rgb())
+        .border_1()
+        .border_color(theme.hairline_border());
     for (idx, lbl) in tabs {
         let active = view_state.active_tab == idx;
-        tab_row = tab_row.child(
+        tab_pill_rail = tab_pill_rail.child(
             div()
                 .id(format!("riven-tab-{idx}"))
                 .cursor_pointer()
                 .px(px(12.0))
-                .py(px(6.0))
-                .rounded(px(7.0))
+                .py(px(5.0))
+                .rounded(px(6.0))
                 .bg(if active {
-                    theme.semantic.presence_ingame.with_alpha(0.20)
+                    theme.semantic.presence_ingame.with_alpha(0.22)
                 } else {
-                    theme.palette.surface.to_hsla()
+                    theme.bg_deep().to_hsla()
                 })
                 .border_1()
                 .border_color(if active {
-                    theme.semantic.presence_ingame.with_alpha(0.50)
+                    theme.semantic.presence_ingame.with_alpha(0.55)
                 } else {
-                    theme.palette.border.to_hsla()
+                    theme.bg_deep().to_hsla()
                 })
                 .text_xs()
                 .font_weight(if active {
-                    FontWeight::SEMIBOLD
+                    FontWeight::BOLD
                 } else {
                     FontWeight::MEDIUM
                 })
@@ -233,7 +237,15 @@ pub fn render_rivens_view(
                 .child(lbl),
         );
     }
-    tab_row = tab_row.child(div().flex_1().min_w(px(220.0)).child(search_slot));
+
+    let tab_row = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(10.0))
+        .child(tab_pill_rail)
+        .child(div().flex_1().min_w(px(220.0)).child(search_slot));
 
     let q = view_state.search_query.trim().to_ascii_lowercase();
 
@@ -278,12 +290,14 @@ pub fn render_rivens_view(
                     };
                     let grade = grade_riven_intensity(avg_intensity);
                     let grade_color = match grade {
-                        RivenGrade::S | RivenGrade::A => theme.palette.success,
-                        RivenGrade::B => theme.palette.primary,
-                        RivenGrade::C | RivenGrade::D | RivenGrade::F => theme.palette.warning,
+                        RivenGrade::S => theme.semantic.grade_s,
+                        RivenGrade::A => theme.semantic.grade_a,
+                        RivenGrade::B => theme.semantic.grade_b,
+                        RivenGrade::C => theme.semantic.grade_c,
+                        RivenGrade::D | RivenGrade::F => theme.semantic.grade_f,
                     };
 
-                    let mut stats_col = div().flex().flex_col().gap(px(4.0));
+                    let mut stats_col = div().flex().flex_col().gap(px(4.0)).p(px(12.0)).flex_1();
                     if buffs.is_empty() && curses.is_empty() {
                         stats_col = stats_col.child(
                             div()
@@ -331,17 +345,19 @@ pub fn render_rivens_view(
                             .flex()
                             .flex_col()
                             .justify_between()
-                            .gap(px(10.0))
-                            .w(px(300.0))
-                            .flex_grow(1.0)
-                            .p(px(14.0))
+                            .w(px(286.0))
+                            .min_h(px(186.0))
                             .rounded(px(10.0))
                             .bg(theme.palette.surface.to_gpui_rgb())
                             .border_1()
-                            .border_color(theme.semantic.presence_ingame.with_alpha(0.32))
+                            .border_color(theme.semantic.presence_ingame.with_alpha(0.30))
                             .border_t_2()
-                            .border_color(theme.semantic.presence_ingame.with_alpha(0.8))
-                            .hover(|s| s.bg(theme.palette.elevated.to_gpui_rgb()))
+                            .border_color(theme.semantic.presence_ingame.with_alpha(0.85))
+                            .hover(|s| {
+                                s.bg(theme.palette.elevated.to_gpui_rgb())
+                                    .border_color(theme.semantic.presence_ingame.with_alpha(0.75))
+                            })
+                            .overflow_hidden()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.open_inspector(
                                     InspectorTarget::RivenDetail {
@@ -351,6 +367,7 @@ pub fn render_rivens_view(
                                     cx,
                                 );
                             }))
+                            // Violet-obsidian Riven card header
                             .child(
                                 div()
                                     .flex()
@@ -358,11 +375,15 @@ pub fn render_rivens_view(
                                     .justify_between()
                                     .items_start()
                                     .gap(px(8.0))
+                                    .p(px(11.0))
+                                    .bg(theme.bg_deep().to_gpui_rgb())
+                                    .border_b_1()
+                                    .border_color(theme.semantic.presence_ingame.with_alpha(0.22))
                                     .child(
                                         div()
                                             .flex()
                                             .flex_col()
-                                            .gap(px(2.0))
+                                            .gap(px(3.0))
                                             .child(
                                                 div()
                                                     .text_sm()
@@ -391,13 +412,23 @@ pub fn render_rivens_view(
                                                             .as_deref()
                                                             .and_then(polarity_icon_key)
                                                         {
-                                                            game_icon(
-                                                                catalog,
-                                                                pol_key,
-                                                                IconName::Sparkles,
-                                                                13.0,
-                                                                theme.palette.foreground,
-                                                            )
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .size(px(18.0))
+                                                                .rounded(px(4.0))
+                                                                .bg(theme.palette.surface.to_gpui_rgb())
+                                                                .border_1()
+                                                                .border_color(theme.hairline_border())
+                                                                .child(game_icon(
+                                                                    catalog,
+                                                                    pol_key,
+                                                                    IconName::Sparkles,
+                                                                    12.0,
+                                                                    theme.palette.foreground,
+                                                                ))
+                                                                .into_any_element()
                                                         } else {
                                                             div()
                                                                 .child(
@@ -418,15 +449,18 @@ pub fn render_rivens_view(
                                     )),
                             )
                             .child(stats_col)
+                            // Obsidian footer with Rolls & Endo Dissolve
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
                                     .justify_between()
                                     .items_center()
-                                    .pt(px(8.0))
+                                    .px(px(11.0))
+                                    .py(px(7.0))
+                                    .bg(theme.bg_deep().with_alpha(0.55))
                                     .border_t_1()
-                                    .border_color(theme.palette.border.with_alpha(0.5))
+                                    .border_color(theme.hairline_border())
                                     .text_xs()
                                     .child(status_pill(
                                         format!("{} Rolls", r.rerolls),
@@ -438,7 +472,7 @@ pub fn render_rivens_view(
                                             .flex_row()
                                             .items_center()
                                             .gap(px(4.0))
-                                            .font_weight(FontWeight::MEDIUM)
+                                            .font_weight(FontWeight::BOLD)
                                             .text_color(theme.semantic.currency_endo.to_gpui_rgb())
                                             .child(game_icon(
                                                 catalog,
@@ -465,12 +499,12 @@ pub fn render_rivens_view(
                                 .flex_row()
                                 .items_center()
                                 .gap(px(6.0))
-                                .px(px(14.0))
-                                .py(px(6.0))
+                                .px(px(16.0))
+                                .py(px(7.0))
                                 .rounded(px(8.0))
-                                .bg(theme.palette.elevated.to_gpui_rgb())
+                                .bg(theme.palette.surface.to_gpui_rgb())
                                 .border_1()
-                                .border_color(theme.palette.border.to_gpui_rgb())
+                                .border_color(theme.strong_border())
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.palette.primary.to_gpui_rgb())
@@ -555,7 +589,7 @@ pub fn render_rivens_view(
     div()
         .flex()
         .flex_col()
-        .gap(px(14.0))
+        .gap(px(12.0))
         .child(header)
         .child(kpis)
         .child(tab_row)

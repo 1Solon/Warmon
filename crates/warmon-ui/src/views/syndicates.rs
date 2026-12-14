@@ -3,7 +3,9 @@
 
 use std::collections::BTreeSet;
 
-use gpui::{AnyElement, FontWeight, IntoElement, ParentElement, Styled, div, px};
+use gpui::{
+    AnyElement, FontWeight, InteractiveElement, IntoElement, ParentElement, Styled, div, px,
+};
 use gpui_kit::assets::IconName;
 use warmon_app::{CatalogState, InventoryState};
 use warmon_domain::{SyndicateGoalInput, daily_syndicate_cap, plan_syndicate_goals};
@@ -78,9 +80,13 @@ fn render_syndicate_card(label: &str, rank: i32, standing: i64, theme: &WarMonTh
         .gap(px(6.0))
         .p(px(10.0))
         .rounded(px(8.0))
-        .bg(theme.palette.elevated.to_gpui_rgb())
+        .bg(theme.bg_deep().to_gpui_rgb())
         .border_1()
-        .border_color(theme.palette.border.to_gpui_rgb())
+        .border_color(theme.hairline_border())
+        .hover(|s| {
+            s.bg(theme.palette.elevated.to_gpui_rgb())
+                .border_color(theme.strong_border())
+        })
         .child(
             div()
                 .flex()
@@ -96,7 +102,7 @@ fn render_syndicate_card(label: &str, rank: i32, standing: i64, theme: &WarMonTh
                 )
                 .child(status_pill(format!("Rank {rank}"), color)),
         )
-        .child(progress_bar(frac, color, theme.palette.background, 5.0))
+        .child(progress_bar(frac, color, theme.palette.elevated, 5.0))
         .child(
             div()
                 .flex()

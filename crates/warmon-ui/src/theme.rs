@@ -215,20 +215,79 @@ impl WarMonTheme {
                 id: "orokin-dark".to_owned(),
                 name: "Orokin Dark".to_owned(),
                 palette: BasePalette {
-                    background: HexColor(0x000B_0E14),
-                    surface: HexColor(0x0012_1620),
-                    elevated: HexColor(0x001A_2030),
-                    foreground: HexColor(0x00F0_F4FA),
-                    muted: HexColor(0x0094_A0B8),
-                    border: HexColor(0x0025_2E42),
-                    primary: HexColor(0x00E4_BC60),
-                    accent: HexColor(0x0038_BDF8),
-                    success: HexColor(0x0034_D399),
+                    background: HexColor(0x000A_0E17),
+                    surface: HexColor(0x0011_1827),
+                    elevated: HexColor(0x001A_2234),
+                    foreground: HexColor(0x00E8_E4DC),
+                    muted: HexColor(0x008B_93A5),
+                    border: HexColor(0x0024_2B3B),
+                    primary: HexColor(0x00D4_A843),
+                    accent: HexColor(0x0060_A5FA),
+                    success: HexColor(0x004A_DE80),
                     warning: HexColor(0x00FB_BF24),
                     danger: HexColor(0x00F8_7171),
                 },
-                semantic: semantic_dark,
+                semantic: WarMonSemantic {
+                    rarity_common: HexColor(0x009C_7B56),
+                    rarity_uncommon: HexColor(0x00B8_C4D4),
+                    rarity_rare: HexColor(0x00F0_C95C),
+                    rarity_legendary: HexColor(0x00E8_ECFF),
+                    currency_plat: HexColor(0x0060_A5FA),
+                    currency_ducats: HexColor(0x00D4_A843),
+                    currency_credits: HexColor(0x009B_C59D),
+                    currency_endo: HexColor(0x004A_DE80),
+                    currency_aya: HexColor(0x007D_D3FC),
+                    currency_vitus: HexColor(0x00F5_9E0B),
+                    presence_ingame: HexColor(0x00B0_7FD4),
+                    presence_online: HexColor(0x004A_DE80),
+                    presence_invisible: HexColor(0x008B_93A5),
+                    badge_vaulted: HexColor(0x00FB_BF24),
+                    badge_mastered: HexColor(0x0060_A5FA),
+                    grade_s: HexColor(0x004A_DE80),
+                    grade_a: HexColor(0x006A_AB7A),
+                    grade_b: HexColor(0x00FA_CC15),
+                    grade_c: HexColor(0x00F9_7316),
+                    grade_f: HexColor(0x00EF_4444),
+                },
             },
+        }
+    }
+
+    /// Deepest chrome color (`#060A12` in Orokin Dark) for sidebar, titlebar, and artwork wells.
+    pub fn bg_deep(&self) -> HexColor {
+        match self.id.as_str() {
+            "void-black" => HexColor(0x0002_0304),
+            "orokin-light" => HexColor(0x00E8_E4DA),
+            "high-contrast-dark" => HexColor(0x0000_0000),
+            _ => HexColor(0x0006_0A12),
+        }
+    }
+
+    /// Hover surface tint (`#1F2B3F` in Orokin Dark).
+    pub fn bg_hover(&self) -> HexColor {
+        match self.id.as_str() {
+            "void-black" => HexColor(0x001E_2330),
+            "orokin-light" => HexColor(0x00E0_DCD0),
+            "high-contrast-dark" => HexColor(0x0026_2626),
+            _ => HexColor(0x001F_2B3F),
+        }
+    }
+
+    /// Signature subtle Orokin hairline border (`rgba(212, 168, 67, 0.14)` in dark themes).
+    pub fn hairline_border(&self) -> Hsla {
+        if self.is_light() {
+            self.palette.border.to_hsla()
+        } else {
+            self.palette.primary.with_alpha(0.14)
+        }
+    }
+
+    /// Stronger Orokin border highlight on card hover / active selection (`rgba(212, 168, 67, 0.34)`).
+    pub fn strong_border(&self) -> Hsla {
+        if self.is_light() {
+            self.palette.primary.with_alpha(0.45)
+        } else {
+            self.palette.primary.with_alpha(0.34)
         }
     }
 

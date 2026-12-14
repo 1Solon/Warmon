@@ -33,6 +33,7 @@ pub enum InventorySortCol {
 pub struct InventoryViewState {
     pub active_tab: usize,
     pub search_query: String,
+    pub grid_mode: bool,
     pub safe_to_sell_only: bool,
     pub vaulted_only: bool,
     pub tradable_only: bool,
@@ -46,12 +47,13 @@ impl Default for InventoryViewState {
         Self {
             active_tab: 0,
             search_query: String::new(),
+            grid_mode: true,
             safe_to_sell_only: false,
             vaulted_only: false,
             tradable_only: false,
             sort_col: InventorySortCol::Quantity,
             sort_desc: true,
-            visible_limit: 80,
+            visible_limit: 120,
         }
     }
 }
@@ -68,6 +70,7 @@ pub struct WorldViewState {
 #[derive(Debug, Clone, Default)]
 pub struct FoundryViewState {
     pub search_query: String,
+    pub grid_mode: bool,
     pub ready_only: bool,
     pub visible_limit: usize,
 }
@@ -76,8 +79,9 @@ impl FoundryViewState {
     pub fn initial() -> Self {
         Self {
             search_query: String::new(),
+            grid_mode: true,
             ready_only: false,
-            visible_limit: 60,
+            visible_limit: 96,
         }
     }
 }
@@ -86,6 +90,7 @@ impl FoundryViewState {
 pub struct MasteryViewState {
     /// `0` = Collection, `1` = Roadmap, `2` = Planned, `3` = Codex, `4` = Incarnon.
     pub active_tab: usize,
+    pub grid_mode: bool,
     pub category_filter: Option<&'static str>,
     pub unmastered_only: bool,
     pub search_query: String,
@@ -96,10 +101,11 @@ impl MasteryViewState {
     pub fn initial() -> Self {
         Self {
             active_tab: 0,
+            grid_mode: true,
             category_filter: None,
             unmastered_only: false,
             search_query: String::new(),
-            visible_limit: 80,
+            visible_limit: 120,
         }
     }
 }
@@ -107,6 +113,7 @@ impl MasteryViewState {
 #[derive(Debug, Clone)]
 pub struct RelicsViewState {
     pub era_filter: Option<&'static str>,
+    pub grid_mode: bool,
     pub owned_only: bool,
     pub hide_vaulted: bool,
     pub quality: RelicQuality,
@@ -119,12 +126,13 @@ impl Default for RelicsViewState {
     fn default() -> Self {
         Self {
             era_filter: None,
+            grid_mode: true,
             owned_only: true,
             hide_vaulted: false,
             quality: RelicQuality::Radiant,
             squad_size: 4,
             search_query: String::new(),
-            visible_limit: 80,
+            visible_limit: 96,
         }
     }
 }

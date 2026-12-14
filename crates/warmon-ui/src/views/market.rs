@@ -1,19 +1,20 @@
-//! Market view (`docs/spec/10-views-market-stats-wiki.md §1`):
-//! 5 tabs (`Browse` + searchable tradable catalog & Ayatan Endo/Plat, `Sell`, `Buy`, `My Rivens`,
-//! `Alerts`), Red/Amber inventory-backing warnings, and click-to-inspect catalog rows.
+//! WFHelper-style Market view (`docs/spec/10-views-market-stats-wiki.md §1`):
+//! 5 tabs (`Browse` + searchable Tradable Catalog card grid & Ayatan Endo/Plat with official icons,
+//! `Sell`, `Buy`, `My Rivens`, `Alerts`), Red/Amber inventory-backing warnings, and click-to-inspect.
 
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, px,
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement,
+    StatefulInteractiveElement, Styled, StyledImage, div, img, px,
 };
 use gpui_kit::assets::IconName;
 use warmon_app::{AlertsState, CatalogState, InventoryState, MarketState};
 use warmon_domain::{MyMarketOrder, RepriceStrategy, compute_reprice_target};
 
 use crate::components::{
-    InspectorTarget, category_accent, empty_state, format_int, item_artwork, kpi_card,
-    section_panel, status_pill, table_row_shell,
+    InspectorTarget, category_accent, empty_state, format_int, game_icon, kpi_card,
+    kpi_card_with_icon, section_panel, status_pill, table_row_shell,
 };
+use crate::image_cache::WarMonImageCache;
 use crate::router::MarketTab;
 use crate::shell::ShellRoot;
 use crate::theme::WarMonTheme;
@@ -125,8 +126,14 @@ pub fn render_market_view(
             },
             theme,
         ))
-        .child(kpi_card(
-            IconName::Store,
+        .child(kpi_card_with_icon(
+            game_icon(
+                catalog,
+                "nav_market",
+                IconName::Store,
+                18.0,
+                theme.palette.primary,
+            ),
             "ACTIVE ORDERS",
             market.my_orders.len().to_string(),
             format!("{} Riven contracts", market.my_riven_contracts.len()),
@@ -142,7 +149,7 @@ pub fn render_market_view(
             theme,
         ));
 
-    let mut root = div().flex().flex_col().gap(px(14.0)).child(kpis);
+    let mut root = div().flex().flex_col().gap(px(12.0)).child(kpis);
     if market.incomplete_bulk_intents > 0 {
         root = root.child(
             div()
@@ -150,7 +157,7 @@ pub fn render_market_view(
                 .rounded(px(8.0))
                 .bg(theme.palette.warning.with_alpha(0.14))
                 .border_1()
-                .border_color(theme.palette.warning.with_alpha(0.4))
+                .border_color(theme.palette.warning.with_alpha(0.45))
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.palette.warning.to_gpui_rgb())
@@ -176,7 +183,7 @@ pub fn render_market_view(
                         || it.name_en.to_ascii_lowercase().contains(&q)
                         || it.category.to_ascii_lowercase().contains(&q)
                 })
-                .take(40)
+                .take(48)
                 .collect();
 
             let mut browse_panel = section_panel(
@@ -184,7 +191,7 @@ pub fn render_market_view(
                 IconName::Store,
                 format!("Tradable Catalog ({} shown)", tradables.len()),
                 Some(status_pill(
-                    "Click row for item details",
+                    "Click any card for item details",
                     theme.palette.muted,
                 )),
             );
@@ -196,17 +203,62 @@ pub fn render_market_view(
                     theme,
                 ));
             } else {
+                let mut cards = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(10.0))
+                    .p(px(12.0));
                 for (idx, item) in tradables.iter().enumerate() {
                     let path_str = item.internal_path.as_str();
                     if catalog.local_icon_for(path_str).is_none() {
                         missing_icons.push(path_str.to_owned());
                     }
+                    let accent = category_accent(&item.category, theme);
                     let inspect_path = item.internal_path.clone();
                     let inspect_item = (*item).clone();
-                    browse_panel = browse_panel.child(
-                        table_row_shell(idx, theme)
+
+                    let art_el: AnyElement =
+                        if let Some(local_path) = catalog.local_icon_for(path_str) {
+                            img(local_path.clone())
+                                .size(px(56.0))
+                                .object_fit(ObjectFit::Contain)
+                                .into_any_element()
+                        } else {
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(40.0))
+                                .rounded(px(8.0))
+                                .bg(accent.with_alpha(0.14))
+                                .border_1()
+                                .border_color(accent.with_alpha(0.35))
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(accent.to_gpui_rgb())
+                                .child(WarMonImageCache::fallback_glyph(&item.category))
+                                .into_any_element()
+                        };
+
+                    cards = cards.child(
+                        div()
                             .id(format!("mkt-browse-{idx}"))
                             .cursor_pointer()
+                            .flex()
+                            .flex_col()
+                            .justify_between()
+                            .w(px(184.0))
+                            .min_h(px(166.0))
+                            .rounded(px(9.0))
+                            .bg(theme.bg_deep().to_gpui_rgb())
+                            .border_1()
+                            .border_color(theme.hairline_border())
+                            .hover(|s| {
+                                s.bg(theme.palette.elevated.to_gpui_rgb())
+                                    .border_color(theme.strong_border())
+                            })
+                            .overflow_hidden()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.open_inspector(
                                     InspectorTarget::ItemDetail {
@@ -216,37 +268,93 @@ pub fn render_market_view(
                                     cx,
                                 );
                             }))
-                            .child(item_artwork(catalog, path_str, &item.category, 30.0, theme))
                             .child(
                                 div()
+                                    .relative()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .h(px(78.0))
+                                    .w_full()
+                                    .bg(theme.palette.surface.to_gpui_rgb())
+                                    .border_b_1()
+                                    .border_color(theme.hairline_border())
+                                    .child(art_el)
+                                    .child(if item.vaulted {
+                                        div()
+                                            .absolute()
+                                            .top(px(6.0))
+                                            .right(px(6.0))
+                                            .child(status_pill("V", theme.semantic.badge_vaulted))
+                                            .into_any_element()
+                                    } else {
+                                        div().into_any_element()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .p(px(9.0))
                                     .flex_1()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.palette.foreground.to_gpui_rgb())
                                     .child(item.name_en.clone()),
                             )
-                            .child(status_pill(
-                                item.category.clone(),
-                                category_accent(&item.category, theme),
-                            ))
-                            .child(if item.vaulted {
-                                status_pill("Vaulted", theme.semantic.badge_vaulted)
-                            } else {
-                                div().into_any_element()
-                            })
                             .child(
                                 div()
-                                    .w(px(74.0))
-                                    .text_right()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.semantic.currency_ducats.to_gpui_rgb())
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .px(px(9.0))
+                                    .py(px(6.0))
+                                    .bg(theme.palette.surface.with_alpha(0.65))
+                                    .border_t_1()
+                                    .border_color(theme.hairline_border())
                                     .child(
-                                        item.ducats
-                                            .map_or_else(|| "—".to_owned(), |d| format!("{d}d")),
-                                    ),
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(accent.to_gpui_rgb())
+                                            .child(item.category.clone()),
+                                    )
+                                    .child(if let Some(d) = item.ducats {
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(3.0))
+                                            .child(game_icon(
+                                                catalog,
+                                                "ducats",
+                                                IconName::Sparkles,
+                                                12.0,
+                                                theme.semantic.currency_ducats,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(
+                                                        theme
+                                                            .semantic
+                                                            .currency_ducats
+                                                            .to_gpui_rgb(),
+                                                    )
+                                                    .child(d.to_string()),
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.palette.muted.to_gpui_rgb())
+                                            .child("—")
+                                            .into_any_element()
+                                    }),
                             ),
                     );
                 }
+                browse_panel = browse_panel.child(cards);
             }
 
             let mut ayatan_panel = section_panel(
@@ -270,19 +378,47 @@ pub fn render_market_view(
                         )
                         .child(
                             div()
-                                .w(px(90.0))
-                                .text_right()
-                                .text_xs()
-                                .text_color(theme.semantic.currency_endo.to_gpui_rgb())
-                                .child(format!("{} Endo", format_int(row.filled_endo))),
+                                .w(px(110.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(4.0))
+                                .child(game_icon(
+                                    catalog,
+                                    "endo",
+                                    IconName::Zap,
+                                    13.0,
+                                    theme.semantic.currency_endo,
+                                ))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.semantic.currency_endo.to_gpui_rgb())
+                                        .child(format_int(row.filled_endo)),
+                                ),
                         )
                         .child(
                             div()
-                                .w(px(64.0))
-                                .text_right()
-                                .text_xs()
-                                .text_color(theme.semantic.currency_plat.to_gpui_rgb())
-                                .child(format!("~{}p", row.est_plat)),
+                                .w(px(74.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(4.0))
+                                .child(game_icon(
+                                    catalog,
+                                    "platinum",
+                                    IconName::Coins,
+                                    13.0,
+                                    theme.semantic.currency_plat,
+                                ))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.semantic.currency_plat.to_gpui_rgb())
+                                        .child(format!("~{}p", row.est_plat)),
+                                ),
                         )
                         .child(status_pill(
                             format!("{:.0} Endo/p", row.endo_per_plat),

@@ -1,11 +1,13 @@
-//! 10-tab `Inventory` view (with real clickable tabs, live search, filters, sortable columns,
-//! local item artwork thumbnails, 8-rule `Safe-to-Sell` pills, and click-to-inspect drawer).
+//! WFHelper-style 10-tab `Inventory` view:
+//! Compact Value Strip, 10 category tabs, single-line Search/Sort/Filter toolbar,
+//! signature high-density Warframe Item Card Grid + List view toggle, local DE item artwork,
+//! 8-rule `Safe-to-Sell` pills, and click-to-inspect drawer.
 
 use std::collections::HashMap;
 
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, px,
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement,
+    StatefulInteractiveElement, Styled, StyledImage, div, img, px,
 };
 use gpui_kit::assets::IconName;
 use warmon_app::{CatalogState, InventoryState};
@@ -15,9 +17,10 @@ use warmon_domain::{
 
 use crate::components::{
     InspectorTarget, category_accent, empty_state, format_compact, format_int, game_icon,
-    item_artwork, kpi_card_with_icon, section_panel, status_pill, table_row_shell, ui_icon,
+    item_artwork, section_panel, status_pill, table_row_shell, ui_icon,
 };
 use crate::i18n::{I18n, MsgKey};
+use crate::image_cache::WarMonImageCache;
 use crate::shell::ShellRoot;
 use crate::theme::WarMonTheme;
 use crate::views::{InventorySortCol, InventoryViewState};
@@ -116,73 +119,7 @@ pub fn render_inventory_view(
     i18n: &I18n,
     cx: &mut Context<ShellRoot>,
 ) -> (AnyElement, Vec<String>) {
-    // 1. Portfolio Currency KPI Strip (official Warframe currency icons)
-    let kpi_strip = div()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .gap(px(10.0))
-        .child(kpi_card_with_icon(
-            game_icon(
-                catalog,
-                "platinum",
-                IconName::Coins,
-                18.0,
-                theme.semantic.currency_plat,
-            ),
-            "PLATINUM",
-            format!("{}p", format_int(inv.currencies.platinum)),
-            "Trade currency balance",
-            theme.semantic.currency_plat,
-            theme,
-        ))
-        .child(kpi_card_with_icon(
-            game_icon(
-                catalog,
-                "ducats",
-                IconName::Sparkles,
-                18.0,
-                theme.semantic.currency_ducats,
-            ),
-            "DUCATS",
-            format_int(inv.currencies.ducats),
-            format!(
-                "{} Aya · {} Vitus",
-                inv.currencies.aya, inv.currencies.vitus_essence
-            ),
-            theme.semantic.currency_ducats,
-            theme,
-        ))
-        .child(kpi_card_with_icon(
-            game_icon(
-                catalog,
-                "credits",
-                IconName::Coins,
-                18.0,
-                theme.semantic.currency_credits,
-            ),
-            "CREDITS",
-            format_compact(inv.currencies.regular_credits),
-            format!("{} exact", format_int(inv.currencies.regular_credits)),
-            theme.semantic.currency_credits,
-            theme,
-        ))
-        .child(kpi_card_with_icon(
-            game_icon(
-                catalog,
-                "endo",
-                IconName::Zap,
-                18.0,
-                theme.semantic.currency_endo,
-            ),
-            "ENDO",
-            format_compact(inv.currencies.endo),
-            format!("{} holdings tracked", format_int(inv.holdings.len() as i64)),
-            theme.semantic.currency_endo,
-            theme,
-        ));
-
-    // Compute per-tab counts once for clean badges.
+    // Compute per-tab counts once
     let mut tab_counts = [0usize; 10];
     let mut cat_cache: HashMap<&str, &str> = HashMap::with_capacity(inv.holdings.len());
     for h in &inv.holdings {
@@ -198,158 +135,7 @@ pub fn render_inventory_view(
         }
     }
 
-    // 2. Interactive 10-tab strip
-    let mut tabs_bar = div()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .gap(px(6.0))
-        .p(px(6.0))
-        .rounded(px(10.0))
-        .bg(theme.palette.surface.to_gpui_rgb())
-        .border_1()
-        .border_color(theme.palette.border.to_gpui_rgb());
-    for (idx, tab) in INVENTORY_TABS.iter().enumerate() {
-        let active = view_state.active_tab == idx;
-        let count = tab_counts[idx];
-        tabs_bar = tabs_bar.child(
-            div()
-                .id(format!("inv-tab-{idx}"))
-                .cursor_pointer()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .px(px(10.0))
-                .py(px(6.0))
-                .rounded(px(7.0))
-                .bg(if active {
-                    theme.palette.primary.with_alpha(0.18)
-                } else {
-                    theme.palette.surface.to_hsla()
-                })
-                .border_1()
-                .border_color(if active {
-                    theme.palette.primary.with_alpha(0.45)
-                } else {
-                    theme.palette.surface.to_hsla()
-                })
-                .hover(|s| {
-                    if active {
-                        s
-                    } else {
-                        s.bg(theme.palette.elevated.to_gpui_rgb())
-                    }
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.view_states.inventory.active_tab = idx;
-                    this.view_states.inventory.visible_limit = 80;
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if active {
-                            theme.palette.primary.to_gpui_rgb()
-                        } else {
-                            theme.palette.foreground.to_gpui_rgb()
-                        })
-                        .child(*tab),
-                )
-                .child(
-                    div()
-                        .px(px(5.0))
-                        .py(px(1.0))
-                        .rounded(px(999.0))
-                        .bg(theme.palette.elevated.to_gpui_rgb())
-                        .text_xs()
-                        .text_color(theme.palette.muted.to_gpui_rgb())
-                        .child(count.to_string()),
-                ),
-        );
-    }
-
-    // 3. Search + Filter Toolbar
-    let toggle_chip = |id: &'static str, label: &'static str, active: bool| {
-        div()
-            .id(id)
-            .cursor_pointer()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(5.0))
-            .px(px(10.0))
-            .py(px(6.0))
-            .rounded(px(7.0))
-            .bg(if active {
-                theme.palette.accent.with_alpha(0.18)
-            } else {
-                theme.palette.elevated.to_hsla()
-            })
-            .border_1()
-            .border_color(if active {
-                theme.palette.accent.with_alpha(0.45)
-            } else {
-                theme.palette.border.to_hsla()
-            })
-            .text_xs()
-            .font_weight(if active {
-                FontWeight::SEMIBOLD
-            } else {
-                FontWeight::NORMAL
-            })
-            .text_color(if active {
-                theme.palette.accent.to_gpui_rgb()
-            } else {
-                theme.palette.foreground.to_gpui_rgb()
-            })
-            .child(label)
-    };
-
-    let toolbar = div()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap(px(8.0))
-        .child(div().flex_1().min_w(px(240.0)).child(search_slot))
-        .child(
-            toggle_chip(
-                "inv-filter-safe",
-                "Safe to Sell",
-                view_state.safe_to_sell_only,
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.view_states.inventory.safe_to_sell_only =
-                    !this.view_states.inventory.safe_to_sell_only;
-                cx.notify();
-            })),
-        )
-        .child(
-            toggle_chip("inv-filter-tradable", "Tradable", view_state.tradable_only).on_click(
-                cx.listener(|this, _, _, cx| {
-                    this.view_states.inventory.tradable_only =
-                        !this.view_states.inventory.tradable_only;
-                    cx.notify();
-                }),
-            ),
-        )
-        .child(
-            toggle_chip("inv-filter-vaulted", "Vaulted", view_state.vaulted_only).on_click(
-                cx.listener(|this, _, _, cx| {
-                    this.view_states.inventory.vaulted_only =
-                        !this.view_states.inventory.vaulted_only;
-                    cx.notify();
-                }),
-            ),
-        );
-
-    // 4. Filter, enrich, and sort holdings
+    // Filter, enrich, and sort holdings
     let rules = SafeToSellRules::default();
     let q = view_state.search_query.trim().to_ascii_lowercase();
     let mut rows: Vec<EnrichedRow<'_>> = inv
@@ -424,9 +210,222 @@ pub fn render_inventory_view(
         .iter()
         .map(|r| i64::from(r.ducats) * r.holding.quantity.max(0))
         .sum();
+    let sellable_items_count = rows.iter().filter(|r| r.sellable > 0).count();
 
-    // 5. Dense Sortable Holdings Table
-    let sort_header = |id: &'static str, label: &'static str, col: InventorySortCol| {
+    // 1. Compact WFHelper Value Strip (keeps items immediately visible above the fold!)
+    let val_chip = |icon_key: &str,
+                    fallback: IconName,
+                    label: &str,
+                    value: String,
+                    color: crate::theme::HexColor| {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(7.0))
+            .bg(theme.bg_deep().to_gpui_rgb())
+            .border_1()
+            .border_color(theme.hairline_border())
+            .child(game_icon(catalog, icon_key, fallback, 16.0, color))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.palette.muted.to_gpui_rgb())
+                    .child(label.to_owned()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(color.to_gpui_rgb())
+                    .child(value),
+            )
+    };
+
+    let value_strip = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .p(px(10.0))
+        .rounded(px(10.0))
+        .bg(theme.palette.surface.to_gpui_rgb())
+        .border_1()
+        .border_color(theme.hairline_border())
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(val_chip(
+                    "platinum",
+                    IconName::Coins,
+                    "Plat",
+                    format!("{}p", format_int(inv.currencies.platinum)),
+                    theme.semantic.currency_plat,
+                ))
+                .child(val_chip(
+                    "ducats",
+                    IconName::Sparkles,
+                    "Ducats",
+                    format_int(inv.currencies.ducats),
+                    theme.semantic.currency_ducats,
+                ))
+                .child(val_chip(
+                    "credits",
+                    IconName::Coins,
+                    "Credits",
+                    format_compact(inv.currencies.regular_credits),
+                    theme.semantic.currency_credits,
+                ))
+                .child(val_chip(
+                    "endo",
+                    IconName::Zap,
+                    "Endo",
+                    format_compact(inv.currencies.endo),
+                    theme.semantic.currency_endo,
+                ))
+                .child(val_chip(
+                    "aya",
+                    IconName::Sparkles,
+                    "Aya",
+                    format_int(inv.currencies.aya),
+                    theme.semantic.currency_aya,
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(status_pill(
+                    format!("In-View: {}d", format_int(total_ducats_matched)),
+                    theme.semantic.currency_ducats,
+                ))
+                .child(status_pill(
+                    format!("{sellable_items_count} Safe-to-Sell"),
+                    theme.palette.success,
+                )),
+        );
+
+    // 2. Interactive 10-tab strip (WFHelper golden accent underline style)
+    let mut tabs_bar = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .gap(px(4.0))
+        .p(px(5.0))
+        .rounded(px(10.0))
+        .bg(theme.bg_deep().to_gpui_rgb())
+        .border_1()
+        .border_color(theme.hairline_border());
+    for (idx, tab) in INVENTORY_TABS.iter().enumerate() {
+        let active = view_state.active_tab == idx;
+        let count = tab_counts[idx];
+        tabs_bar = tabs_bar.child(
+            div()
+                .id(format!("inv-tab-{idx}"))
+                .cursor_pointer()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(7.0))
+                .bg(if active {
+                    theme.palette.primary.with_alpha(0.16)
+                } else {
+                    theme.bg_deep().to_hsla()
+                })
+                .border_1()
+                .border_color(if active {
+                    theme.strong_border()
+                } else {
+                    theme.bg_deep().to_hsla()
+                })
+                .hover(|s| {
+                    if active {
+                        s
+                    } else {
+                        s.bg(theme.palette.surface.to_gpui_rgb())
+                    }
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.view_states.inventory.active_tab = idx;
+                    this.view_states.inventory.visible_limit = 120;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(if active {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if active {
+                            theme.palette.primary.to_gpui_rgb()
+                        } else {
+                            theme.palette.foreground.to_gpui_rgb()
+                        })
+                        .child(*tab),
+                )
+                .child(
+                    div()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(999.0))
+                        .bg(theme.palette.surface.to_gpui_rgb())
+                        .text_xs()
+                        .text_color(theme.palette.muted.to_gpui_rgb())
+                        .child(count.to_string()),
+                ),
+        );
+    }
+
+    // 3. Search + Grid/List Switch + Sort + Filters Toolbar
+    let toggle_chip = |id: &'static str, label: &'static str, active: bool| {
+        div()
+            .id(id)
+            .cursor_pointer()
+            .px(px(9.0))
+            .py(px(6.0))
+            .rounded(px(7.0))
+            .bg(if active {
+                theme.palette.primary.with_alpha(0.18)
+            } else {
+                theme.palette.surface.to_hsla()
+            })
+            .border_1()
+            .border_color(if active {
+                theme.strong_border()
+            } else {
+                theme.hairline_border()
+            })
+            .text_xs()
+            .font_weight(if active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(if active {
+                theme.palette.primary.to_gpui_rgb()
+            } else {
+                theme.palette.foreground.to_gpui_rgb()
+            })
+            .child(label)
+    };
+
+    let sort_pill = |id: &'static str, label: &'static str, col: InventorySortCol| {
         let active = view_state.sort_col == col;
         let arrow = if active {
             if view_state.sort_desc { " ↓" } else { " ↑" }
@@ -436,8 +435,26 @@ pub fn render_inventory_view(
         div()
             .id(id)
             .cursor_pointer()
+            .px(px(8.0))
+            .py(px(5.0))
+            .rounded(px(6.0))
+            .bg(if active {
+                theme.palette.elevated.to_gpui_rgb()
+            } else {
+                theme.bg_deep().to_gpui_rgb()
+            })
+            .border_1()
+            .border_color(if active {
+                theme.strong_border()
+            } else {
+                theme.hairline_border()
+            })
             .text_xs()
-            .font_weight(FontWeight::SEMIBOLD)
+            .font_weight(if active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::NORMAL
+            })
             .text_color(if active {
                 theme.palette.primary.to_gpui_rgb()
             } else {
@@ -456,30 +473,130 @@ pub fn render_inventory_view(
             .child(format!("{label}{arrow}"))
     };
 
-    let mut panel = section_panel(
-        theme,
-        IconName::Package,
-        format!(
-            "{} ({} items)",
-            INVENTORY_TABS[view_state.active_tab],
-            format_int(total_matched as i64)
-        ),
-        Some(
+    let grid_mode = view_state.grid_mode;
+    let view_switch = div()
+        .flex()
+        .flex_row()
+        .rounded(px(7.0))
+        .bg(theme.bg_deep().to_gpui_rgb())
+        .border_1()
+        .border_color(theme.hairline_border())
+        .overflow_hidden()
+        .child(
             div()
+                .id("inv-view-grid")
+                .cursor_pointer()
                 .flex()
-                .flex_row()
-                .gap(px(6.0))
-                .child(status_pill(
-                    format!("{} Ducat Value", format_int(total_ducats_matched)),
-                    theme.semantic.currency_ducats,
-                ))
-                .into_any_element(),
-        ),
-    );
+                .items_center()
+                .justify_center()
+                .px(px(9.0))
+                .py(px(6.0))
+                .bg(if grid_mode {
+                    theme.palette.primary.with_alpha(0.20)
+                } else {
+                    theme.bg_deep().to_hsla()
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.view_states.inventory.grid_mode = true;
+                    cx.notify();
+                }))
+                .child(ui_icon(
+                    IconName::LayoutGrid,
+                    14.0,
+                    if grid_mode {
+                        theme.palette.primary
+                    } else {
+                        theme.palette.muted
+                    },
+                )),
+        )
+        .child(
+            div()
+                .id("inv-view-list")
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(9.0))
+                .py(px(6.0))
+                .bg(if grid_mode {
+                    theme.bg_deep().to_hsla()
+                } else {
+                    theme.palette.primary.with_alpha(0.20)
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.view_states.inventory.grid_mode = false;
+                    cx.notify();
+                }))
+                .child(ui_icon(
+                    IconName::LayoutList,
+                    14.0,
+                    if grid_mode {
+                        theme.palette.muted
+                    } else {
+                        theme.palette.primary
+                    },
+                )),
+        );
 
+    let toolbar = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.0))
+        .child(div().flex_1().min_w(px(220.0)).child(search_slot))
+        .child(view_switch)
+        .child(sort_pill("inv-sort-qty", "Qty", InventorySortCol::Quantity))
+        .child(sort_pill("inv-sort-name", "Name", InventorySortCol::Name))
+        .child(sort_pill(
+            "inv-sort-ducats",
+            "Ducats",
+            InventorySortCol::Ducats,
+        ))
+        .child(
+            toggle_chip(
+                "inv-filter-safe",
+                "Safe to Sell",
+                view_state.safe_to_sell_only,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.view_states.inventory.safe_to_sell_only =
+                    !this.view_states.inventory.safe_to_sell_only;
+                cx.notify();
+            })),
+        )
+        .child(
+            toggle_chip("inv-filter-tradable", "Tradable", view_state.tradable_only).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.view_states.inventory.tradable_only =
+                        !this.view_states.inventory.tradable_only;
+                    cx.notify();
+                }),
+            ),
+        )
+        .child(
+            toggle_chip("inv-filter-vaulted", "Vaulted", view_state.vaulted_only).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.view_states.inventory.vaulted_only =
+                        !this.view_states.inventory.vaulted_only;
+                    cx.notify();
+                }),
+            ),
+        );
+
+    // 4. Render Card Grid (WFHelper default!) OR Dense List
     let mut missing_icons = Vec::new();
-    if rows.is_empty() {
-        panel = panel.child(empty_state(
+    let limit = view_state.visible_limit;
+
+    let content_el: AnyElement = if rows.is_empty() {
+        section_panel(
+            theme,
+            IconName::Package,
+            format!("{} (0 items)", INVENTORY_TABS[view_state.active_tab]),
+            None,
+        )
+        .child(empty_state(
             IconName::Package,
             if inv.holdings.is_empty() {
                 "Inventory Empty"
@@ -492,56 +609,22 @@ pub fn render_inventory_view(
                 "Adjust your search query, tab, or filter chips."
             },
             theme,
-        ));
-    } else {
-        panel = panel.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .px(px(14.0))
-                .py(px(8.0))
-                .bg(theme.palette.elevated.to_gpui_rgb())
-                .border_b_1()
-                .border_color(theme.palette.border.to_gpui_rgb())
-                .child(div().flex_1().child(sort_header(
-                    "inv-sort-name",
-                    "ITEM",
-                    InventorySortCol::Name,
-                )))
-                .child(div().w(px(110.0)).child(sort_header(
-                    "inv-sort-cat",
-                    "CATEGORY",
-                    InventorySortCol::Category,
-                )))
-                .child(div().w(px(82.0)).text_right().child(sort_header(
-                    "inv-sort-qty",
-                    "QTY",
-                    InventorySortCol::Quantity,
-                )))
-                .child(div().w(px(82.0)).text_right().child(sort_header(
-                    "inv-sort-ducats",
-                    "DUCATS",
-                    InventorySortCol::Ducats,
-                )))
-                .child(div().w(px(130.0)).text_right().child(sort_header(
-                    "inv-sort-safe",
-                    "SELL STATUS",
-                    InventorySortCol::Sellable,
-                ))),
-        );
-
-        let limit = view_state.visible_limit;
+        ))
+        .into_any_element()
+    } else if grid_mode {
+        let mut grid = div().flex().flex_row().flex_wrap().gap(px(10.0));
         for (idx, row) in rows.iter().take(limit).enumerate() {
             let path_str = row.holding.internal_path.as_str();
             if catalog.local_icon_for(path_str).is_none() {
                 missing_icons.push(path_str.to_owned());
             }
+            let accent = category_accent(&row.category, theme);
+            let inspect_path = row.holding.internal_path.clone();
+            let inspect_item = catalog.lookup_item(path_str).cloned();
 
             let mut meta_parts = Vec::new();
             if row.holding.mod_rank > 0 {
-                meta_parts.push(format!("Rank {}", row.holding.mod_rank));
+                meta_parts.push(format!("R{}", row.holding.mod_rank));
             }
             if !row.holding.subtype.is_empty() {
                 meta_parts.push(row.holding.subtype.clone());
@@ -549,13 +632,263 @@ pub fn render_inventory_view(
             if let Some(forma) = row.holding.forma_count
                 && forma > 0
             {
-                meta_parts.push(format!("{forma} Forma"));
+                meta_parts.push(format!("{forma}F"));
             }
             if row.holding.equipped {
                 meta_parts.push("Equipped".to_owned());
             }
-            let subtitle = meta_parts.join(" · ");
+            let sub_meta = meta_parts.join(" · ");
 
+            let art_hero: AnyElement = if let Some(local_path) = catalog.local_icon_for(path_str) {
+                img(local_path.clone())
+                    .size(px(68.0))
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(46.0))
+                    .rounded(px(8.0))
+                    .bg(accent.with_alpha(0.14))
+                    .border_1()
+                    .border_color(accent.with_alpha(0.35))
+                    .text_sm()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(accent.to_gpui_rgb())
+                    .child(WarMonImageCache::fallback_glyph(&row.category))
+                    .into_any_element()
+            };
+
+            grid = grid.child(
+                div()
+                    .id(format!("inv-card-{idx}"))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .w(px(174.0))
+                    .min_h(px(192.0))
+                    .rounded(px(10.0))
+                    .bg(theme.palette.surface.to_gpui_rgb())
+                    .border_1()
+                    .border_color(theme.hairline_border())
+                    .hover(|s| {
+                        s.bg(theme.palette.elevated.to_gpui_rgb())
+                            .border_color(theme.strong_border())
+                    })
+                    .overflow_hidden()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_inspector(
+                            InspectorTarget::ItemDetail {
+                                internal_path: inspect_path.clone(),
+                                item: inspect_item.clone(),
+                            },
+                            cx,
+                        );
+                    }))
+                    // Artwork header showcase (deep obsidian well with overlay qty/status badges)
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .h(px(94.0))
+                            .w_full()
+                            .bg(theme.bg_deep().to_gpui_rgb())
+                            .border_b_1()
+                            .border_color(theme.hairline_border())
+                            .child(art_hero)
+                            .child(
+                                // Top bar inside showcase: vaulted/sell badge left, qty right
+                                div()
+                                    .absolute()
+                                    .top(px(6.0))
+                                    .left(px(6.0))
+                                    .right(px(6.0))
+                                    .flex()
+                                    .flex_row()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(if row.vaulted {
+                                        div()
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(theme.semantic.badge_vaulted.with_alpha(0.22))
+                                            .border_1()
+                                            .border_color(
+                                                theme.semantic.badge_vaulted.with_alpha(0.5),
+                                            )
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme.semantic.badge_vaulted.to_gpui_rgb())
+                                            .child("V")
+                                            .into_any_element()
+                                    } else if row.sellable > 0 {
+                                        div()
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(theme.palette.success.with_alpha(0.18))
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme.palette.success.to_gpui_rgb())
+                                            .child(format!("+{}", row.sellable))
+                                            .into_any_element()
+                                    } else {
+                                        div().into_any_element()
+                                    })
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded(px(5.0))
+                                            .bg(theme.palette.surface.with_alpha(0.92))
+                                            .border_1()
+                                            .border_color(theme.hairline_border())
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme.palette.foreground.to_gpui_rgb())
+                                            .child(format!("×{}", format_compact(row.holding.quantity))),
+                                    ),
+                            ),
+                    )
+                    // Card title + micro meta
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .p(px(9.0))
+                            .flex_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.palette.foreground.to_gpui_rgb())
+                                    .child(row.display_name.clone()),
+                            )
+                            .child(if sub_meta.is_empty() {
+                                div().into_any_element()
+                            } else {
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.palette.muted.to_gpui_rgb())
+                                    .child(sub_meta)
+                                    .into_any_element()
+                            }),
+                    )
+                    // Card footer: Category + Ducats
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .px(px(9.0))
+                            .py(px(6.0))
+                            .bg(theme.bg_deep().with_alpha(0.45))
+                            .border_t_1()
+                            .border_color(theme.hairline_border())
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(accent.to_gpui_rgb())
+                                    .child(row.category.clone()),
+                            )
+                            .child(if row.ducats > 0 {
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .child(game_icon(
+                                        catalog,
+                                        "ducats",
+                                        IconName::Sparkles,
+                                        12.0,
+                                        theme.semantic.currency_ducats,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(
+                                                theme.semantic.currency_ducats.to_gpui_rgb(),
+                                            )
+                                            .child(row.ducats.to_string()),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .text_xs()
+                                    .text_color(if row.sellable > 0 {
+                                        theme.palette.success.to_gpui_rgb()
+                                    } else {
+                                        theme.palette.muted.to_gpui_rgb()
+                                    })
+                                    .child(if row.sellable > 0 { "Safe" } else { "Keep" })
+                                    .into_any_element()
+                            }),
+                    ),
+            );
+        }
+
+        let mut wrap = div().flex().flex_col().gap(px(12.0)).child(grid);
+        if total_matched > limit {
+            let remaining = total_matched - limit;
+            wrap = wrap.child(
+                div().flex().justify_center().pt(px(4.0)).child(
+                    div()
+                        .id("inv-show-more")
+                        .cursor_pointer()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .px(px(16.0))
+                        .py(px(7.0))
+                        .rounded(px(8.0))
+                        .bg(theme.palette.surface.to_gpui_rgb())
+                        .border_1()
+                        .border_color(theme.strong_border())
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.palette.primary.to_gpui_rgb())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.view_states.inventory.visible_limit += 120;
+                            cx.notify();
+                        }))
+                        .child(ui_icon(IconName::ChevronDown, 14.0, theme.palette.primary))
+                        .child(format!("Load 120 More ({remaining} remaining)")),
+                ),
+            );
+        }
+        wrap.into_any_element()
+    } else {
+        let mut panel = section_panel(
+            theme,
+            IconName::Package,
+            format!(
+                "{} ({} items)",
+                INVENTORY_TABS[view_state.active_tab],
+                format_int(total_matched as i64)
+            ),
+            Some(status_pill(
+                format!("{} Ducat Value", format_int(total_ducats_matched)),
+                theme.semantic.currency_ducats,
+            )),
+        );
+        for (idx, row) in rows.iter().take(limit).enumerate() {
+            let path_str = row.holding.internal_path.as_str();
+            if catalog.local_icon_for(path_str).is_none() {
+                missing_icons.push(path_str.to_owned());
+            }
             let sell_str = row.sellable.to_string();
             let sell_badge = if row.sellable > 0 {
                 status_pill(
@@ -565,7 +898,6 @@ pub fn render_inventory_view(
             } else {
                 status_pill(i18n.t(MsgKey::InventoryReserved), theme.palette.warning)
             };
-
             let inspect_path = row.holding.internal_path.clone();
             let inspect_item = catalog.lookup_item(path_str).cloned();
 
@@ -582,125 +914,56 @@ pub fn render_inventory_view(
                             cx,
                         );
                     }))
+                    .child(item_artwork(catalog, path_str, &row.category, 34.0, theme))
                     .child(
                         div()
                             .flex_1()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(10.0))
-                            .child(item_artwork(catalog, path_str, &row.category, 32.0, theme))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(
-                                                        theme.palette.foreground.to_gpui_rgb(),
-                                                    )
-                                                    .child(row.display_name.clone()),
-                                            )
-                                            .child(if row.vaulted {
-                                                status_pill("Vaulted", theme.semantic.badge_vaulted)
-                                            } else {
-                                                div().into_any_element()
-                                            }),
-                                    )
-                                    .child(if subtitle.is_empty() {
-                                        div().into_any_element()
-                                    } else {
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.palette.muted.to_gpui_rgb())
-                                            .child(subtitle)
-                                            .into_any_element()
-                                    }),
-                            ),
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(row.display_name.clone()),
                     )
-                    .child(div().w(px(110.0)).child(status_pill(
+                    .child(div().w(px(108.0)).child(status_pill(
                         row.category.clone(),
                         category_accent(&row.category, theme),
                     )))
                     .child(
                         div()
-                            .w(px(82.0))
+                            .w(px(80.0))
                             .text_right()
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(theme.palette.foreground.to_gpui_rgb())
                             .child(format!("×{}", format_int(row.holding.quantity))),
                     )
                     .child(
                         div()
-                            .w(px(82.0))
-                            .text_right()
+                            .w(px(74.0))
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .items_center()
+                            .gap(px(4.0))
                             .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if row.ducats > 0 {
-                                theme.semantic.currency_ducats.to_gpui_rgb()
-                            } else {
-                                theme.palette.muted.to_gpui_rgb()
-                            })
+                            .text_color(theme.semantic.currency_ducats.to_gpui_rgb())
                             .child(if row.ducats > 0 {
                                 format!("{}d", row.ducats)
                             } else {
                                 "—".to_owned()
                             }),
                     )
-                    .child(div().w(px(130.0)).flex().justify_end().child(sell_badge)),
+                    .child(div().w(px(124.0)).flex().justify_end().child(sell_badge)),
             );
         }
-
-        if total_matched > limit {
-            let remaining = total_matched - limit;
-            panel = panel.child(
-                div().flex().justify_center().p(px(12.0)).child(
-                    div()
-                        .id("inv-show-more")
-                        .cursor_pointer()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .px(px(16.0))
-                        .py(px(7.0))
-                        .rounded(px(8.0))
-                        .bg(theme.palette.elevated.to_gpui_rgb())
-                        .border_1()
-                        .border_color(theme.palette.border.to_gpui_rgb())
-                        .hover(|s| s.border_color(theme.palette.primary.to_gpui_rgb()))
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.palette.primary.to_gpui_rgb())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.view_states.inventory.visible_limit += 100;
-                            cx.notify();
-                        }))
-                        .child(ui_icon(IconName::ChevronDown, 14.0, theme.palette.primary))
-                        .child(format!("Show 100 More ({remaining} remaining)")),
-                ),
-            );
-        }
-    }
+        panel.into_any_element()
+    };
 
     let root = div()
         .flex()
         .flex_col()
-        .gap(px(14.0))
-        .child(kpi_strip)
+        .gap(px(12.0))
+        .child(value_strip)
         .child(tabs_bar)
         .child(toolbar)
-        .child(panel)
+        .child(content_el)
         .into_any_element();
 
     (root, missing_icons)

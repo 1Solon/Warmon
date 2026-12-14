@@ -290,7 +290,7 @@ impl ShellRoot {
         for key in keys {
             if self.requested_icons.insert(key.clone()) {
                 batch.push(key);
-                if batch.len() >= 36 {
+                if batch.len() >= 120 {
                     break;
                 }
             }
@@ -556,9 +556,9 @@ impl ShellRoot {
             .h(px(46.0))
             .flex_shrink_0()
             .px(px(14.0))
-            .bg(theme.palette.surface.to_gpui_rgb())
+            .bg(theme.bg_deep().to_gpui_rgb())
             .border_b_1()
-            .border_color(theme.palette.border.to_gpui_rgb())
+            .border_color(theme.hairline_border())
             .child(
                 div()
                     .flex()
@@ -871,19 +871,19 @@ impl ShellRoot {
                     .bg(if is_active {
                         theme.palette.primary.with_alpha(0.14)
                     } else {
-                        theme.palette.surface.to_hsla()
+                        theme.bg_deep().to_hsla()
                     })
                     .border_l_2()
                     .border_color(if is_active {
                         theme.palette.primary.to_hsla()
                     } else {
-                        theme.palette.surface.to_hsla()
+                        theme.bg_deep().to_hsla()
                     })
                     .hover(|s| {
                         if is_active {
                             s
                         } else {
-                            s.bg(theme.palette.elevated.to_gpui_rgb())
+                            s.bg(theme.bg_hover().to_gpui_rgb())
                         }
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1021,11 +1021,11 @@ impl ShellRoot {
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .w(px(if self.sidebar_collapsed { 56.0 } else { 212.0 }))
+            .w(px(if self.sidebar_collapsed { 64.0 } else { 208.0 }))
             .h_full()
-            .bg(theme.palette.surface.to_gpui_rgb())
+            .bg(theme.bg_deep().to_gpui_rgb())
             .border_r_1()
-            .border_color(theme.palette.border.to_gpui_rgb())
+            .border_color(theme.hairline_border())
             .child(nav_scroll)
             .child(footer)
             .into_any_element()

@@ -226,14 +226,14 @@ pub fn item_artwork(
             .justify_center()
             .flex_shrink_0()
             .size(px(size_px))
-            .rounded(px(6.0))
-            .bg(theme.palette.background.to_gpui_rgb())
+            .rounded(px(8.0))
+            .bg(theme.bg_deep().to_gpui_rgb())
             .border_1()
-            .border_color(theme.palette.border.to_gpui_rgb())
+            .border_color(theme.hairline_border())
             .overflow_hidden()
             .child(
                 img(local_path.clone())
-                    .size(px((size_px - 4.0).max(16.0)))
+                    .size(px((size_px - 6.0).max(16.0)))
                     .object_fit(ObjectFit::Contain),
             )
             .into_any_element();
@@ -273,7 +273,7 @@ pub fn page_header_with_icon(
         .gap(px(12.0))
         .pb(px(10.0))
         .border_b_1()
-        .border_color(theme.palette.border.to_gpui_rgb())
+        .border_color(theme.hairline_border())
         .child(
             div()
                 .flex()
@@ -354,7 +354,8 @@ pub fn kpi_card_with_icon(
         .rounded(px(10.0))
         .bg(theme.palette.surface.to_gpui_rgb())
         .border_1()
-        .border_color(theme.palette.border.to_gpui_rgb())
+        .border_color(theme.hairline_border())
+        .hover(|s| s.border_color(theme.strong_border()))
         .child(
             div()
                 .flex()
@@ -428,8 +429,9 @@ pub fn section_panel(
         .gap(px(8.0))
         .px(px(14.0))
         .py(px(10.0))
+        .bg(theme.bg_deep().with_alpha(0.45))
         .border_b_1()
-        .border_color(theme.palette.border.to_gpui_rgb())
+        .border_color(theme.hairline_border())
         .child(
             div()
                 .flex()
@@ -455,7 +457,7 @@ pub fn section_panel(
         .rounded(px(10.0))
         .bg(theme.palette.surface.to_gpui_rgb())
         .border_1()
-        .border_color(theme.palette.border.to_gpui_rgb())
+        .border_color(theme.hairline_border())
         .overflow_hidden()
         .child(header)
 }
@@ -470,7 +472,8 @@ pub fn section_card(theme: &WarMonTheme, title: impl Into<String>) -> Div {
         .rounded(px(10.0))
         .bg(theme.palette.surface.to_gpui_rgb())
         .border_1()
-        .border_color(theme.palette.border.to_gpui_rgb())
+        .border_color(theme.hairline_border())
+        .hover(|s| s.border_color(theme.strong_border()))
         .child(
             div()
                 .flex()
@@ -573,8 +576,8 @@ pub fn table_row_shell(index: usize, theme: &WarMonTheme) -> Div {
         .py(px(8.0))
         .bg(row_bg)
         .border_b_1()
-        .border_color(theme.palette.border.with_alpha(0.45))
-        .hover(|s| s.bg(theme.palette.elevated.to_gpui_rgb()))
+        .border_color(theme.hairline_border())
+        .hover(|s| s.bg(theme.bg_hover().to_gpui_rgb()))
 }
 
 /// Render the unified right-hand inspector sheet body for `InspectorTarget`.
