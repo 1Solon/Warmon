@@ -25,7 +25,7 @@ const NAV_ICONS: &[(&str, &[u8])] = &[
     nav_icon!("market_analysis.png"),
     nav_icon!("relics.png"),
     nav_icon!("rivens.png"),
-    nav_icon!("run_analysis.webp"),
+    nav_icon!("run_analysis.png"),
     nav_icon!("settings.png"),
 ];
 

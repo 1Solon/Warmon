@@ -59,7 +59,7 @@ pub fn nav_look(entry: NavEntry) -> NavLook {
         NavEntry::Rivens => (MsgKey::NavRivens, NavIcon::Bundled("nav/rivens.png")),
         NavEntry::RunAnalysis => (
             MsgKey::NavRunAnalysis,
-            NavIcon::Bundled("nav/run_analysis.webp"),
+            NavIcon::Bundled("nav/run_analysis.png"),
         ),
         NavEntry::Missions => (
             MsgKey::NavMissions,
@@ -134,6 +134,28 @@ mod tests {
                 !matches!(nav_look(entry).icon, NavIcon::Bundled(_)),
                 "{entry:?} should keep WarMon's icon"
             );
+        }
+    }
+
+    /// GPUI shrinks images without smoothing, so a 512px icon drawn at 24px drops thin lines.
+    /// Bundled icons are pre-scaled to 2x the **Sidebar** size with a transparent margin, so
+    /// nothing at the artwork's edge is lost.
+    #[test]
+    fn bundled_nav_icons_are_prescaled_with_a_transparent_margin() {
+        for entry in NavEntry::ALL {
+            let NavIcon::Bundled(path) = nav_look(entry).icon else {
+                continue;
+            };
+            let bytes = WarMonAssets.load(path).expect("load").expect("present");
+            let icon = image::load_from_memory(&bytes)
+                .unwrap_or_else(|e| panic!("{entry:?} icon does not decode: {e}"))
+                .to_rgba8();
+            assert_eq!(icon.dimensions(), (48, 48), "{entry:?} icon size");
+            let edge_opaque = icon
+                .enumerate_pixels()
+                .filter(|(x, y, _)| *x < 2 || *y < 2 || *x >= 46 || *y >= 46)
+                .any(|(_, _, px)| px[3] != 0);
+            assert!(!edge_opaque, "{entry:?} icon touches its edge");
         }
     }
 }
