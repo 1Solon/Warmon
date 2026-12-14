@@ -30,9 +30,11 @@ pub use catalog::{
     RivenAttributeMeta, RivenGoodRoll, RivenWeaponMeta, SeedBundle, WfmCatalogItem, WfmSetPart,
 };
 pub use config::{
-    AnchorCorner, AppConfig, ContentDensity, HotkeyConfig, LandingRoutePref, NotificationsConfig,
-    OverlayAnchor, OverlayConfig, OverlayRole, OverlayRoleConfig, PopoutWindowSpec, SoundMode,
-    SourceRoutePref, WebhookTargetMeta, WorkspaceLayout, WorkspacesConfig,
+    AnchorCorner, AppConfig, ContentDensity, DEFAULT_SIDEBAR_ORDER, HotkeyConfig, LandingRoutePref,
+    NotificationsConfig, OverlayAnchor, OverlayConfig, OverlayRole, OverlayRoleConfig,
+    PopoutWindowSpec, SIDEBAR_RAIL_WIDTH, SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX,
+    SIDEBAR_WIDTH_MIN, SidebarDrag, SoundMode, SourceRoutePref, WebhookTargetMeta, WorkspaceLayout,
+    WorkspacesConfig, sidebar_drag_outcome,
 };
 pub use dailies::{
     AutoDailiesSnapshot, AutoTaskProgress, BUILTIN_CHECKLIST_TASKS, BuiltinTaskDef,

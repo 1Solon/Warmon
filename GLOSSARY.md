@@ -215,8 +215,22 @@ _Avoid_: alert log, toast history
 A named outbound HTTPS destination (Discord or generic JSON) with its own subscribed **Notification Sources** and protected endpoint URL.
 _Avoid_: webhook channel, hook config
 
+### Navigation
+
+**Sidebar**:
+The app's main navigation panel: a flat, user-orderable list of **Nav Entries**, with Settings pinned below it. Its width, order and collapsed state belong to the active **Workspace**.
+_Avoid_: nav bar, menu, drawer
+
+**Rail**:
+The **Sidebar** collapsed to an icon-only strip, reached with the collapse control or by dragging the **Sidebar** narrower than its expanded minimum.
+_Avoid_: mini sidebar, collapsed nav
+
+**Nav Entry**:
+One row of the **Sidebar** that opens a top-level view; Settings is a **Nav Entry** pinned below the list.
+_Avoid_: tab, nav item, menu item
+
 **Workspace**:
-A named user-saved arrangement of sidebar configuration, view layouts, filter bars, and pinned popout windows.
+A named user-saved arrangement of **Sidebar** configuration, view layouts, filter bars, and pinned popout windows.
 
 ### Imports, Exports & Privacy
 

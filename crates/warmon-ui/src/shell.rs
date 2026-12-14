@@ -6,14 +6,19 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+    AnyElement, AppContext, Context, CursorStyle, DragMoveEvent, Entity, FontWeight,
+    ImgResourceLoader, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
+    Render, Resource, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use warmon_app::{AppCommand, AppEvent, AppHandle, WikiSearchMode, WikiSearchResult};
-use warmon_domain::{AppConfig, InventorySource};
+use warmon_domain::{
+    AppConfig, DEFAULT_SIDEBAR_ORDER, InventorySource, SIDEBAR_RAIL_WIDTH, SIDEBAR_WIDTH_DEFAULT,
+    SidebarDrag, WorkspacesConfig, sidebar_drag_outcome,
+};
 
 use crate::components::{
     InspectorTarget, format_compact, format_int, game_icon, page_header, page_header_with_icon,
@@ -37,6 +42,10 @@ pub struct ShellRoot {
     i18n: I18n,
     history: RouteHistory,
     sidebar_collapsed: bool,
+    /// Last expanded **Sidebar** width in px; kept while collapsed to the **Rail**.
+    sidebar_width: u16,
+    /// Live pointer x (px) while the **Sidebar** resize grip is being dragged.
+    sidebar_drag_x: Option<f32>,
     command_palette_open: bool,
     notifications_open: bool,
     setup_step: usize,
@@ -74,6 +83,7 @@ impl ShellRoot {
         let initial_route =
             initial_route_override.unwrap_or_else(|| Route::smart_landing(&initial_cfg.config));
         let i18n = I18n::new(initial_cfg.config.ui_locale.clone());
+        predecode_sidebar_icons(cx);
 
         cx.observe(&store.world, |_, _, cx| cx.notify()).detach();
         cx.observe(&store.catalog, |_, _, cx| cx.notify()).detach();
@@ -246,6 +256,8 @@ impl ShellRoot {
             i18n,
             history: RouteHistory::new(initial_route),
             sidebar_collapsed: initial_cfg.workspaces.active().sidebar_collapsed,
+            sidebar_width: initial_cfg.workspaces.active().expanded_sidebar_width(),
+            sidebar_drag_x: None,
             command_palette_open: false,
             notifications_open: false,
             setup_step: 0,
@@ -353,6 +365,70 @@ impl ShellRoot {
         mutate(&mut cfg);
         self.app.dispatch(AppCommand::UpdateConfig(Box::new(cfg)));
         cx.notify();
+    }
+
+    fn update_active_workspace(
+        &mut self,
+        mutate: impl FnOnce(&mut warmon_domain::WorkspaceLayout),
+        cx: &mut Context<Self>,
+    ) {
+        let store = cx.global::<UiStore>();
+        let mut workspaces: WorkspacesConfig = store.config.read(cx).snapshot().workspaces.clone();
+        mutate(workspaces.active_mut());
+        self.app
+            .dispatch(AppCommand::UpdateWorkspaces(Box::new(workspaces)));
+        cx.notify();
+    }
+
+    fn set_sidebar_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {
+        self.sidebar_collapsed = collapsed;
+        self.update_active_workspace(|w| w.sidebar_collapsed = collapsed, cx);
+    }
+
+    /// Commit the dragged width: snap to the **Rail** or save the new expanded width.
+    fn finish_sidebar_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(x) = self.sidebar_drag_x.take() else {
+            return;
+        };
+        match sidebar_drag_outcome(x) {
+            SidebarDrag::Rail => self.set_sidebar_collapsed(true, cx),
+            SidebarDrag::Expanded(width) => {
+                self.sidebar_collapsed = false;
+                self.sidebar_width = width;
+                self.update_active_workspace(
+                    |w| {
+                        w.sidebar_collapsed = false;
+                        w.sidebar_width = width;
+                    },
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn reset_sidebar_width(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_collapsed = false;
+        self.sidebar_width = SIDEBAR_WIDTH_DEFAULT;
+        self.update_active_workspace(
+            |w| {
+                w.sidebar_collapsed = false;
+                w.sidebar_width = SIDEBAR_WIDTH_DEFAULT;
+            },
+            cx,
+        );
+    }
+
+    /// Rendered **Sidebar** width and whether it is showing as the **Rail**, following a live drag.
+    fn sidebar_layout(&self) -> (f32, bool) {
+        let outcome = match self.sidebar_drag_x {
+            Some(x) => sidebar_drag_outcome(x),
+            None if self.sidebar_collapsed => SidebarDrag::Rail,
+            None => SidebarDrag::Expanded(self.sidebar_width),
+        };
+        match outcome {
+            SidebarDrag::Rail => (f32::from(SIDEBAR_RAIL_WIDTH), true),
+            SidebarDrag::Expanded(width) => (f32::from(width), false),
+        }
     }
 
     fn trigger_wiki_search(&mut self, query: String, cx: &mut Context<Self>) {
@@ -902,24 +978,7 @@ impl ShellRoot {
         let cfg = store.config.read(cx).snapshot().clone();
         let cat = store.catalog.read(cx).snapshot().clone();
         let active_id = self.history.current().sidebar_id();
-        let hidden = &cfg.workspaces.active().hidden_routes;
-
-        let groups: &[(&str, &[&str])] = &[
-            ("OVERVIEW", &["dashboard", "world"]),
-            (
-                "ARSENAL",
-                &[
-                    "inventory",
-                    "foundry",
-                    "mastery",
-                    "relics",
-                    "rivens",
-                    "syndicates",
-                ],
-            ),
-            ("TRADING", &["market", "market_analysis", "stats"]),
-            ("OPERATIONS", &["missions", "run_analysis", "wiki"]),
-        ];
+        let (width, rail) = self.sidebar_layout();
 
         let mut nav_scroll = div()
             .id("sidebar-nav-scroll")
@@ -927,148 +986,37 @@ impl ShellRoot {
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(2.0))
             .py(px(10.0))
             .px(px(8.0));
 
-        for &(group_title, items) in groups {
-            let mut section = div().flex().flex_col().gap(px(2.0));
-            if !self.sidebar_collapsed {
-                section = section.child(
-                    div()
-                        .px(px(10.0))
-                        .pb(px(4.0))
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.palette.muted.with_alpha(0.75))
-                        .child(group_title),
-                );
-            }
-            for &id in items {
-                if hidden.iter().any(|h| h == id) {
-                    continue;
-                }
-                let Some(route) = Route::from_sidebar_id(id) else {
-                    continue;
-                };
-                let is_active = active_id == Some(id);
-                let label = sidebar_label(&self.i18n, id);
-
-                let mut item_el = div()
-                    .id(format!("nav-{id}"))
-                    .cursor_pointer()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.0))
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .rounded(px(7.0))
-                    .bg(if is_active {
-                        theme.palette.primary.with_alpha(0.14)
-                    } else {
-                        theme.bg_deep().to_hsla()
-                    })
-                    .border_l_2()
-                    .border_color(if is_active {
-                        theme.palette.primary.to_hsla()
-                    } else {
-                        theme.bg_deep().to_hsla()
-                    })
-                    .hover(|s| {
-                        if is_active {
-                            s
-                        } else {
-                            s.bg(theme.bg_hover().to_gpui_rgb())
-                        }
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.navigate(route.clone(), cx);
-                    }))
-                    .child(sidebar_icon_el(
-                        &cat,
-                        id,
-                        17.0,
-                        if is_active {
-                            theme.palette.primary
-                        } else {
-                            theme.palette.muted
-                        },
-                    ));
-
-                if !self.sidebar_collapsed {
-                    item_el = item_el.child(
-                        div()
-                            .text_xs()
-                            .font_weight(if is_active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(if is_active {
-                                theme.palette.primary.to_gpui_rgb()
-                            } else {
-                                theme.palette.foreground.to_gpui_rgb()
-                            })
-                            .child(label.to_owned()),
-                    );
-                }
-                section = section.child(item_el);
-            }
-            nav_scroll = nav_scroll.child(section);
+        for id in cfg.workspaces.active().nav_entries() {
+            let Some(route) = Route::from_sidebar_id(id) else {
+                continue;
+            };
+            let row = nav_entry_row(theme, &cat, &self.i18n, id, active_id == Some(id), rail)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.navigate(route.clone(), cx);
+                }));
+            nav_scroll = nav_scroll.child(row);
         }
 
-        let settings_active = active_id == Some("settings");
-        let mut settings_btn = div()
-            .id("nav-settings")
-            .cursor_pointer()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.0))
-            .px(px(10.0))
-            .py(px(7.0))
-            .rounded(px(7.0))
-            .bg(if settings_active {
-                theme.palette.primary.with_alpha(0.14)
-            } else {
-                theme.palette.surface.to_hsla()
-            })
-            .hover(|s| s.bg(theme.palette.elevated.to_gpui_rgb()))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.navigate(
-                    Route::Settings {
-                        category: SettingsCategory::General,
-                    },
-                    cx,
-                );
-            }))
-            .child(ui_icon(
-                IconName::Settings,
-                15.0,
-                if settings_active {
-                    theme.palette.primary
-                } else {
-                    theme.palette.muted
+        let settings_btn = nav_entry_row(
+            theme,
+            &cat,
+            &self.i18n,
+            "settings",
+            active_id == Some("settings"),
+            rail,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.navigate(
+                Route::Settings {
+                    category: SettingsCategory::General,
                 },
-            ));
-        if !self.sidebar_collapsed {
-            settings_btn = settings_btn.child(
-                div()
-                    .text_xs()
-                    .font_weight(if settings_active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(if settings_active {
-                        theme.palette.primary.to_gpui_rgb()
-                    } else {
-                        theme.palette.foreground.to_gpui_rgb()
-                    })
-                    .child(self.i18n.t(MsgKey::NavSettings).to_owned()),
+                cx,
             );
-        }
+        }));
 
         let mut collapse_btn = div()
             .id("nav-collapse")
@@ -1076,28 +1024,30 @@ impl ShellRoot {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(10.0))
-            .px(px(10.0))
-            .py(px(6.0))
+            .when(rail, Styled::justify_center)
+            .gap(px(12.0))
+            .px(px(12.0))
+            .py(px(8.0))
             .rounded(px(7.0))
-            .hover(|s| s.bg(theme.palette.elevated.to_gpui_rgb()))
+            .hover(|s| s.bg(theme.bg_hover().to_gpui_rgb()))
             .on_click(cx.listener(|this, _, _, cx| {
-                this.sidebar_collapsed = !this.sidebar_collapsed;
-                cx.notify();
+                let collapsed = !this.sidebar_collapsed;
+                this.set_sidebar_collapsed(collapsed, cx);
             }))
             .child(ui_icon(
-                if self.sidebar_collapsed {
+                if rail {
                     IconName::PanelLeftOpen
                 } else {
                     IconName::PanelLeftClose
                 },
-                15.0,
+                20.0,
                 theme.palette.muted,
             ));
-        if !self.sidebar_collapsed {
+        if !rail {
             collapse_btn = collapse_btn.child(
                 div()
-                    .text_xs()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.palette.muted.to_gpui_rgb())
                     .child("Collapse"),
             );
@@ -1106,24 +1056,53 @@ impl ShellRoot {
         let footer = div()
             .flex()
             .flex_col()
-            .gap(px(4.0))
+            .gap(px(2.0))
             .p(px(8.0))
             .border_t_1()
             .border_color(theme.palette.border.to_gpui_rgb())
             .child(settings_btn)
             .child(collapse_btn);
 
-        div()
+        let panel = div()
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .w(px(if self.sidebar_collapsed { 64.0 } else { 208.0 }))
+            .w(px(width))
             .h_full()
+            .bg(theme.bg_deep().to_gpui_rgb())
+            .child(nav_scroll)
+            .child(footer);
+
+        let dragging = self.sidebar_drag_x.is_some();
+        let grip = div()
+            .id("sidebar-grip")
+            .flex_shrink_0()
+            .w(px(5.0))
+            .h_full()
+            .cursor(CursorStyle::ResizeLeftRight)
             .bg(theme.bg_deep().to_gpui_rgb())
             .border_r_1()
             .border_color(theme.hairline_border())
-            .child(nav_scroll)
-            .child(footer)
+            .when(dragging, |d| d.bg(theme.palette.primary.to_gpui_rgb()))
+            .hover(|s| s.bg(theme.palette.primary.to_gpui_rgb()))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                    if e.click_count == 2 {
+                        this.sidebar_drag_x = None;
+                        this.reset_sidebar_width(cx);
+                    }
+                }),
+            )
+            .on_drag(SidebarResize, |_, _, _, cx| cx.new(|_| SidebarResizeGhost));
+
+        div()
+            .flex()
+            .flex_row()
+            .flex_shrink_0()
+            .h_full()
+            .child(panel)
+            .child(grip)
             .into_any_element()
     }
 
@@ -1860,12 +1839,23 @@ impl Render for ShellRoot {
         }
 
         let mut body = div()
+            .id("shell-body")
             .flex()
             .flex_row()
             .flex_1()
             .min_h(px(0.0))
             .w_full()
-            .overflow_hidden();
+            .overflow_hidden()
+            .on_drag_move(
+                cx.listener(|this, e: &DragMoveEvent<SidebarResize>, _, cx| {
+                    let x = f32::from(e.event.position.x - e.bounds.left());
+                    this.sidebar_drag_x = Some(x);
+                    cx.notify();
+                }),
+            )
+            .on_drop(cx.listener(|this, _: &SidebarResize, _, cx| {
+                this.finish_sidebar_drag(cx);
+            }));
 
         if !is_setup {
             body = body.child(self.render_sidebar(&theme, cx));
@@ -2132,13 +2122,89 @@ impl Render for ShellRoot {
     }
 }
 
-fn sidebar_icon_el(
-    catalog: &warmon_app::CatalogState,
-    id: &str,
-    size_px: f32,
-    fallback_color: crate::theme::HexColor,
-) -> AnyElement {
-    let game_key = match id {
+/// Drag payload for the **Sidebar** resize grip.
+struct SidebarResize;
+
+/// Invisible drag preview; the **Sidebar** itself follows the pointer.
+struct SidebarResizeGhost;
+
+impl Render for SidebarResizeGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+/// One **Nav Entry** row, styled like WFHelper: accent glow plus an inset left bar when active.
+fn nav_entry_row(
+    theme: &WarMonTheme,
+    cat: &warmon_app::CatalogState,
+    i18n: &I18n,
+    id: &'static str,
+    is_active: bool,
+    rail: bool,
+) -> gpui::Stateful<gpui::Div> {
+    let accent = theme.palette.primary;
+    let mut row = div()
+        .id(format!("nav-{id}"))
+        .relative()
+        .cursor_pointer()
+        .flex()
+        .flex_row()
+        .items_center()
+        .when(rail, Styled::justify_center)
+        .gap(px(12.0))
+        .px(px(12.0))
+        .py(px(9.0))
+        .rounded(px(7.0))
+        .when(is_active, |d| d.bg(accent.with_alpha(0.15)))
+        .when(!is_active, |d| {
+            d.hover(|s| s.bg(theme.bg_hover().to_gpui_rgb()))
+        })
+        .child(sidebar_icon_el(
+            cat,
+            id,
+            22.0,
+            if is_active {
+                accent
+            } else {
+                theme.palette.muted
+            },
+        ));
+    if is_active && !rail {
+        row = row.child(
+            div()
+                .absolute()
+                .left_0()
+                .top(px(6.0))
+                .bottom(px(6.0))
+                .w(px(4.0))
+                .rounded_r(px(3.0))
+                .bg(accent.to_gpui_rgb()),
+        );
+    }
+    if !rail {
+        row = row.child(
+            div()
+                .text_sm()
+                .font_weight(if is_active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if is_active {
+                    accent.to_gpui_rgb()
+                } else {
+                    theme.palette.foreground.to_gpui_rgb()
+                })
+                .child(sidebar_label(i18n, id).to_owned()),
+        );
+    }
+    row
+}
+
+/// Cached official game icon key for a **Nav Entry**, when it has one.
+fn sidebar_game_icon_key(id: &str) -> Option<&'static str> {
+    match id {
         "inventory" => Some("nav_inventory"),
         "foundry" => Some("nav_foundry"),
         "mastery" => Some("nav_mastery"),
@@ -2152,8 +2218,30 @@ fn sidebar_icon_el(
         "run_analysis" => Some("nav_run_analysis"),
         "stats" => Some("nav_stats"),
         _ => None,
-    };
-    if let Some(k) = game_key {
+    }
+}
+
+/// Start decoding the disk-cached **Nav Entry** icons so the **Sidebar** paints them on its
+/// first frame instead of a blank square.
+fn predecode_sidebar_icons(cx: &mut Context<ShellRoot>) {
+    let cat = cx.global::<UiStore>().catalog.read(cx).snapshot().clone();
+    for key in DEFAULT_SIDEBAR_ORDER
+        .iter()
+        .filter_map(|&id| sidebar_game_icon_key(id))
+    {
+        if let Some(path) = cat.ui_icon_for(key) {
+            let _ = cx.fetch_asset::<ImgResourceLoader>(&Resource::Path(path.as_path().into()));
+        }
+    }
+}
+
+fn sidebar_icon_el(
+    catalog: &warmon_app::CatalogState,
+    id: &str,
+    size_px: f32,
+    fallback_color: crate::theme::HexColor,
+) -> AnyElement {
+    if let Some(k) = sidebar_game_icon_key(id) {
         return game_icon(catalog, k, sidebar_icon(id), size_px, fallback_color);
     }
     ui_icon(sidebar_icon(id), size_px, fallback_color)
