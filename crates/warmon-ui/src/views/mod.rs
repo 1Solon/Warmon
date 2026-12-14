@@ -17,7 +17,7 @@ pub mod syndicates;
 pub mod wiki;
 pub mod world;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use warmon_domain::{FoundryStatus, InternalPath, RelicPlannerRow, RelicQuality};
 
 use crate::components::MasterySummary;
@@ -70,19 +70,66 @@ pub struct WorldViewState {
     pub arbi_favorites_only: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FoundryCategory {
+    All,
+    #[default]
+    Warframe,
+    Primary,
+    Secondary,
+    Melee,
+    Modular,
+    Arch,
+    Companion,
+}
+
+#[derive(Debug, Clone)]
+pub struct FoundryComponentSlot {
+    pub internal_path: InternalPath,
+    pub art_path: String,
+    pub needed: i64,
+    pub owned: i64,
+    pub bp_owned: i64,
+    pub crafting_completion_ms: Option<i64>,
+    pub is_main_bp: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct AlecaFoundryEntry {
+    pub internal_path: InternalPath,
+    pub recipe_path: Option<InternalPath>,
+    pub name: String,
+    pub category: FoundryCategory,
+    pub mastered: bool,
+    pub owned: bool,
+    pub vaulted: bool,
+    pub helminth_subsumed: bool,
+    pub forma_count: i32,
+    pub status: FoundryStatus,
+    pub crafting_completion_ms: Option<i64>,
+    pub components: Vec<FoundryComponentSlot>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct FoundryCache {
     pub key: (usize, usize, usize, usize),
     pub ready_bp_count: usize,
-    /// `(recipe_index_in_catalog, display_name, status)` pre-sorted by readiness + name.
-    pub evaluated: Vec<(usize, String, FoundryStatus)>,
+    pub entries: Vec<AlecaFoundryEntry>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct FoundryViewState {
+    pub category: FoundryCategory,
     pub search_query: String,
-    pub grid_mode: bool,
+    pub filters_open: bool,
     pub ready_only: bool,
+    pub crafting_only: bool,
+    pub hide_mastered: bool,
+    pub owned_only: bool,
+    pub hide_owned: bool,
+    pub favorites_only: bool,
+    pub hide_vaulted: bool,
+    pub favorites: HashSet<String>,
     pub visible_limit: usize,
     pub cache: FoundryCache,
 }
@@ -90,9 +137,17 @@ pub struct FoundryViewState {
 impl FoundryViewState {
     pub fn initial() -> Self {
         Self {
+            category: FoundryCategory::Warframe,
             search_query: String::new(),
-            grid_mode: true,
+            filters_open: false,
             ready_only: false,
+            crafting_only: false,
+            hide_mastered: false,
+            owned_only: false,
+            hide_owned: false,
+            favorites_only: false,
+            hide_vaulted: false,
+            favorites: HashSet::new(),
             visible_limit: 48,
             cache: FoundryCache::default(),
         }

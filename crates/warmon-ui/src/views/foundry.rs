@@ -1,9 +1,17 @@
-//! WFHelper-style `Foundry` view:
-//! Compact status strip, In-Progress Build Cards Grid with 48×48 artwork & live 1s countdowns,
-//! Blueprint Catalog Card Grid + List view toggle, depth-4 `Ready (Chain)` buildability,
-//! interactive search/filters, and click-to-inspect ingredients.
+//! AlecaFrame-style `Foundry` view:
+//! - Compact single-line 8-category pill bar (`All`, `Warframe`, `Primary`, `Secondary`, `Melee`,
+//!   `Modular`, `Arch`, `Companion`) + Search + collapsible `Filters` + `Crafting Now` quick view
+//! - 4-column high-density Equipment & Blueprint Cards with:
+//!   - Mastered warm olive-gold tint + gold border vs. Unmastered cool navy-slate card
+//!   - Clickable Favorite Star + Item Name + Drop/Relic indicator
+//!   - Clean transparent 3D portrait on left (with Forma badge) + 2×3 Component Blueprint Slots
+//!     on right (Emerald = Owned + qty badge, Cyan = Crafting, Gold = BP owned, Dim = Missing)
+//!   - Bottom status footer strip (Mastered laurel emblem, Vaulted/Helminth icon, `✓ Owned` /
+//!     `✓ Ready` / live countdown)
+//! - Fully memoized O(1) cache on `(inv_ptr, items_ptr, recipes_ptr)` so 1s countdown ticks and
+//!   scrolling do zero recomputation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use gpui::{
@@ -12,18 +20,224 @@ use gpui::{
 };
 use gpui_kit::assets::IconName;
 use warmon_app::{CatalogState, ConfigState, InventoryState};
-use warmon_domain::{FoundryStatus, evaluate_foundry_buildability};
+use warmon_domain::{CatalogItem, CatalogRecipe, FoundryStatus, evaluate_foundry_buildability};
 
 use crate::components::{
-    InspectorTarget, empty_state, format_countdown, format_duration_sec, format_int, game_icon,
-    item_artwork, kpi_card, page_header_with_icon, section_panel, status_pill, table_row_shell,
-    ui_icon,
+    InspectorTarget, empty_state, format_compact, format_countdown, game_icon, item_artwork,
+    section_panel, status_pill, ui_icon,
 };
 use crate::i18n::{I18n, MsgKey};
 use crate::image_cache::WarMonImageCache;
 use crate::shell::ShellRoot;
-use crate::theme::WarMonTheme;
-use crate::views::FoundryViewState;
+use crate::theme::{HexColor, WarMonTheme};
+use crate::views::{AlecaFoundryEntry, FoundryCategory, FoundryComponentSlot, FoundryViewState};
+
+const FOUNDRY_CATEGORIES: [(FoundryCategory, &str, IconName); 8] = [
+    (FoundryCategory::All, "All", IconName::LayoutGrid),
+    (FoundryCategory::Warframe, "Warframe", IconName::Shield),
+    (FoundryCategory::Primary, "Primary", IconName::Crosshair),
+    (FoundryCategory::Secondary, "Secondary", IconName::Target),
+    (FoundryCategory::Melee, "Melee", IconName::Swords),
+    (FoundryCategory::Modular, "Modular", IconName::Layers),
+    (FoundryCategory::Arch, "Arch", IconName::Compass),
+    (FoundryCategory::Companion, "Companion", IconName::Sparkles),
+];
+
+fn classify_foundry_category(item: &CatalogItem) -> Option<FoundryCategory> {
+    let p = item.internal_path.as_str();
+    let cat = item.category.as_str();
+    if p.contains("/Modular/")
+        || p.contains("/Hoverboard/")
+        || p.contains("/OperatorAmplifiers/")
+        || p.contains("/Ostron/Melee/")
+        || p.contains("/SolarisUnited/Secondary/")
+        || p.contains("/SolarisUnited/Primary/")
+    {
+        return Some(FoundryCategory::Modular);
+    }
+    match cat {
+        "Warframe" => Some(FoundryCategory::Warframe),
+        "Primary" => Some(FoundryCategory::Primary),
+        "Secondary" => Some(FoundryCategory::Secondary),
+        "Melee" | "Weapon" => Some(FoundryCategory::Melee),
+        "Archgun" | "Archmelee" | "Archwing" => Some(FoundryCategory::Arch),
+        "Companion" | "Sentinel" | "Pet" => Some(FoundryCategory::Companion),
+        _ => {
+            if p.contains("/Powersuits/Archwing/") || p.contains("/EntratiMech/") {
+                Some(FoundryCategory::Arch)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn slot_sort_rank(path: &str, is_main_bp: bool) -> u8 {
+    if is_main_bp {
+        return 0;
+    }
+    let low = path.to_ascii_lowercase();
+    if low.contains("helmet") || low.contains("neuroptics") || low.contains("barrel") {
+        1
+    } else if low.contains("chassis") || low.contains("receiver") || low.contains("blade") {
+        2
+    } else if low.contains("systems") || low.contains("stock") || low.contains("handle") {
+        3
+    } else if low.contains("blueprint") || low.contains("prime") || low.contains("component") {
+        4
+    } else {
+        5
+    }
+}
+
+fn build_foundry_cache(
+    inv: &InventoryState,
+    catalog: &CatalogState,
+) -> (Vec<AlecaFoundryEntry>, usize) {
+    let mut pool: BTreeMap<warmon_domain::InternalPath, i64> = BTreeMap::new();
+    let mut owned_forma: HashMap<&str, i32> = HashMap::new();
+    for h in &inv.holdings {
+        *pool.entry(h.internal_path.clone()).or_insert(0) += h.quantity;
+        if let Some(f) = h.forma_count {
+            let entry = owned_forma.entry(h.internal_path.as_str()).or_insert(0);
+            if f > *entry {
+                *entry = f;
+            }
+        }
+    }
+
+    let mut pending_by_path: HashMap<&str, i64> = HashMap::new();
+    for p in &inv.pending_recipes {
+        pending_by_path.insert(p.internal_path.as_str(), p.completion_at_ms);
+    }
+
+    let mastery_by_path: HashMap<&str, (bool, bool)> = inv
+        .mastery_xp
+        .iter()
+        .map(|m| (m.internal_path.as_str(), (m.mastered, m.helminth_subsumed)))
+        .collect();
+
+    let recipes_by_result: BTreeMap<warmon_domain::InternalPath, CatalogRecipe> = catalog
+        .recipes
+        .iter()
+        .map(|r| (r.result_path.clone(), r.clone()))
+        .collect();
+
+    let mut entries = Vec::with_capacity(1_024);
+    let mut ready_bp_count = 0usize;
+
+    for item in catalog.items.iter() {
+        let Some(cat) = classify_foundry_category(item) else {
+            continue;
+        };
+        if item.name_en.trim().is_empty() {
+            continue;
+        }
+        let path_str = item.internal_path.as_str();
+        let owned = pool.get(&item.internal_path).copied().unwrap_or(0) > 0;
+        let forma_count = owned_forma.get(path_str).copied().unwrap_or(0);
+        let (mastered, helminth_subsumed) = mastery_by_path
+            .get(path_str)
+            .copied()
+            .unwrap_or((false, false));
+
+        let recipe = recipes_by_result.get(&item.internal_path);
+        let recipe_path = recipe.map(|r| r.recipe_path.clone());
+        let crafting_completion_ms = pending_by_path.get(path_str).copied().or_else(|| {
+            recipe_path
+                .as_ref()
+                .and_then(|rp| pending_by_path.get(rp.as_str()).copied())
+        });
+
+        let status = if let Some(rec) = recipe {
+            let is_pending = crafting_completion_ms.is_some();
+            evaluate_foundry_buildability(rec, &recipes_by_result, &pool, is_pending, false)
+        } else if crafting_completion_ms.is_some() {
+            FoundryStatus::InProgress
+        } else {
+            FoundryStatus::NotReady
+        };
+
+        if matches!(
+            status,
+            FoundryStatus::ReadyDirect | FoundryStatus::ReadyChain | FoundryStatus::Claimable
+        ) {
+            ready_bp_count += 1;
+        }
+
+        // Build up to 6 AlecaFrame component slots: Slot 0 = Main Blueprint, Slots 1..5 = Ingredients.
+        let mut components = Vec::new();
+        if let Some(rec) = recipe {
+            let bp_owned = pool.get(&rec.recipe_path).copied().unwrap_or(0);
+            let bp_art = if catalog.local_icon_for(rec.recipe_path.as_str()).is_some() {
+                rec.recipe_path.as_str().to_owned()
+            } else {
+                path_str.to_owned()
+            };
+            components.push(FoundryComponentSlot {
+                internal_path: rec.recipe_path.clone(),
+                art_path: bp_art,
+                needed: 1,
+                owned: bp_owned,
+                bp_owned: 0,
+                crafting_completion_ms: pending_by_path.get(rec.recipe_path.as_str()).copied(),
+                is_main_bp: true,
+            });
+
+            for ing in &rec.ingredients {
+                let ing_str = ing.ingredient_path.as_str();
+                let ing_owned = pool.get(&ing.ingredient_path).copied().unwrap_or(0);
+                let sub_rec = recipes_by_result.get(&ing.ingredient_path);
+                let sub_bp_owned =
+                    sub_rec.map_or(0, |sr| pool.get(&sr.recipe_path).copied().unwrap_or(0));
+                let sub_crafting = pending_by_path.get(ing_str).copied().or_else(|| {
+                    sub_rec.and_then(|sr| pending_by_path.get(sr.recipe_path.as_str()).copied())
+                });
+                let art_path = if catalog.local_icon_for(ing_str).is_some() {
+                    ing_str.to_owned()
+                } else if let Some(sr) = sub_rec
+                    && catalog.local_icon_for(sr.recipe_path.as_str()).is_some()
+                {
+                    sr.recipe_path.as_str().to_owned()
+                } else {
+                    ing_str.to_owned()
+                };
+                components.push(FoundryComponentSlot {
+                    internal_path: ing.ingredient_path.clone(),
+                    art_path,
+                    needed: ing.count.max(1),
+                    owned: ing_owned,
+                    bp_owned: sub_bp_owned,
+                    crafting_completion_ms: sub_crafting,
+                    is_main_bp: false,
+                });
+            }
+
+            components.sort_by_key(|s| slot_sort_rank(s.internal_path.as_str(), s.is_main_bp));
+            components.truncate(6);
+        }
+
+        entries.push(AlecaFoundryEntry {
+            internal_path: item.internal_path.clone(),
+            recipe_path,
+            name: item.name_en.clone(),
+            category: cat,
+            mastered,
+            owned,
+            vaulted: item.vaulted,
+            helminth_subsumed,
+            forma_count,
+            status,
+            crafting_completion_ms,
+            components,
+        });
+    }
+
+    // Alphabetical like AlecaFrame (Revenant Prime, Rhino, Rhino Prime, Saryn, Saryn Prime, Sevagoth...).
+    entries.sort_by_key(|a| a.name.to_ascii_lowercase());
+
+    (entries, ready_bp_count)
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_foundry_view(
@@ -37,53 +251,18 @@ pub fn render_foundry_view(
     i18n: &I18n,
     cx: &mut Context<ShellRoot>,
 ) -> (AnyElement, Vec<String>) {
-    // Memoize the expensive 1,914-recipe depth-4 buildability pass so 1s countdown ticks
-    // and UI scrolling/hovering do zero BTreeMap cloning or graph evaluation!
+    // O(1) cache guard: recompute only when inventory or catalog snapshots actually change!
     let cache_key = (
         Arc::as_ptr(inv) as usize,
+        Arc::as_ptr(&catalog.items) as usize,
         Arc::as_ptr(&catalog.recipes) as usize,
-        catalog.recipes.len(),
-        inv.holdings.len(),
+        inv.pending_recipes.len(),
     );
     if view_state.cache.key != cache_key {
-        let mut pool = BTreeMap::new();
-        for h in &inv.holdings {
-            *pool.entry(h.internal_path.clone()).or_insert(0i64) += h.quantity;
-        }
-        let recipes_by_result: BTreeMap<_, _> = catalog
-            .recipes
-            .iter()
-            .map(|r| (r.result_path.clone(), r.clone()))
-            .collect();
-        let mut ready_bp_count = 0usize;
-        let mut evaluated = Vec::with_capacity(catalog.recipes.len());
-        for (idx, rec) in catalog.recipes.iter().enumerate() {
-            let status =
-                evaluate_foundry_buildability(rec, &recipes_by_result, &pool, false, false);
-            if matches!(
-                status,
-                FoundryStatus::ReadyDirect | FoundryStatus::ReadyChain | FoundryStatus::Claimable
-            ) {
-                ready_bp_count += 1;
-            }
-            let name = catalog.display_name_for(rec.result_path.as_str());
-            evaluated.push((idx, name, status));
-        }
-        evaluated.sort_by(|a, b| {
-            let rank = |s: FoundryStatus| match s {
-                FoundryStatus::Claimable => 0,
-                FoundryStatus::ReadyDirect => 1,
-                FoundryStatus::ReadyChain => 2,
-                FoundryStatus::InProgress => 3,
-                FoundryStatus::NotReady => 4,
-            };
-            rank(a.2)
-                .cmp(&rank(b.2))
-                .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
-        });
+        let (entries, ready_bp_count) = build_foundry_cache(inv, catalog);
         view_state.cache.key = cache_key;
         view_state.cache.ready_bp_count = ready_bp_count;
-        view_state.cache.evaluated = evaluated;
+        view_state.cache.entries = entries;
     }
 
     let claimable_count = inv
@@ -91,143 +270,349 @@ pub fn render_foundry_view(
         .iter()
         .filter(|p| (p.completion_at_ms as u64 / 1_000) <= now_sec)
         .count();
-    let crafting_count = inv.pending_recipes.len().saturating_sub(claimable_count);
+    let active_crafts = inv.pending_recipes.len();
 
-    let ready_bp_count = view_state.cache.ready_bp_count;
-    let q = view_state.search_query.trim().to_ascii_lowercase();
-    let filtered_recipes: Vec<_> = view_state
-        .cache
-        .evaluated
-        .iter()
-        .filter_map(|(idx, name, status)| {
-            let is_ready = matches!(
-                status,
-                FoundryStatus::ReadyDirect | FoundryStatus::ReadyChain | FoundryStatus::Claimable
-            );
-            if view_state.ready_only && !is_ready {
-                return None;
-            }
-            let rec = catalog.recipes.get(*idx)?;
-            if !q.is_empty()
-                && !name.to_ascii_lowercase().contains(&q)
-                && !rec.result_path.as_str().to_ascii_lowercase().contains(&q)
-            {
-                return None;
-            }
-            Some((rec, name, *status))
-        })
-        .collect();
+    // Active filter count badge for the `Filters` button.
+    let active_filter_count = usize::from(view_state.ready_only)
+        + usize::from(view_state.crafting_only)
+        + usize::from(view_state.hide_mastered)
+        + usize::from(view_state.owned_only)
+        + usize::from(view_state.hide_owned)
+        + usize::from(view_state.favorites_only)
+        + usize::from(view_state.hide_vaulted);
 
-    let header = page_header_with_icon(
-        game_icon(
-            catalog,
-            "nav_foundry",
-            IconName::Hammer,
-            22.0,
-            theme.palette.primary,
-        ),
-        "Foundry",
-        "Track active crafting timers, depth-4 component chains, and blueprint ingredients",
-        None,
-        theme,
-    );
+    // 1. Compact AlecaFrame Foundry Header (Title + Crafting Pill)
+    let crafting_only = view_state.crafting_only;
+    let header_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .text_xl()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme.palette.foreground.to_gpui_rgb())
+                        .child("Foundry"),
+                )
+                .child(if view_state.cache.ready_bp_count > 0 {
+                    status_pill(
+                        format!("{} Craftable", view_state.cache.ready_bp_count),
+                        theme.palette.success,
+                    )
+                } else {
+                    div().into_any_element()
+                }),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(if claimable_count > 0 {
+                    status_pill(
+                        format!("{claimable_count} Claimable"),
+                        theme.palette.success,
+                    )
+                } else {
+                    div().into_any_element()
+                })
+                .child(
+                    div()
+                        .id("af-foundry-crafting-pill")
+                        .cursor_pointer()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(7.0))
+                        .bg(if crafting_only {
+                            theme.palette.accent.with_alpha(0.22)
+                        } else {
+                            HexColor(0x001B_2130).to_hsla()
+                        })
+                        .border_1()
+                        .border_color(if crafting_only {
+                            theme.palette.accent.with_alpha(0.65)
+                        } else {
+                            HexColor(0x002D_364D).to_hsla()
+                        })
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if crafting_only {
+                            theme.palette.accent.to_gpui_rgb()
+                        } else {
+                            theme.palette.foreground.to_gpui_rgb()
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.view_states.foundry.crafting_only =
+                                !this.view_states.foundry.crafting_only;
+                            cx.notify();
+                        }))
+                        .child(ui_icon(IconName::Clock, 13.0, theme.palette.accent))
+                        .child(format!("Crafting Now ({active_crafts})")),
+                ),
+        );
 
-    let kpis = div()
+    // 2. Exact AlecaFrame 8-Category Pill Bar + Search + Filters Button
+    let mut cat_tabs = div()
         .flex()
         .flex_row()
         .flex_wrap()
+        .items_center()
+        .gap(px(4.0));
+    for (cat, label, icon) in FOUNDRY_CATEGORIES {
+        let active = view_state.category == cat;
+        cat_tabs = cat_tabs.child(
+            div()
+                .id(format!("af-foundry-cat-{label}"))
+                .cursor_pointer()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(7.0))
+                .bg(if active {
+                    HexColor(0x0034_3B5C).to_hsla()
+                } else {
+                    HexColor(0x0000_0000).with_alpha(0.0)
+                })
+                .border_1()
+                .border_color(if active {
+                    HexColor(0x0056_6299).to_hsla()
+                } else {
+                    HexColor(0x0000_0000).with_alpha(0.0)
+                })
+                .hover(|s| {
+                    if active {
+                        s
+                    } else {
+                        s.bg(HexColor(0x001D_2436).to_gpui_rgb())
+                    }
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.view_states.foundry.category = cat;
+                    this.view_states.foundry.visible_limit = 48;
+                    cx.notify();
+                }))
+                .child(ui_icon(
+                    icon,
+                    14.0,
+                    if active {
+                        HexColor(0x00C4_CCF8)
+                    } else {
+                        theme.palette.muted
+                    },
+                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(if active {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if active {
+                            HexColor(0x00FF_FFFF).to_gpui_rgb()
+                        } else {
+                            theme.palette.foreground.to_gpui_rgb()
+                        })
+                        .child(label),
+                ),
+        );
+    }
+
+    let filters_open = view_state.filters_open;
+    let filters_btn = div()
+        .id("af-foundry-filters-btn")
+        .cursor_pointer()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .px(px(12.0))
+        .py(px(6.0))
+        .rounded(px(7.0))
+        .bg(if filters_open || active_filter_count > 0 {
+            HexColor(0x0034_3B5C).to_hsla()
+        } else {
+            HexColor(0x0018_1E2C).to_hsla()
+        })
+        .border_1()
+        .border_color(if filters_open || active_filter_count > 0 {
+            HexColor(0x0056_6299).to_hsla()
+        } else {
+            HexColor(0x002B_3448).to_hsla()
+        })
+        .hover(|s| s.bg(HexColor(0x0025_2D42).to_gpui_rgb()))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.view_states.foundry.filters_open = !this.view_states.foundry.filters_open;
+            cx.notify();
+        }))
+        .child(ui_icon(IconName::Layers, 13.0, theme.palette.foreground))
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.palette.foreground.to_gpui_rgb())
+                .child(if active_filter_count > 0 {
+                    format!("Filters ({active_filter_count})")
+                } else {
+                    "Filters".to_owned()
+                }),
+        );
+
+    let toolbar = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
         .gap(px(10.0))
-        .child(kpi_card(
-            IconName::CircleCheck,
-            "CLAIMABLE",
-            claimable_count.to_string(),
-            "Ready to claim in-game",
-            theme.palette.success,
-            theme,
-        ))
-        .child(kpi_card(
-            IconName::Clock,
-            "CRAFTING NOW",
-            crafting_count.to_string(),
-            "Active Foundry slots",
-            theme.palette.accent,
-            theme,
-        ))
-        .child(kpi_card(
-            IconName::Sparkles,
-            "CRAFTABLE BLUEPRINTS",
-            ready_bp_count.to_string(),
-            "Direct or component chain ready",
-            theme.palette.primary,
-            theme,
-        ))
-        .child(kpi_card(
-            IconName::Layers,
-            "INDEXED RECIPES",
-            format_int(catalog.recipes.len() as i64),
-            "DE Public Export recipes",
-            theme.palette.muted,
-            theme,
-        ));
+        .pb(px(8.0))
+        .border_b_1()
+        .border_color(HexColor(0x0025_2E42).to_gpui_rgb())
+        .child(cat_tabs)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(div().w(px(210.0)).child(search_slot))
+                .child(filters_btn),
+        );
+
+    // Optional collapsible Filter Chips bar
+    let filter_chip = |id: &'static str, label: &'static str, active: bool| {
+        div()
+            .id(id)
+            .cursor_pointer()
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(6.0))
+            .bg(if active {
+                HexColor(0x0034_3B5C).to_hsla()
+            } else {
+                HexColor(0x0014_1926).to_hsla()
+            })
+            .border_1()
+            .border_color(if active {
+                HexColor(0x0065_73B3).to_hsla()
+            } else {
+                HexColor(0x0028_3145).to_hsla()
+            })
+            .text_xs()
+            .font_weight(if active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(if active {
+                HexColor(0x00FF_FFFF).to_gpui_rgb()
+            } else {
+                theme.palette.muted.to_gpui_rgb()
+            })
+            .child(label)
+    };
+
+    let filter_drawer: Option<AnyElement> =
+        if filters_open {
+            Some(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(HexColor(0x0013_1824).to_gpui_rgb())
+                    .border_1()
+                    .border_color(HexColor(0x0028_3145).to_gpui_rgb())
+                    .child(
+                        filter_chip("af-f-ready", "Ready to Build", view_state.ready_only)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.view_states.foundry.ready_only =
+                                    !this.view_states.foundry.ready_only;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        filter_chip(
+                            "af-f-hide-mastered",
+                            "Hide Mastered",
+                            view_state.hide_mastered,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.view_states.foundry.hide_mastered =
+                                !this.view_states.foundry.hide_mastered;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        filter_chip("af-f-owned", "Owned Only", view_state.owned_only).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.view_states.foundry.owned_only =
+                                    !this.view_states.foundry.owned_only;
+                                if this.view_states.foundry.owned_only {
+                                    this.view_states.foundry.hide_owned = false;
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        filter_chip("af-f-hide-owned", "Hide Owned", view_state.hide_owned)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.view_states.foundry.hide_owned =
+                                    !this.view_states.foundry.hide_owned;
+                                if this.view_states.foundry.hide_owned {
+                                    this.view_states.foundry.owned_only = false;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        filter_chip("af-f-favs", "Favorites Only", view_state.favorites_only)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.view_states.foundry.favorites_only =
+                                    !this.view_states.foundry.favorites_only;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        filter_chip("af-f-vaulted", "Hide Vaulted", view_state.hide_vaulted)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.view_states.foundry.hide_vaulted =
+                                    !this.view_states.foundry.hide_vaulted;
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
 
     let mut missing_icons = Vec::new();
 
-    // Active In-Progress Builds Panel — WFHelper Build Cards Grid
-    let hide_claimable = cfg.config.hide_claimable;
-    let hide_btn = div()
-        .id("foundry-toggle-hide-claimable")
-        .cursor_pointer()
-        .px(px(10.0))
-        .py(px(4.0))
-        .rounded(px(6.0))
-        .bg(if hide_claimable {
-            theme.palette.primary.with_alpha(0.18)
-        } else {
-            theme.bg_deep().to_hsla()
-        })
-        .border_1()
-        .border_color(if hide_claimable {
-            theme.strong_border()
-        } else {
-            theme.hairline_border()
-        })
-        .text_xs()
-        .text_color(if hide_claimable {
-            theme.palette.primary.to_gpui_rgb()
-        } else {
-            theme.palette.foreground.to_gpui_rgb()
-        })
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.update_config_field(|c| c.hide_claimable = !c.hide_claimable, cx);
-        }))
-        .child(if hide_claimable {
-            "Showing Crafting Only"
-        } else {
-            "Hide Claimable"
-        })
-        .into_any_element();
-
-    let mut in_progress_panel = section_panel(
-        theme,
-        IconName::Clock,
-        format!("In Progress Builds ({})", inv.pending_recipes.len()),
-        Some(hide_btn),
-    );
-
-    if inv.pending_recipes.is_empty() {
-        in_progress_panel = in_progress_panel.child(empty_state(
-            IconName::Hammer,
-            "No Active Builds",
-            "Start crafting in Warframe and sync your inventory to track timers here.",
-            theme,
-        ));
-    } else {
-        let mut build_grid = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .gap(px(10.0))
-            .p(px(12.0));
+    // Optional live Crafting Now panel when toggled via `Crafting Now (17)` pill
+    let crafting_drawer: Option<AnyElement> = if crafting_only && !inv.pending_recipes.is_empty() {
+        let hide_claimable = cfg.config.hide_claimable;
+        let mut grid = div().flex().flex_row().flex_wrap().gap(px(8.0)).p(px(12.0));
         for (idx, p) in inv.pending_recipes.iter().enumerate() {
             let ready = (p.completion_at_ms as u64 / 1_000) <= now_sec;
             if ready && hide_claimable {
@@ -252,27 +637,23 @@ pub fn render_foundry_view(
             let inspect_path = p.internal_path.clone();
             let inspect_item = catalog.lookup_item(path_str).cloned();
 
-            build_grid = build_grid.child(
+            grid = grid.child(
                 div()
-                    .id(format!("foundry-pending-{idx}"))
+                    .id(format!("af-pending-{idx}"))
                     .cursor_pointer()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(10.0))
-                    .w(px(268.0))
-                    .p(px(10.0))
-                    .rounded(px(9.0))
-                    .bg(theme.bg_deep().to_gpui_rgb())
+                    .w(px(262.0))
+                    .p(px(9.0))
+                    .rounded(px(8.0))
+                    .bg(HexColor(0x0014_1926).to_gpui_rgb())
                     .border_1()
                     .border_color(if ready {
-                        theme.palette.success.with_alpha(0.45)
+                        theme.palette.success.with_alpha(0.50)
                     } else {
-                        theme.hairline_border()
-                    })
-                    .hover(|s| {
-                        s.bg(theme.palette.elevated.to_gpui_rgb())
-                            .border_color(theme.strong_border())
+                        HexColor(0x002B_364E).to_hsla()
                     })
                     .overflow_hidden()
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -288,7 +669,7 @@ pub fn render_foundry_view(
                         catalog,
                         art_path_str,
                         "Blueprint",
-                        46.0,
+                        42.0,
                         theme,
                     ))
                     .child(
@@ -298,7 +679,7 @@ pub fn render_foundry_view(
                             .overflow_hidden()
                             .flex()
                             .flex_col()
-                            .gap(px(5.0))
+                            .gap(px(4.0))
                             .child(
                                 div()
                                     .text_xs()
@@ -317,207 +698,512 @@ pub fn render_foundry_view(
                     ),
             );
         }
-        in_progress_panel = in_progress_panel.child(build_grid);
-    }
-
-    // Blueprints Search + Grid/List + Filter Bar
-    let ready_only = view_state.ready_only;
-    let grid_mode = view_state.grid_mode;
-    let view_switch = div()
-        .flex()
-        .flex_row()
-        .rounded(px(7.0))
-        .bg(theme.bg_deep().to_gpui_rgb())
-        .border_1()
-        .border_color(theme.hairline_border())
-        .overflow_hidden()
-        .child(
-            div()
-                .id("foundry-view-grid")
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_center()
-                .px(px(9.0))
-                .py(px(6.0))
-                .bg(if grid_mode {
-                    theme.palette.primary.with_alpha(0.20)
-                } else {
-                    theme.bg_deep().to_hsla()
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.view_states.foundry.grid_mode = true;
-                    cx.notify();
-                }))
-                .child(ui_icon(
-                    IconName::LayoutGrid,
-                    14.0,
-                    if grid_mode {
-                        theme.palette.primary
-                    } else {
-                        theme.palette.muted
-                    },
-                )),
+        Some(
+            section_panel(
+                theme,
+                IconName::Clock,
+                format!("Active Foundry Builds ({})", inv.pending_recipes.len()),
+                None,
+            )
+            .child(grid)
+            .into_any_element(),
         )
-        .child(
-            div()
-                .id("foundry-view-list")
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_center()
-                .px(px(9.0))
-                .py(px(6.0))
-                .bg(if grid_mode {
-                    theme.bg_deep().to_hsla()
-                } else {
-                    theme.palette.primary.with_alpha(0.20)
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.view_states.foundry.grid_mode = false;
-                    cx.notify();
-                }))
-                .child(ui_icon(
-                    IconName::LayoutList,
-                    14.0,
-                    if grid_mode {
-                        theme.palette.muted
-                    } else {
-                        theme.palette.primary
-                    },
-                )),
-        );
+    } else {
+        None
+    };
 
-    let bp_toolbar = div()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap(px(8.0))
-        .child(div().flex_1().min_w(px(240.0)).child(search_slot))
-        .child(view_switch)
-        .child(
-            div()
-                .id("foundry-ready-only")
-                .cursor_pointer()
-                .px(px(10.0))
-                .py(px(6.0))
-                .rounded(px(7.0))
-                .bg(if ready_only {
-                    theme.palette.success.with_alpha(0.18)
-                } else {
-                    theme.palette.surface.to_hsla()
-                })
-                .border_1()
-                .border_color(if ready_only {
-                    theme.palette.success.with_alpha(0.50)
-                } else {
-                    theme.hairline_border()
-                })
-                .text_xs()
-                .font_weight(if ready_only {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(if ready_only {
-                    theme.palette.success.to_gpui_rgb()
-                } else {
-                    theme.palette.foreground.to_gpui_rgb()
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.view_states.foundry.ready_only = !this.view_states.foundry.ready_only;
-                    cx.notify();
-                }))
-                .child(format!("Ready to Build Only ({ready_bp_count})")),
-        );
+    // 3. Filter memoized AlecaFrame entries
+    let q = view_state.search_query.trim().to_ascii_lowercase();
+    let filtered: Vec<&AlecaFoundryEntry> = view_state
+        .cache
+        .entries
+        .iter()
+        .filter(|e| {
+            if view_state.category != FoundryCategory::All && e.category != view_state.category {
+                return false;
+            }
+            if view_state.ready_only
+                && !matches!(
+                    e.status,
+                    FoundryStatus::ReadyDirect
+                        | FoundryStatus::ReadyChain
+                        | FoundryStatus::Claimable
+                )
+            {
+                return false;
+            }
+            if view_state.crafting_only
+                && e.crafting_completion_ms.is_none()
+                && !e
+                    .components
+                    .iter()
+                    .any(|c| c.crafting_completion_ms.is_some())
+            {
+                return false;
+            }
+            if view_state.hide_mastered && e.mastered {
+                return false;
+            }
+            if view_state.owned_only && !e.owned {
+                return false;
+            }
+            if view_state.hide_owned && e.owned {
+                return false;
+            }
+            if view_state.favorites_only && !view_state.favorites.contains(e.internal_path.as_str())
+            {
+                return false;
+            }
+            if view_state.hide_vaulted && e.vaulted {
+                return false;
+            }
+            if !q.is_empty() && !e.name.to_ascii_lowercase().contains(&q) {
+                return false;
+            }
+            true
+        })
+        .collect();
 
+    // 4. Render Signature AlecaFrame 4-Column Foundry Card Grid!
     let limit = view_state.visible_limit;
-    let bp_content: AnyElement = if filtered_recipes.is_empty() {
-        section_panel(
-            theme,
-            IconName::Layers,
-            "Blueprint Catalog (0 matching)",
-            None,
-        )
-        .child(empty_state(
-            IconName::Layers,
-            "No Matching Blueprints",
-            "Sync Catalog or adjust your search/filter.",
-            theme,
-        ))
-        .into_any_element()
-    } else if grid_mode {
-        let mut grid = div().flex().flex_row().flex_wrap().gap(px(10.0));
-        for (idx, (rec, name, status)) in filtered_recipes.iter().take(limit).enumerate() {
-            let path_str = rec.result_path.as_str();
+    let body_el: AnyElement = if filtered.is_empty() {
+        section_panel(theme, IconName::Hammer, "Foundry (0 matching)", None)
+            .child(empty_state(
+                IconName::Hammer,
+                "No Matching Equipment",
+                "Switch category tabs or adjust your search/filter toggles.",
+                theme,
+            ))
+            .into_any_element()
+    } else {
+        let mut grid = div().flex().flex_row().flex_wrap().gap(px(12.0));
+
+        for (idx, entry) in filtered.iter().take(limit).enumerate() {
+            let path_str = entry.internal_path.as_str();
             if catalog.local_icon_for(path_str).is_none() {
                 missing_icons.push(path_str.to_owned());
             }
-            let (lbl, color) = match status {
-                FoundryStatus::Claimable => {
-                    (i18n.t(MsgKey::FoundryClaimable), theme.palette.success)
-                }
-                FoundryStatus::InProgress => {
-                    (i18n.t(MsgKey::FoundryInProgress), theme.palette.accent)
-                }
-                FoundryStatus::ReadyDirect => {
-                    (i18n.t(MsgKey::FoundryReadyDirect), theme.palette.success)
-                }
-                FoundryStatus::ReadyChain => {
-                    (i18n.t(MsgKey::FoundryReadyChain), theme.palette.primary)
-                }
-                FoundryStatus::NotReady => ("Not Ready", theme.palette.muted),
-            };
-            let inspect_path = rec.result_path.clone();
+            let is_fav = view_state.favorites.contains(path_str);
+            let fav_key = path_str.to_owned();
+            let inspect_path = entry.internal_path.clone();
             let inspect_item = catalog.lookup_item(path_str).cloned();
 
-            let art_el: AnyElement = if let Some(local_path) = catalog.local_icon_for(path_str) {
-                img(local_path.clone())
-                    .size(px(58.0))
-                    .object_fit(ObjectFit::Contain)
-                    .into_any_element()
+            // Exact AlecaFrame card colors: Mastered = warm olive-bronze + gold border;
+            // Unmastered = deep navy-slate + cool slate border!
+            let card_bg = if entry.mastered {
+                HexColor(0x0026_241E)
             } else {
-                div()
+                HexColor(0x001B_2130)
+            };
+            let card_border = if entry.mastered {
+                HexColor(0x008A_753E)
+            } else {
+                HexColor(0x002D_364D)
+            };
+            let card_hover_border = if entry.mastered {
+                HexColor(0x00B8_9B52)
+            } else {
+                HexColor(0x004B_5B80)
+            };
+
+            // Left portrait (clean transparent PNG, no cramped box) + Forma badge overlay
+            let portrait_img: AnyElement =
+                if let Some(local_path) = catalog.local_icon_for(path_str) {
+                    img(local_path.clone())
+                        .size(px(88.0))
+                        .object_fit(ObjectFit::Contain)
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(58.0))
+                        .rounded(px(10.0))
+                        .bg(HexColor(0x0010_1522).to_gpui_rgb())
+                        .border_1()
+                        .border_color(card_border.with_alpha(0.5))
+                        .text_sm()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme.palette.primary.to_gpui_rgb())
+                        .child(WarMonImageCache::fallback_glyph("Warframe"))
+                        .into_any_element()
+                };
+
+            let portrait_box = div()
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .w(px(94.0))
+                .h(px(94.0))
+                .child(portrait_img)
+                .child(if entry.forma_count > 0 {
+                    div()
+                        .absolute()
+                        .bottom(px(2.0))
+                        .left(px(2.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(3.0))
+                        .px(px(5.0))
+                        .py(px(2.0))
+                        .rounded(px(5.0))
+                        .bg(HexColor(0x000A_0D14).with_alpha(0.88))
+                        .border_1()
+                        .border_color(theme.palette.primary.with_alpha(0.45))
+                        .child(game_icon(
+                            catalog,
+                            "forma",
+                            IconName::Sparkles,
+                            11.0,
+                            theme.palette.primary,
+                        ))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme.palette.primary.to_gpui_rgb())
+                                .child(entry.forma_count.to_string()),
+                        )
+                        .into_any_element()
+                } else {
+                    div().into_any_element()
+                });
+
+            // Right Component Blueprint Slots Grid (2 rows of 3 rounded-8 tiles — signature AlecaFrame!)
+            let mut row_top = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(6.0));
+            let mut row_bot = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(6.0));
+
+            for (s_idx, slot) in entry.components.iter().enumerate() {
+                if catalog.local_icon_for(&slot.art_path).is_none() {
+                    missing_icons.push(slot.art_path.clone());
+                }
+                let is_owned = slot.owned >= slot.needed;
+                let is_crafting = slot.crafting_completion_ms.is_some();
+                let has_bp = slot.bp_owned > 0;
+
+                let (tile_bg, tile_border) = if is_crafting {
+                    (
+                        theme.palette.accent.with_alpha(0.20),
+                        theme.palette.accent.with_alpha(0.75),
+                    )
+                } else if is_owned {
+                    (
+                        HexColor(0x0022_C55E).with_alpha(0.18),
+                        HexColor(0x0034_D399).with_alpha(0.48),
+                    )
+                } else if has_bp {
+                    (
+                        theme.palette.primary.with_alpha(0.16),
+                        theme.palette.primary.with_alpha(0.55),
+                    )
+                } else {
+                    (
+                        HexColor(0x000D_121E).with_alpha(0.65),
+                        HexColor(0x00FF_FFFF).with_alpha(0.08),
+                    )
+                };
+
+                let icon_opacity = if is_owned || is_crafting || has_bp {
+                    1.0
+                } else {
+                    0.32
+                };
+
+                let slot_art: AnyElement = if let Some(lp) = catalog.local_icon_for(&slot.art_path)
+                {
+                    img(lp.clone())
+                        .size(px(30.0))
+                        .object_fit(ObjectFit::Contain)
+                        .opacity(icon_opacity)
+                        .into_any_element()
+                } else {
+                    div()
+                        .opacity(icon_opacity)
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme.palette.muted.to_gpui_rgb())
+                        .child(if slot.is_main_bp { "BP" } else { "PT" })
+                        .into_any_element()
+                };
+
+                // Quantity or crafting badge in bottom-right corner
+                let corner_qty: AnyElement = if is_owned {
+                    div()
+                        .absolute()
+                        .bottom(px(1.0))
+                        .right(px(2.0))
+                        .px(px(3.0))
+                        .rounded(px(3.0))
+                        .bg(HexColor(0x0007_0A12).with_alpha(0.90))
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(HexColor(0x00FF_FFFF).to_gpui_rgb())
+                        .child(format_compact(slot.owned))
+                        .into_any_element()
+                } else if has_bp {
+                    div()
+                        .absolute()
+                        .bottom(px(1.0))
+                        .right(px(2.0))
+                        .px(px(3.0))
+                        .rounded(px(3.0))
+                        .bg(HexColor(0x0007_0A12).with_alpha(0.90))
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme.palette.primary.to_gpui_rgb())
+                        .child(format_compact(slot.bp_owned))
+                        .into_any_element()
+                } else {
+                    div().into_any_element()
+                };
+
+                // Top-left status pip (gold pip for BP owned / cyan clock for crafting)
+                let top_pip: AnyElement = if is_crafting {
+                    div()
+                        .absolute()
+                        .top(px(2.0))
+                        .left(px(2.0))
+                        .size(px(7.0))
+                        .rounded(px(999.0))
+                        .bg(theme.palette.accent.to_gpui_rgb())
+                        .into_any_element()
+                } else if has_bp && !is_owned {
+                    div()
+                        .absolute()
+                        .top(px(2.0))
+                        .left(px(2.0))
+                        .size(px(7.0))
+                        .rounded(px(999.0))
+                        .bg(theme.palette.primary.to_gpui_rgb())
+                        .into_any_element()
+                } else {
+                    div().into_any_element()
+                };
+
+                let tile = div()
+                    .relative()
                     .flex()
                     .items_center()
                     .justify_center()
                     .size(px(42.0))
                     .rounded(px(8.0))
-                    .bg(theme.palette.primary.with_alpha(0.14))
+                    .bg(tile_bg)
                     .border_1()
-                    .border_color(theme.strong_border())
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(theme.palette.primary.to_gpui_rgb())
-                    .child(WarMonImageCache::fallback_glyph("Blueprint"))
+                    .border_color(tile_border)
+                    .overflow_hidden()
+                    .child(slot_art)
+                    .child(top_pip)
+                    .child(corner_qty);
+
+                if s_idx < 3 {
+                    row_top = row_top.child(tile);
+                } else {
+                    row_bot = row_bot.child(tile);
+                }
+            }
+
+            let right_slots: AnyElement = if entry.components.is_empty() {
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .pr(px(4.0))
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .bg(HexColor(0x000D_121E).with_alpha(0.55))
+                            .text_xs()
+                            .text_color(theme.palette.muted.to_gpui_rgb())
+                            .child("Direct / Quest"),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .child(row_top)
+                    .child(if entry.components.len() > 3 {
+                        row_bot.into_any_element()
+                    } else {
+                        div().into_any_element()
+                    })
                     .into_any_element()
             };
 
+            // Bottom Footer Strip (Mastery Laurel | Vaulted/Helminth | Owned / Ready / Crafting)
+            let any_part_crafting = entry.crafting_completion_ms.or_else(|| {
+                entry
+                    .components
+                    .iter()
+                    .filter_map(|c| c.crafting_completion_ms)
+                    .min()
+            });
+
+            let right_footer: AnyElement = if let Some(done_ms) = any_part_crafting {
+                let done = (done_ms as u64 / 1_000) <= now_sec;
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(ui_icon(
+                        if done {
+                            IconName::CircleCheck
+                        } else {
+                            IconName::Clock
+                        },
+                        13.0,
+                        if done {
+                            theme.palette.success
+                        } else {
+                            theme.palette.accent
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if done {
+                                theme.palette.success.to_gpui_rgb()
+                            } else {
+                                theme.palette.accent.to_gpui_rgb()
+                            })
+                            .child(if done {
+                                "Claimable".to_owned()
+                            } else {
+                                format_countdown(done_ms as u64, now_sec)
+                            }),
+                    )
+                    .into_any_element()
+            } else if entry.owned {
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(ui_icon(IconName::CircleCheck, 13.0, theme.palette.success))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(HexColor(0x00E8_ECEF).to_gpui_rgb())
+                            .child("Owned"),
+                    )
+                    .into_any_element()
+            } else if matches!(
+                entry.status,
+                FoundryStatus::ReadyDirect | FoundryStatus::ReadyChain | FoundryStatus::Claimable
+            ) {
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(ui_icon(IconName::Sparkles, 13.0, theme.palette.success))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.palette.success.to_gpui_rgb())
+                            .child("Ready"),
+                    )
+                    .into_any_element()
+            } else {
+                div().w(px(48.0)).into_any_element()
+            };
+
+            let footer = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px(px(12.0))
+                .py(px(7.0))
+                .bg(HexColor(0x000A_0D14).with_alpha(0.36))
+                .border_t_1()
+                .border_color(HexColor(0x00FF_FFFF).with_alpha(0.06))
+                // Left slot: Mastery emblem
+                .child(div().w(px(28.0)).flex().items_center().child(
+                    if entry.mastered {
+                        game_icon(
+                            catalog,
+                            "nav_mastery",
+                            IconName::Award,
+                            16.0,
+                            theme.palette.primary,
+                        )
+                    } else {
+                        div().into_any_element()
+                    },
+                ))
+                // Center slot: Vaulted / Helminth indicator
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(if entry.vaulted {
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(3.0))
+                                .child(ui_icon(IconName::Lock, 12.0, HexColor(0x00C8_D0DE)))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(HexColor(0x00C8_D0DE).to_gpui_rgb())
+                                        .child("Vaulted"),
+                                )
+                                .into_any_element()
+                        } else {
+                            div().into_any_element()
+                        })
+                        .child(if entry.helminth_subsumed {
+                            ui_icon(IconName::Flame, 14.0, HexColor(0x00E1_5A64))
+                        } else {
+                            div().into_any_element()
+                        }),
+                )
+                // Right slot: Owned / Ready / Live Timer
+                .child(right_footer);
+
             grid = grid.child(
                 div()
-                    .id(format!("foundry-bp-card-{idx}"))
+                    .id(format!("af-card-{idx}"))
                     .cursor_pointer()
                     .flex()
                     .flex_col()
                     .justify_between()
-                    .w(px(214.0))
-                    .min_h(px(176.0))
+                    .w(px(276.0))
+                    .flex_grow(1.0)
+                    .max_w(px(345.0))
                     .rounded(px(10.0))
-                    .bg(theme.palette.surface.to_gpui_rgb())
+                    .bg(card_bg.to_gpui_rgb())
                     .border_1()
-                    .border_color(if matches!(
-                        status,
-                        FoundryStatus::ReadyDirect | FoundryStatus::ReadyChain
-                    ) {
-                        color.with_alpha(0.45)
-                    } else {
-                        theme.hairline_border()
-                    })
-                    .hover(|s| {
-                        s.bg(theme.palette.elevated.to_gpui_rgb())
-                            .border_color(theme.strong_border())
-                    })
+                    .border_color(card_border.to_gpui_rgb())
+                    .hover(move |s| s.border_color(card_hover_border.to_gpui_rgb()))
                     .overflow_hidden()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_inspector(
@@ -528,103 +1214,96 @@ pub fn render_foundry_view(
                             cx,
                         );
                     }))
-                    // Artwork header with status badge
-                    .child(
-                        div()
-                            .relative()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .h(px(82.0))
-                            .w_full()
-                            .bg(theme.bg_deep().to_gpui_rgb())
-                            .border_b_1()
-                            .border_color(theme.hairline_border())
-                            .child(art_el)
-                            .child(
-                                div()
-                                    .absolute()
-                                    .top(px(6.0))
-                                    .right(px(6.0))
-                                    .child(status_pill(lbl, color)),
-                            ),
-                    )
-                    // Name & ingredient count
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .p(px(9.0))
-                            .flex_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme.palette.foreground.to_gpui_rgb())
-                                    .child((*name).clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.palette.muted.to_gpui_rgb())
-                                    .child(format!("{} ingredients", rec.ingredients.len())),
-                            ),
-                    )
-                    // Footer: build time + credits
+                    // Card Header: Favorite Star + Item Name + Relic/Drops icon
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
                             .justify_between()
-                            .px(px(9.0))
-                            .py(px(6.0))
-                            .bg(theme.bg_deep().with_alpha(0.45))
-                            .border_t_1()
-                            .border_color(theme.hairline_border())
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.palette.accent.to_gpui_rgb())
-                                    .child(
-                                        rec.build_time_sec
-                                            .map_or_else(|| "—".to_owned(), format_duration_sec),
-                                    ),
-                            )
+                            .gap(px(6.0))
+                            .px(px(11.0))
+                            .pt(px(9.0))
+                            .pb(px(3.0))
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap(px(3.0))
-                                    .child(game_icon(
-                                        catalog,
-                                        "credits",
-                                        IconName::Coins,
-                                        12.0,
-                                        theme.semantic.currency_credits,
-                                    ))
+                                    .gap(px(6.0))
+                                    .min_w_0()
+                                    .flex_1()
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .text_color(
-                                                theme.semantic.currency_credits.to_gpui_rgb(),
-                                            )
-                                            .child(format_int(rec.build_price.unwrap_or(0))),
+                                            .id(format!("af-fav-{idx}"))
+                                            .cursor_pointer()
+                                            .flex_shrink_0()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                if !this.view_states.foundry.favorites.remove(&fav_key)
+                                                {
+                                                    this.view_states
+                                                        .foundry
+                                                        .favorites
+                                                        .insert(fav_key.clone());
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(ui_icon(
+                                                if is_fav {
+                                                    IconName::StarFill
+                                                } else {
+                                                    IconName::Star
+                                                },
+                                                13.0,
+                                                if is_fav {
+                                                    theme.palette.primary
+                                                } else {
+                                                    theme.palette.muted
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(HexColor(0x00F2_F4F8).to_gpui_rgb())
+                                            .child(entry.name.clone()),
                                     ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .opacity(0.65)
+                                    .child(ui_icon(IconName::Sparkles, 13.0, theme.palette.muted)),
                             ),
-                    ),
+                    )
+                    // Card Middle: Portrait left + 2×3 Component Slots right
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .child(portrait_box)
+                            .child(right_slots),
+                    )
+                    // Card Footer
+                    .child(footer),
             );
         }
 
-        let mut wrap = div().flex().flex_col().gap(px(10.0)).child(grid);
-        if filtered_recipes.len() > limit {
-            let rem = filtered_recipes.len() - limit;
+        let mut wrap = div().flex().flex_col().gap(px(12.0)).child(grid);
+        if filtered.len() > limit {
+            let rem = filtered.len() - limit;
             wrap = wrap.child(
                 div().flex().justify_center().pt(px(4.0)).child(
                     div()
-                        .id("foundry-show-more-grid")
+                        .id("af-foundry-load-more")
                         .cursor_pointer()
                         .flex()
                         .flex_row()
@@ -633,7 +1312,7 @@ pub fn render_foundry_view(
                         .px(px(16.0))
                         .py(px(7.0))
                         .rounded(px(8.0))
-                        .bg(theme.palette.surface.to_gpui_rgb())
+                        .bg(HexColor(0x001B_2130).to_gpui_rgb())
                         .border_1()
                         .border_color(theme.strong_border())
                         .text_xs()
@@ -649,124 +1328,21 @@ pub fn render_foundry_view(
             );
         }
         wrap.into_any_element()
-    } else {
-        let mut bp_panel = section_panel(
-            theme,
-            IconName::Layers,
-            format!("Blueprint Catalog ({} matching)", filtered_recipes.len()),
-            Some(status_pill(
-                "Click row for ingredients",
-                theme.palette.muted,
-            )),
-        );
-        for (idx, (rec, name, status)) in filtered_recipes.iter().take(limit).enumerate() {
-            let path_str = rec.result_path.as_str();
-            if catalog.local_icon_for(path_str).is_none() {
-                missing_icons.push(path_str.to_owned());
-            }
-            let (lbl, color) = match status {
-                FoundryStatus::Claimable => {
-                    (i18n.t(MsgKey::FoundryClaimable), theme.palette.success)
-                }
-                FoundryStatus::InProgress => {
-                    (i18n.t(MsgKey::FoundryInProgress), theme.palette.accent)
-                }
-                FoundryStatus::ReadyDirect => {
-                    (i18n.t(MsgKey::FoundryReadyDirect), theme.palette.success)
-                }
-                FoundryStatus::ReadyChain => {
-                    (i18n.t(MsgKey::FoundryReadyChain), theme.palette.primary)
-                }
-                FoundryStatus::NotReady => ("Not Ready", theme.palette.muted),
-            };
-            let inspect_path = rec.result_path.clone();
-            let inspect_item = catalog.lookup_item(path_str).cloned();
-            let build_meta = format!(
-                "{} ingredients · {} · {} cr",
-                rec.ingredients.len(),
-                rec.build_time_sec
-                    .map_or_else(|| "—".to_owned(), format_duration_sec),
-                format_int(rec.build_price.unwrap_or(0))
-            );
-
-            bp_panel = bp_panel.child(
-                table_row_shell(idx, theme)
-                    .id(format!("foundry-bp-{idx}"))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_inspector(
-                            InspectorTarget::ItemDetail {
-                                internal_path: inspect_path.clone(),
-                                item: inspect_item.clone(),
-                            },
-                            cx,
-                        );
-                    }))
-                    .child(item_artwork(catalog, path_str, "Blueprint", 30.0, theme))
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child((*name).clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.palette.muted.to_gpui_rgb())
-                                    .child(build_meta),
-                            ),
-                    )
-                    .child(status_pill(lbl, color)),
-            );
-        }
-
-        if filtered_recipes.len() > limit {
-            let rem = filtered_recipes.len() - limit;
-            bp_panel = bp_panel.child(
-                div().flex().justify_center().p(px(12.0)).child(
-                    div()
-                        .id("foundry-show-more")
-                        .cursor_pointer()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .px(px(14.0))
-                        .py(px(6.0))
-                        .rounded(px(8.0))
-                        .bg(theme.palette.elevated.to_gpui_rgb())
-                        .border_1()
-                        .border_color(theme.strong_border())
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.palette.primary.to_gpui_rgb())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.view_states.foundry.visible_limit += 48;
-                            cx.notify();
-                        }))
-                        .child(ui_icon(IconName::ChevronDown, 14.0, theme.palette.primary))
-                        .child(format!("Show 48 More ({rem} remaining)")),
-                ),
-            );
-        }
-        bp_panel.into_any_element()
     };
 
-    let root = div()
+    let mut root = div()
         .flex()
         .flex_col()
-        .gap(px(12.0))
-        .child(header)
-        .child(kpis)
-        .child(in_progress_panel)
-        .child(bp_toolbar)
-        .child(bp_content)
-        .into_any_element();
+        .gap(px(10.0))
+        .child(header_row)
+        .child(toolbar);
+    if let Some(fd) = filter_drawer {
+        root = root.child(fd);
+    }
+    if let Some(cd) = crafting_drawer {
+        root = root.child(cd);
+    }
+    root = root.child(body_el);
 
-    (root, missing_icons)
+    (root.into_any_element(), missing_icons)
 }
