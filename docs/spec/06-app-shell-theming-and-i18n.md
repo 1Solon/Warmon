@@ -10,12 +10,8 @@ Architectural rationale is permanently recorded in [ADR-0006: GPUI Reactive App 
   3. Global quick-search / Command Palette trigger (`Ctrl+K`),
   4. In-app **Notification History** bell (backed by `user.db::notification_log`).
 - **17-View Topology (15 Sidebar Views + 1 Embedded + 1 First-Run Wizard):**
-  - Collapsible (icon-only rail), user-reorderable/hideable/renameable left sidebar grouped by default into:
-    - *Core:* `Dashboard`, `Inventory` (embedding `Resources` as a sub-tab and `Everything` chip), `Foundry`, `Mastery`, `Relics`, `Rivens`
-    - *Trading:* `Market`, `Market Analysis`
-    - *Live & Runs:* `World`, `Syndicates`, `Missions`, `Run Analysis` (Arbitrations + Profit-Taker)
-    - *Reference & Stats:* `Stats`, `Wiki`
-    - *Footer-pinned:* `Settings`
+  - Collapsible (icon-only **Rail**), drag-resizable, user-reorderable/hideable/renameable left **Sidebar**: one flat list of **Nav Entries** (no group headings), by default in the order `Dashboard`, `Inventory` (embedding `Resources` as a sub-tab and `Everything` chip), `Foundry`, `Mastery`, `Stats`, `World`, `Syndicates`, `Market`, `Market Analysis`, `Relics`, `Wiki`, `Rivens`, `Run Analysis` (Arbitrations + Profit-Taker), `Missions`.
+    - *Footer-pinned:* `Settings` and the collapse control.
   - `Setup` runs as a full-window first-run onboarding wizard (not a sidebar item; re-launchable non-destructively from Settings).
 - **Smart Landing Route & Navigation History:**
   - First launch opens `Setup`; subsequent launches open `Inventory` when an `InventorySource` is configured, or `World` when `InventorySource::None` (overrideable in Settings to `Dashboard` or *Last Active View*).

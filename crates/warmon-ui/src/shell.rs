@@ -372,9 +372,12 @@ impl ShellRoot {
         mutate: impl FnOnce(&mut warmon_domain::WorkspaceLayout),
         cx: &mut Context<Self>,
     ) {
-        let store = cx.global::<UiStore>();
-        let mut workspaces: WorkspacesConfig = store.config.read(cx).snapshot().workspaces.clone();
-        mutate(workspaces.active_mut());
+        let config = cx.global::<UiStore>().config.clone();
+        let mut next = (**config.read(cx).snapshot()).clone();
+        mutate(next.workspaces.active_mut());
+        let workspaces: WorkspacesConfig = next.workspaces.clone();
+        // Publish locally first so a second change before the app echoes back builds on this one.
+        config.update(cx, |slice, cx| slice.set(Arc::new(next), cx));
         self.app
             .dispatch(AppCommand::UpdateWorkspaces(Box::new(workspaces)));
         cx.notify();
@@ -392,27 +395,17 @@ impl ShellRoot {
         };
         match sidebar_drag_outcome(x) {
             SidebarDrag::Rail => self.set_sidebar_collapsed(true, cx),
-            SidebarDrag::Expanded(width) => {
-                self.sidebar_collapsed = false;
-                self.sidebar_width = width;
-                self.update_active_workspace(
-                    |w| {
-                        w.sidebar_collapsed = false;
-                        w.sidebar_width = width;
-                    },
-                    cx,
-                );
-            }
+            SidebarDrag::Expanded(width) => self.set_sidebar_expanded(width, cx),
         }
     }
 
-    fn reset_sidebar_width(&mut self, cx: &mut Context<Self>) {
+    fn set_sidebar_expanded(&mut self, width: u16, cx: &mut Context<Self>) {
         self.sidebar_collapsed = false;
-        self.sidebar_width = SIDEBAR_WIDTH_DEFAULT;
+        self.sidebar_width = width;
         self.update_active_workspace(
             |w| {
                 w.sidebar_collapsed = false;
-                w.sidebar_width = SIDEBAR_WIDTH_DEFAULT;
+                w.sidebar_width = width;
             },
             cx,
         );
@@ -1049,7 +1042,7 @@ impl ShellRoot {
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.palette.muted.to_gpui_rgb())
-                    .child("Collapse"),
+                    .child(self.i18n.t(MsgKey::NavCollapse).to_owned()),
             );
         }
 
@@ -1090,7 +1083,7 @@ impl ShellRoot {
                 cx.listener(|this, e: &MouseDownEvent, _, cx| {
                     if e.click_count == 2 {
                         this.sidebar_drag_x = None;
-                        this.reset_sidebar_width(cx);
+                        this.set_sidebar_expanded(SIDEBAR_WIDTH_DEFAULT, cx);
                     }
                 }),
             )
@@ -1829,7 +1822,12 @@ impl ShellRoot {
 }
 
 impl Render for ShellRoot {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // `on_drop` only fires when the release lands over the body; a release anywhere else
+        // (past the window edge, over the titlebar) still ends GPUI's drag, so commit it here.
+        if self.sidebar_drag_x.is_some() && !cx.has_active_drag() {
+            cx.defer_in(window, |this, _, cx| this.finish_sidebar_drag(cx));
+        }
         let theme = cx.global::<WarMonTheme>().clone();
         let is_setup = matches!(self.history.current(), Route::Setup);
 
@@ -1848,7 +1846,8 @@ impl Render for ShellRoot {
             .overflow_hidden()
             .on_drag_move(
                 cx.listener(|this, e: &DragMoveEvent<SidebarResize>, _, cx| {
-                    let x = f32::from(e.event.position.x - e.bounds.left());
+                    // Centre of the 5px grip under the pointer, so the edge doesn't jump on grab.
+                    let x = f32::from(e.event.position.x - e.bounds.left()) - 2.5;
                     this.sidebar_drag_x = Some(x);
                     cx.notify();
                 }),

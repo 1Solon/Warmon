@@ -218,7 +218,7 @@ _Avoid_: webhook channel, hook config
 ### Navigation
 
 **Sidebar**:
-The app's main navigation panel: a flat, user-orderable list of **Nav Entries**, with Settings pinned below it. Its width, order and collapsed state belong to the active **Workspace**.
+The app's main navigation panel: a flat list of **Nav Entries**, with Settings pinned below it. Its width, order and collapsed state belong to the active **Workspace**.
 _Avoid_: nav bar, menu, drawer
 
 **Rail**:

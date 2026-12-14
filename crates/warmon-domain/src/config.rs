@@ -598,17 +598,17 @@ impl WorkspaceLayout {
 
     /// Visible **Nav Entries** in display order.
     pub fn nav_entries(&self) -> Vec<&'static str> {
-        let mut entries: Vec<&'static str> = Vec::with_capacity(DEFAULT_SIDEBAR_ORDER.len());
-        let uncustomised = self
+        let customised = !self
             .sidebar_order
             .iter()
             .eq(PREVIOUS_DEFAULT_SIDEBAR_ORDER.iter());
-        let saved = self
-            .sidebar_order
+        let saved: &[String] = if customised { &self.sidebar_order } else { &[] };
+
+        let mut entries: Vec<&'static str> = Vec::with_capacity(DEFAULT_SIDEBAR_ORDER.len());
+        let known_saved = saved
             .iter()
-            .filter(|_| !uncustomised)
             .filter_map(|id| DEFAULT_SIDEBAR_ORDER.iter().find(|&&known| known == id));
-        for &id in saved.chain(DEFAULT_SIDEBAR_ORDER.iter()) {
+        for &id in known_saved.chain(DEFAULT_SIDEBAR_ORDER.iter()) {
             if !entries.contains(&id) && !self.hidden_routes.iter().any(|h| h == id) {
                 entries.push(id);
             }
