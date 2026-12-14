@@ -90,6 +90,7 @@ pub struct FoundryComponentSlot {
     pub needed: i64,
     pub owned: i64,
     pub bp_owned: i64,
+    pub has_owned_relic: bool,
     pub crafting_completion_ms: Option<i64>,
     pub is_main_bp: bool,
 }
@@ -103,6 +104,7 @@ pub struct AlecaFoundryEntry {
     pub mastered: bool,
     pub owned: bool,
     pub vaulted: bool,
+    pub resurgence: bool,
     pub helminth_subsumed: bool,
     pub forma_count: i32,
     pub status: FoundryStatus,
@@ -112,7 +114,7 @@ pub struct AlecaFoundryEntry {
 
 #[derive(Debug, Clone, Default)]
 pub struct FoundryCache {
-    pub key: (usize, usize, usize, usize),
+    pub key: (usize, usize, usize, usize, usize),
     pub ready_bp_count: usize,
     pub entries: Vec<AlecaFoundryEntry>,
 }

@@ -11,7 +11,7 @@
 //! - Fully memoized O(1) cache on `(inv_ptr, items_ptr, recipes_ptr)` so 1s countdown ticks and
 //!   scrolling do zero recomputation.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui::{
@@ -46,6 +46,9 @@ const FOUNDRY_CATEGORIES: [(FoundryCategory, &str, IconName); 8] = [
 fn classify_foundry_category(item: &CatalogItem) -> Option<FoundryCategory> {
     let p = item.internal_path.as_str();
     let cat = item.category.as_str();
+    if p.contains("/Powersuits/Archwing/") || p.contains("/EntratiMech/") {
+        return Some(FoundryCategory::Arch);
+    }
     if p.contains("/Modular/")
         || p.contains("/Hoverboard/")
         || p.contains("/OperatorAmplifiers/")
@@ -62,16 +65,13 @@ fn classify_foundry_category(item: &CatalogItem) -> Option<FoundryCategory> {
         "Melee" | "Weapon" => Some(FoundryCategory::Melee),
         "Archgun" | "Archmelee" | "Archwing" => Some(FoundryCategory::Arch),
         "Companion" | "Sentinel" | "Pet" => Some(FoundryCategory::Companion),
-        _ => {
-            if p.contains("/Powersuits/Archwing/") || p.contains("/EntratiMech/") {
-                Some(FoundryCategory::Arch)
-            } else {
-                None
-            }
-        }
+        _ => None,
     }
 }
 
+/// Match AlecaFrame's exact 2×3 slot order:
+/// Top row: `[Main BP] [Neuroptics/Barrel] [Chassis/Receiver]`
+/// Bottom row: `[Resource (Orokin Cell/Neurode)] [Systems/Stock] [Extra]`
 fn slot_sort_rank(path: &str, is_main_bp: bool) -> u8 {
     if is_main_bp {
         return 0;
@@ -82,12 +82,18 @@ fn slot_sort_rank(path: &str, is_main_bp: bool) -> u8 {
     } else if low.contains("chassis") || low.contains("receiver") || low.contains("blade") {
         2
     } else if low.contains("systems") || low.contains("stock") || low.contains("handle") {
-        3
-    } else if low.contains("blueprint") || low.contains("prime") || low.contains("component") {
         4
+    } else if low.contains("miscitems") || low.contains("orokincell") || low.contains("neurode") {
+        3
     } else {
         5
     }
+}
+
+fn extract_prime_set_key(reward_name_lower: &str) -> Option<&str> {
+    reward_name_lower
+        .find(" prime")
+        .map(|idx| &reward_name_lower[..idx + " prime".len()])
 }
 
 fn build_foundry_cache(
@@ -123,23 +129,96 @@ fn build_foundry_cache(
         .map(|r| (r.result_path.clone(), r.clone()))
         .collect();
 
-    let mut entries = Vec::with_capacity(1_024);
-    let mut ready_bp_count = 0usize;
+    // Derive real-time Prime Vaulted / Prime Resurgence status and owned-relic reward availability
+    // directly from WFCD/DE `catalog.relics` + player holdings!
+    let mut prime_vault_counts: HashMap<String, (u32, u32)> = HashMap::new();
+    let mut owned_relic_rewards: HashSet<String> = HashSet::new();
+    for relic in catalog.relics.iter() {
+        let owns_relic = pool.get(&relic.relic_path).copied().unwrap_or(0) > 0;
+        for rw in &relic.rewards {
+            let low = rw.reward_name.trim().to_ascii_lowercase();
+            if let Some(set_key) = extract_prime_set_key(&low) {
+                let entry = prime_vault_counts
+                    .entry(set_key.to_owned())
+                    .or_insert((0, 0));
+                if relic.vaulted {
+                    entry.1 += 1;
+                } else {
+                    entry.0 += 1;
+                }
+            }
+            if owns_relic {
+                let trimmed = low.trim_end_matches(" blueprint").to_owned();
+                owned_relic_rewards.insert(low);
+                owned_relic_rewards.insert(trimmed);
+            }
+        }
+    }
 
+    // Deduplicate synthetic seed stubs against live DE catalog entries sharing (category, name).
+    let mut best_by_key: HashMap<(u8, String), (&CatalogItem, FoundryCategory, u8)> =
+        HashMap::with_capacity(1_024);
     for item in catalog.items.iter() {
         let Some(cat) = classify_foundry_category(item) else {
             continue;
         };
-        if item.name_en.trim().is_empty() {
+        let trimmed_name = item.name_en.trim();
+        if trimmed_name.is_empty() {
             continue;
         }
+        let has_recipe = recipes_by_result.contains_key(&item.internal_path);
+        let has_live_tex = item
+            .texture_path
+            .as_deref()
+            .is_some_and(|t| t.contains("!00_"));
+        let owned = pool.get(&item.internal_path).copied().unwrap_or(0) > 0;
+        let mastered = mastery_by_path
+            .get(item.internal_path.as_str())
+            .is_some_and(|(m, _)| *m);
+        // Skip internal DE twin/dummy suits without a recipe (e.g. OrionSuit twin of Sirius & Orion)
+        if cat == FoundryCategory::Warframe
+            && !has_recipe
+            && !owned
+            && !mastered
+            && !item.internal_path.as_str().contains("ExcaliburUmbra")
+        {
+            continue;
+        }
+        let score = u8::from(has_recipe) * 4 + u8::from(has_live_tex) * 2 + u8::from(owned);
+        let key = (cat as u8, trimmed_name.to_ascii_lowercase());
+        match best_by_key.get(&key) {
+            Some((_, _, existing_score)) if *existing_score >= score => {}
+            _ => {
+                best_by_key.insert(key, (item, cat, score));
+            }
+        }
+    }
+
+    let mut entries = Vec::with_capacity(best_by_key.len());
+    let mut ready_bp_count = 0usize;
+
+    for (item, cat, _) in best_by_key.into_values() {
         let path_str = item.internal_path.as_str();
+        let name_low = item.name_en.trim().to_ascii_lowercase();
         let owned = pool.get(&item.internal_path).copied().unwrap_or(0) > 0;
         let forma_count = owned_forma.get(path_str).copied().unwrap_or(0);
         let (mastered, helminth_subsumed) = mastery_by_path
             .get(path_str)
             .copied()
             .unwrap_or((false, false));
+
+        let (vaulted, resurgence) =
+            if let Some(&(unvaulted_n, vaulted_n)) = prime_vault_counts.get(name_low.as_str()) {
+                if vaulted_n > 0 && unvaulted_n == 0 {
+                    (true, false)
+                } else if vaulted_n > 0 && unvaulted_n > 0 && vaulted_n >= unvaulted_n {
+                    (false, true)
+                } else {
+                    (item.vaulted, false)
+                }
+            } else {
+                (item.vaulted, false)
+            };
 
         let recipe = recipes_by_result.get(&item.internal_path);
         let recipe_path = recipe.map(|r| r.recipe_path.clone());
@@ -174,12 +253,14 @@ fn build_foundry_cache(
             } else {
                 path_str.to_owned()
             };
+            let main_bp_relic = owned_relic_rewards.contains(&format!("{name_low} blueprint"));
             components.push(FoundryComponentSlot {
                 internal_path: rec.recipe_path.clone(),
                 art_path: bp_art,
                 needed: 1,
                 owned: bp_owned,
                 bp_owned: 0,
+                has_owned_relic: main_bp_relic,
                 crafting_completion_ms: pending_by_path.get(rec.recipe_path.as_str()).copied(),
                 is_main_bp: true,
             });
@@ -202,12 +283,16 @@ fn build_foundry_cache(
                 } else {
                     ing_str.to_owned()
                 };
+                let ing_name_low = catalog.display_name_for(ing_str).to_ascii_lowercase();
+                let has_relic = owned_relic_rewards.contains(&ing_name_low)
+                    || owned_relic_rewards.contains(&format!("{ing_name_low} blueprint"));
                 components.push(FoundryComponentSlot {
                     internal_path: ing.ingredient_path.clone(),
                     art_path,
                     needed: ing.count.max(1),
                     owned: ing_owned,
                     bp_owned: sub_bp_owned,
+                    has_owned_relic: has_relic,
                     crafting_completion_ms: sub_crafting,
                     is_main_bp: false,
                 });
@@ -224,7 +309,8 @@ fn build_foundry_cache(
             category: cat,
             mastered,
             owned,
-            vaulted: item.vaulted,
+            vaulted,
+            resurgence,
             helminth_subsumed,
             forma_count,
             status,
@@ -256,6 +342,7 @@ pub fn render_foundry_view(
         Arc::as_ptr(inv) as usize,
         Arc::as_ptr(&catalog.items) as usize,
         Arc::as_ptr(&catalog.recipes) as usize,
+        Arc::as_ptr(&catalog.relics) as usize,
         inv.pending_recipes.len(),
     );
     if view_state.cache.key != cache_key {
@@ -923,8 +1010,42 @@ pub fn render_foundry_view(
                     0.32
                 };
 
-                let slot_art: AnyElement = if let Some(lp) = catalog.local_icon_for(&slot.art_path)
-                {
+                let slot_art: AnyElement = if slot.is_main_bp {
+                    // Authentic AlecaFrame circular Blueprint schematic disc!
+                    let disc_bg = if is_owned {
+                        HexColor(0x001D_4B46).to_hsla()
+                    } else if is_crafting {
+                        HexColor(0x0016_3C56).to_hsla()
+                    } else {
+                        HexColor(0x0014_232C).to_hsla()
+                    };
+                    let disc_ring = if is_owned {
+                        HexColor(0x004A_D4A8).with_alpha(0.65)
+                    } else if is_crafting {
+                        theme.palette.accent.with_alpha(0.75)
+                    } else {
+                        HexColor(0x0042_6778).with_alpha(0.45)
+                    };
+                    let grid_color = if is_owned {
+                        HexColor(0x00A7_F3D0)
+                    } else if is_crafting {
+                        theme.palette.accent
+                    } else {
+                        HexColor(0x006C_8FA3)
+                    };
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(26.0))
+                        .rounded(px(999.0))
+                        .bg(disc_bg)
+                        .border_1()
+                        .border_color(disc_ring)
+                        .opacity(if is_owned || is_crafting { 1.0 } else { 0.65 })
+                        .child(ui_icon(IconName::LayoutGrid, 13.0, grid_color))
+                        .into_any_element()
+                } else if let Some(lp) = catalog.local_icon_for(&slot.art_path) {
                     img(lp.clone())
                         .size(px(30.0))
                         .object_fit(ObjectFit::Contain)
@@ -936,8 +1057,29 @@ pub fn render_foundry_view(
                         .text_xs()
                         .font_weight(FontWeight::BOLD)
                         .text_color(theme.palette.muted.to_gpui_rgb())
-                        .child(if slot.is_main_bp { "BP" } else { "PT" })
+                        .child("PT")
                         .into_any_element()
+                };
+
+                // AlecaFrame golden circular Relic badge at bottom-left when player owns a Relic
+                // that drops this missing Prime part!
+                let relic_pip: AnyElement = if slot.has_owned_relic && !is_owned {
+                    div()
+                        .absolute()
+                        .bottom(px(1.0))
+                        .left(px(1.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(15.0))
+                        .rounded(px(999.0))
+                        .bg(HexColor(0x001E_190D).to_gpui_rgb())
+                        .border_1()
+                        .border_color(HexColor(0x00F5_C542).to_gpui_rgb())
+                        .child(ui_icon(IconName::Flame, 9.0, HexColor(0x00F5_C542)))
+                        .into_any_element()
+                } else {
+                    div().into_any_element()
                 };
 
                 // Quantity or crafting badge in bottom-right corner
@@ -1007,6 +1149,7 @@ pub fn render_foundry_view(
                     .overflow_hidden()
                     .child(slot_art)
                     .child(top_pip)
+                    .child(relic_pip)
                     .child(corner_qty);
 
                 if s_idx < 3 {
@@ -1142,21 +1285,25 @@ pub fn render_foundry_view(
                 .bg(HexColor(0x000A_0D14).with_alpha(0.36))
                 .border_t_1()
                 .border_color(HexColor(0x00FF_FFFF).with_alpha(0.06))
-                // Left slot: Mastery emblem
+                // Left slot: Golden Mastery Laurel emblem (matches AlecaFrame's gold wreath!)
                 .child(div().w(px(28.0)).flex().items_center().child(
                     if entry.mastered {
-                        game_icon(
-                            catalog,
-                            "nav_mastery",
-                            IconName::Award,
-                            16.0,
-                            theme.palette.primary,
-                        )
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(20.0))
+                            .rounded(px(999.0))
+                            .bg(HexColor(0x00C8_A951).with_alpha(0.18))
+                            .border_1()
+                            .border_color(HexColor(0x00D4_B254).with_alpha(0.55))
+                            .child(ui_icon(IconName::Award, 12.0, HexColor(0x00E5_C76B)))
+                            .into_any_element()
                     } else {
                         div().into_any_element()
                     },
                 ))
-                // Center slot: Vaulted / Helminth indicator
+                // Center slot: Prime Vault Chest / Resurgence Chest / Helminth Flame (icon-only like AlecaFrame!)
                 .child(
                     div()
                         .flex()
@@ -1164,19 +1311,9 @@ pub fn render_foundry_view(
                         .items_center()
                         .gap(px(8.0))
                         .child(if entry.vaulted {
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(3.0))
-                                .child(ui_icon(IconName::Lock, 12.0, HexColor(0x00C8_D0DE)))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(HexColor(0x00C8_D0DE).to_gpui_rgb())
-                                        .child("Vaulted"),
-                                )
-                                .into_any_element()
+                            ui_icon(IconName::Package, 15.0, HexColor(0x00D8_DFEC))
+                        } else if entry.resurgence {
+                            ui_icon(IconName::Package, 15.0, HexColor(0x00E5_C76B))
                         } else {
                             div().into_any_element()
                         })

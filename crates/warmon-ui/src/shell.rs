@@ -88,8 +88,7 @@ impl ShellRoot {
         let inv_search = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search items, parts, mods, relics…")
         });
-        let foundry_search =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Filter blueprints by name…"));
+        let foundry_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let mastery_search = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search warframes, weapons, companions…")
         });
