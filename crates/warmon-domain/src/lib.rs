@@ -17,6 +17,7 @@ pub mod progression;
 pub mod riven;
 pub mod run_parsers;
 pub mod runs;
+pub mod sidebar;
 pub mod telemetry;
 pub mod trading;
 pub mod world;
@@ -89,6 +90,10 @@ pub use run_parsers::{
 };
 pub use runs::{
     ArbiRun, ImportBatch, MissionRun, MissionRunItem, NotificationLogEntry, ProfitTakerRun,
+};
+pub use sidebar::{
+    NavEntry, SIDEBAR_RAIL_WIDTH, SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN,
+    SidebarSize, SidebarState,
 };
 pub use telemetry::{
     BootstrapContext, GameEvent, GameEventKind, MissionEndKind, ParsedTrade, ParsedTradeItem,

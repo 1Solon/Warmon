@@ -1,7 +1,7 @@
 //! Typed 17-view `Route` enum, smart landing route resolver, and browser-style route history.
 
 use warmon_app::WikiSearchMode;
-use warmon_domain::{AppConfig, InventorySource, LandingRoutePref};
+use warmon_domain::{AppConfig, InventorySource, LandingRoutePref, NavEntry};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum WorldTab {
@@ -83,65 +83,65 @@ pub enum Route {
 }
 
 impl Route {
-    /// Sidebar identifier matching `workspaces.toml` `sidebar_order`.
-    pub fn sidebar_id(&self) -> Option<&'static str> {
-        match self {
-            Self::Setup => None,
-            Self::Dashboard => Some("dashboard"),
-            Self::Inventory => Some("inventory"),
-            Self::Foundry => Some("foundry"),
-            Self::Mastery => Some("mastery"),
-            Self::Relics => Some("relics"),
-            Self::Rivens => Some("rivens"),
-            Self::Market { .. } => Some("market"),
-            Self::MarketAnalysis => Some("market_analysis"),
-            Self::World { .. } => Some("world"),
-            Self::Syndicates => Some("syndicates"),
-            Self::Missions => Some("missions"),
-            Self::RunAnalysis { .. } => Some("run_analysis"),
-            Self::Stats { .. } => Some("stats"),
-            Self::Wiki { .. } => Some("wiki"),
-            Self::Settings { .. } => Some("settings"),
-        }
+    /// The **Nav Entry** this route highlights in the **Sidebar**.
+    pub fn nav_entry(&self) -> Option<NavEntry> {
+        Some(match self {
+            Self::Setup => return None,
+            Self::Dashboard => NavEntry::Dashboard,
+            Self::Inventory => NavEntry::Inventory,
+            Self::Foundry => NavEntry::Foundry,
+            Self::Mastery => NavEntry::Mastery,
+            Self::Relics => NavEntry::Relics,
+            Self::Rivens => NavEntry::Rivens,
+            Self::Market { .. } => NavEntry::Market,
+            Self::MarketAnalysis => NavEntry::MarketAnalysis,
+            Self::World { .. } => NavEntry::World,
+            Self::Syndicates => NavEntry::Syndicates,
+            Self::Missions => NavEntry::Missions,
+            Self::RunAnalysis { .. } => NavEntry::RunAnalysis,
+            Self::Stats { .. } => NavEntry::Stats,
+            Self::Wiki { .. } => NavEntry::Wiki,
+            Self::Settings { .. } => NavEntry::Settings,
+        })
     }
 
-    pub fn from_sidebar_id(id: &str) -> Option<Self> {
-        match id {
-            "dashboard" => Some(Self::Dashboard),
-            "inventory" => Some(Self::Inventory),
-            "foundry" => Some(Self::Foundry),
-            "mastery" => Some(Self::Mastery),
-            "relics" => Some(Self::Relics),
-            "rivens" => Some(Self::Rivens),
-            "market" => Some(Self::Market {
+    /// The route a **Nav Entry** opens.
+    pub fn from_nav_entry(entry: NavEntry) -> Self {
+        match entry {
+            NavEntry::Dashboard => Self::Dashboard,
+            NavEntry::Inventory => Self::Inventory,
+            NavEntry::Foundry => Self::Foundry,
+            NavEntry::Mastery => Self::Mastery,
+            NavEntry::Relics => Self::Relics,
+            NavEntry::Rivens => Self::Rivens,
+            NavEntry::Market => Self::Market {
                 tab: MarketTab::Browse,
-            }),
-            "market_analysis" => Some(Self::MarketAnalysis),
-            "world" => Some(Self::World {
+            },
+            NavEntry::MarketAnalysis => Self::MarketAnalysis,
+            NavEntry::World => Self::World {
                 tab: WorldTab::World,
-            }),
-            "syndicates" => Some(Self::Syndicates),
-            "missions" => Some(Self::Missions),
-            "run_analysis" => Some(Self::RunAnalysis {
+            },
+            NavEntry::Syndicates => Self::Syndicates,
+            NavEntry::Missions => Self::Missions,
+            NavEntry::RunAnalysis => Self::RunAnalysis {
                 tab: RunAnalysisTab::Arbitrations,
                 run_id: None,
                 node_filter: None,
-            }),
-            "stats" => Some(Self::Stats {
+            },
+            NavEntry::Stats => Self::Stats {
                 tab: StatsTab::Tracking,
-            }),
-            "wiki" => Some(Self::Wiki {
+            },
+            NavEntry::Wiki => Self::Wiki {
                 mode: WikiSearchMode::Item,
-            }),
-            "settings" => Some(Self::Settings {
+            },
+            NavEntry::Settings => Self::Settings {
                 category: SettingsCategory::General,
-            }),
-            _ => None,
+            },
         }
     }
 
     /// Parse a CLI `--route` spec such as `world:dailies`, `market:sell`, `settings:appearance`,
-    /// or any top-level sidebar ID (`inventory`, `foundry`, `dashboard`, etc.).
+    /// or any Nav Entry ID (`inventory`, `foundry`, `dashboard`, etc.).
     pub fn parse_cli_route(spec: &str) -> Option<Self> {
         let trimmed = spec.trim().to_ascii_lowercase();
         if let Some((base, sub)) = trimmed.split_once(':') {
@@ -213,7 +213,7 @@ impl Route {
                 tab: WorldTab::Baro,
             }),
             "setup" => Some(Self::Setup),
-            other => Self::from_sidebar_id(other),
+            other => NavEntry::from_id(other).map(Self::from_nav_entry),
         }
     }
 
@@ -227,10 +227,13 @@ impl Route {
             LandingRoutePref::LastActive => cfg
                 .last_active_route
                 .as_deref()
-                .and_then(Self::from_sidebar_id)
-                .unwrap_or(Self::World {
-                    tab: WorldTab::World,
-                }),
+                .and_then(NavEntry::from_id)
+                .map_or(
+                    Self::World {
+                        tab: WorldTab::World,
+                    },
+                    Self::from_nav_entry,
+                ),
             LandingRoutePref::Smart => {
                 if cfg.inventory_source == InventorySource::None {
                     Self::World {
@@ -304,6 +307,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_nav_entry_opens_a_route_that_highlights_it() {
+        for entry in warmon_domain::NavEntry::ALL {
+            assert_eq!(Route::from_nav_entry(entry).nav_entry(), Some(entry));
+        }
+        assert_eq!(Route::Setup.nav_entry(), None);
+    }
+
+    #[test]
     fn smart_landing_and_route_history_work() {
         let mut cfg = AppConfig::default();
         assert_eq!(Route::smart_landing(&cfg), Route::Setup);
@@ -352,5 +363,18 @@ mod tests {
                 tab: WorldTab::Dailies
             })
         );
+    }
+
+    #[test]
+    fn every_nav_entry_id_works_as_a_cli_route() {
+        for entry in NavEntry::ALL {
+            assert_eq!(
+                Route::parse_cli_route(entry.id()),
+                Some(Route::from_nav_entry(entry)),
+                "{}",
+                entry.id()
+            );
+        }
+        assert_eq!(Route::parse_cli_route("not_a_page"), None);
     }
 }

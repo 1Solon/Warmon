@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::sidebar::{NavEntry, SIDEBAR_WIDTH_DEFAULT, SidebarState};
 use crate::{GameDataLocale, InventorySource};
 
 /// All 6 live HUD Overlay Roles (`GLOSSARY.md` & `ADR-0005`).
@@ -450,12 +451,34 @@ pub struct PopoutWindowSpec {
     pub pinned: bool,
 }
 
+/// The pre-flat-**Sidebar** default order. A **Workspace** still holding exactly this list
+/// never customised its order, so it follows the [`NavEntry::ALL`] order instead.
+const PREVIOUS_DEFAULT_SIDEBAR_ORDER: [&str; 15] = [
+    "dashboard",
+    "inventory",
+    "foundry",
+    "mastery",
+    "relics",
+    "rivens",
+    "market",
+    "market_analysis",
+    "world",
+    "syndicates",
+    "missions",
+    "run_analysis",
+    "stats",
+    "wiki",
+    "settings",
+];
+
 /// Named Workspace layout (`Default` + up to 20 user-named workspaces in `workspaces.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkspaceLayout {
     pub name: String,
     pub sidebar_collapsed: bool,
+    /// Last expanded **Sidebar** width in px, kept while collapsed to the **Rail**.
+    pub sidebar_width: u16,
     pub sidebar_order: Vec<String>,
     pub hidden_routes: Vec<String>,
     pub dashboard_widgets: Vec<String>,
@@ -469,23 +492,8 @@ impl Default for WorkspaceLayout {
         Self {
             name: "Default".to_owned(),
             sidebar_collapsed: false,
-            sidebar_order: vec![
-                "dashboard".into(),
-                "inventory".into(),
-                "foundry".into(),
-                "mastery".into(),
-                "relics".into(),
-                "rivens".into(),
-                "market".into(),
-                "market_analysis".into(),
-                "world".into(),
-                "syndicates".into(),
-                "missions".into(),
-                "run_analysis".into(),
-                "stats".into(),
-                "wiki".into(),
-                "settings".into(),
-            ],
+            sidebar_width: SIDEBAR_WIDTH_DEFAULT,
+            sidebar_order: default_sidebar_order(),
             hidden_routes: Vec::new(),
             dashboard_widgets: vec![
                 "planet_cycles".into(),
@@ -531,6 +539,60 @@ impl Default for WorkspaceLayout {
     }
 }
 
+fn default_sidebar_order() -> Vec<String> {
+    listed_nav_entries().map(|e| e.id().to_owned()).collect()
+}
+
+/// **Nav Entries** that appear in the list, in default order (Settings is pinned below it).
+fn listed_nav_entries() -> impl Iterator<Item = NavEntry> {
+    NavEntry::ALL.into_iter().filter(|e| e.is_listed())
+}
+
+impl WorkspaceLayout {
+    /// The saved **Sidebar** state, with the width clamped in case the file was edited by hand.
+    pub fn sidebar_state(&self) -> SidebarState {
+        SidebarState::new(self.sidebar_collapsed, self.sidebar_width)
+    }
+
+    /// Write the **Sidebar** back: its state, plus its order in current form (a never-customised
+    /// previous default order is replaced by the current default).
+    pub fn set_sidebar_state(&mut self, state: SidebarState) {
+        self.sidebar_collapsed = state.collapsed;
+        self.sidebar_width = state.width;
+        if !self.has_customised_order() {
+            self.sidebar_order = default_sidebar_order();
+        }
+    }
+
+    fn has_customised_order(&self) -> bool {
+        !self
+            .sidebar_order
+            .iter()
+            .eq(PREVIOUS_DEFAULT_SIDEBAR_ORDER.iter())
+    }
+
+    /// Visible **Nav Entries** in display order.
+    pub fn nav_entries(&self) -> Vec<NavEntry> {
+        let saved: &[String] = if self.has_customised_order() {
+            &self.sidebar_order
+        } else {
+            &[]
+        };
+        let known_saved = saved
+            .iter()
+            .filter_map(|id| NavEntry::from_id(id))
+            .filter(|e| e.is_listed());
+
+        let mut entries = Vec::with_capacity(NavEntry::ALL.len());
+        for entry in known_saved.chain(listed_nav_entries()) {
+            if !entries.contains(&entry) && !self.hidden_routes.iter().any(|h| h == entry.id()) {
+                entries.push(entry);
+            }
+        }
+        entries
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkspacesConfig {
@@ -555,13 +617,27 @@ impl WorkspacesConfig {
     pub const MAX_NAMED_WORKSPACES: usize = 20;
 
     pub fn active(&self) -> &WorkspaceLayout {
+        match self.active_named_index() {
+            Some(i) => &self.named[i],
+            None => &self.default_workspace,
+        }
+    }
+
+    /// The active **Workspace** for editing, falling back to `Default` like [`Self::active`].
+    pub fn active_mut(&mut self) -> &mut WorkspaceLayout {
+        match self.active_named_index() {
+            Some(i) => &mut self.named[i],
+            None => &mut self.default_workspace,
+        }
+    }
+
+    fn active_named_index(&self) -> Option<usize> {
         if self.active_workspace == "Default" {
-            return &self.default_workspace;
+            return None;
         }
         self.named
             .iter()
-            .find(|w| w.name == self.active_workspace)
-            .unwrap_or(&self.default_workspace)
+            .position(|w| w.name == self.active_workspace)
     }
 
     pub fn upsert_named(&mut self, layout: WorkspaceLayout) -> bool {
@@ -577,5 +653,165 @@ impl WorkspacesConfig {
         }
         self.named.push(layout);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sidebar::SidebarSize;
+
+    fn ids(entries: &[NavEntry]) -> Vec<&'static str> {
+        entries.iter().map(|e| e.id()).collect()
+    }
+
+    #[test]
+    fn default_sidebar_lists_nav_entries_in_flat_order_without_settings() {
+        let layout = WorkspaceLayout::default();
+        assert_eq!(
+            ids(&layout.nav_entries()),
+            vec![
+                "dashboard",
+                "inventory",
+                "foundry",
+                "mastery",
+                "stats",
+                "world",
+                "syndicates",
+                "market",
+                "market_analysis",
+                "relics",
+                "wiki",
+                "rivens",
+                "run_analysis",
+                "missions",
+            ]
+        );
+    }
+
+    fn layout_with_order(order: &[&str]) -> WorkspaceLayout {
+        WorkspaceLayout {
+            sidebar_order: order.iter().map(|&id| id.to_owned()).collect(),
+            ..WorkspaceLayout::default()
+        }
+    }
+
+    #[test]
+    fn customised_order_is_kept_and_missing_entries_are_appended() {
+        let layout = layout_with_order(&["wiki", "market", "settings", "wiki", "bogus"]);
+        let entries = ids(&layout.nav_entries());
+        assert_eq!(&entries[..2], &["wiki", "market"]);
+        assert_eq!(
+            &entries[2..],
+            &[
+                "dashboard",
+                "inventory",
+                "foundry",
+                "mastery",
+                "stats",
+                "world",
+                "syndicates",
+                "market_analysis",
+                "relics",
+                "rivens",
+                "run_analysis",
+                "missions",
+            ]
+        );
+    }
+
+    #[test]
+    fn workspace_saved_with_the_previous_default_order_gets_the_new_default() {
+        let previous_default = layout_with_order(&PREVIOUS_DEFAULT_SIDEBAR_ORDER);
+        assert_eq!(
+            previous_default.nav_entries(),
+            WorkspaceLayout::default().nav_entries()
+        );
+    }
+
+    #[test]
+    fn hidden_nav_entries_are_left_out() {
+        let layout = WorkspaceLayout {
+            hidden_routes: vec!["wiki".into(), "stats".into()],
+            ..WorkspaceLayout::default()
+        };
+        let entries = ids(&layout.nav_entries());
+        assert_eq!(entries.len(), 12);
+        assert!(!entries.contains(&"wiki"));
+        assert!(!entries.contains(&"stats"));
+    }
+
+    #[test]
+    fn workspace_saved_before_resizing_existed_opens_at_the_default_width() {
+        let layout: WorkspaceLayout =
+            serde_json::from_str(r#"{"name":"Farming","sidebar_collapsed":false}"#)
+                .expect("old workspace parses");
+        assert_eq!(layout.sidebar_state().size(), SidebarSize::Expanded(300));
+    }
+
+    #[test]
+    fn hand_edited_out_of_range_width_in_a_workspace_is_clamped() {
+        let too_wide = WorkspaceLayout {
+            sidebar_width: 5000,
+            ..WorkspaceLayout::default()
+        };
+        assert_eq!(too_wide.sidebar_state().size(), SidebarSize::Expanded(400));
+    }
+
+    #[test]
+    fn sidebar_changes_land_on_the_active_named_workspace() {
+        let mut workspaces = WorkspacesConfig::default();
+        assert!(workspaces.upsert_named(WorkspaceLayout {
+            name: "Trading".into(),
+            ..WorkspaceLayout::default()
+        }));
+        workspaces.active_workspace = "Trading".into();
+
+        workspaces.active_mut().sidebar_collapsed = true;
+
+        assert!(workspaces.active().sidebar_collapsed);
+        assert!(!workspaces.default_workspace.sidebar_collapsed);
+    }
+
+    #[test]
+    fn sidebar_changes_fall_back_to_default_when_the_active_workspace_is_missing() {
+        let mut workspaces = WorkspacesConfig {
+            active_workspace: "Deleted".into(),
+            ..WorkspacesConfig::default()
+        };
+        workspaces.active_mut().sidebar_width = 250;
+        assert_eq!(workspaces.default_workspace.sidebar_width, 250);
+    }
+
+    #[test]
+    fn saving_the_sidebar_rewrites_a_previous_default_order_on_disk() {
+        let mut layout = layout_with_order(&PREVIOUS_DEFAULT_SIDEBAR_ORDER);
+        layout.set_sidebar_state(SidebarState::default().toggled());
+        assert_eq!(
+            layout.sidebar_order,
+            WorkspaceLayout::default().sidebar_order
+        );
+        assert!(layout.sidebar_collapsed);
+    }
+
+    #[test]
+    fn saving_the_sidebar_keeps_a_customised_order() {
+        let mut layout = layout_with_order(&["wiki", "market"]);
+        layout.set_sidebar_state(SidebarState::default());
+        assert_eq!(
+            layout.sidebar_order,
+            vec!["wiki".to_owned(), "market".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_hand_edited_width_is_clamped_before_it_can_be_saved_back() {
+        let mut layout = WorkspaceLayout {
+            sidebar_width: 5000,
+            ..WorkspaceLayout::default()
+        };
+        assert_eq!(layout.sidebar_state().width, 400);
+        layout.set_sidebar_state(layout.sidebar_state().toggled());
+        assert_eq!(layout.sidebar_width, 400);
     }
 }

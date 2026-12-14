@@ -15,4 +15,4 @@ nav-stats = Stats
 nav-wiki = Wiki
 nav-settings = Settings
 nav-setup = Setup Wizard
-nav-collapse-sidebar = Collapse Sidebar
+nav-collapse = Collapse

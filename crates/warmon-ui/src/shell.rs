@@ -6,20 +6,23 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+    AnyElement, AppContext, Context, CursorStyle, DragMoveEvent, Entity, FontWeight,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Render,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use warmon_app::{AppCommand, AppEvent, AppHandle, WikiSearchMode, WikiSearchResult};
-use warmon_domain::{AppConfig, InventorySource};
+use warmon_domain::{AppConfig, InventorySource, NavEntry, SidebarSize, SidebarState};
 
 use crate::components::{
     InspectorTarget, format_compact, format_int, game_icon, page_header, page_header_with_icon,
     render_inspector_body, status_pill, ui_icon,
 };
 use crate::i18n::{I18n, MsgKey};
+use crate::nav::{nav_icon, nav_look, predecode_nav_icons};
 use crate::router::{
     MarketTab, Route, RouteHistory, RunAnalysisTab, SettingsCategory, StatsTab, WorldTab,
 };
@@ -36,7 +39,10 @@ pub struct ShellRoot {
     app: Arc<AppHandle>,
     i18n: I18n,
     history: RouteHistory,
-    sidebar_collapsed: bool,
+    /// The **Sidebar** as the shell shows it; the source of truth written to the **Workspace**.
+    sidebar: SidebarState,
+    /// Live pointer x (px) while the **Sidebar** resize grip is being dragged.
+    sidebar_drag_x: Option<f32>,
     command_palette_open: bool,
     notifications_open: bool,
     setup_step: usize,
@@ -74,6 +80,7 @@ impl ShellRoot {
         let initial_route =
             initial_route_override.unwrap_or_else(|| Route::smart_landing(&initial_cfg.config));
         let i18n = I18n::new(initial_cfg.config.ui_locale.clone());
+        predecode_nav_icons(cx);
 
         cx.observe(&store.world, |_, _, cx| cx.notify()).detach();
         cx.observe(&store.catalog, |_, _, cx| cx.notify()).detach();
@@ -245,7 +252,8 @@ impl ShellRoot {
             app,
             i18n,
             history: RouteHistory::new(initial_route),
-            sidebar_collapsed: initial_cfg.workspaces.active().sidebar_collapsed,
+            sidebar: initial_cfg.workspaces.active().sidebar_state(),
+            sidebar_drag_x: None,
             command_palette_open: false,
             notifications_open: false,
             setup_step: 0,
@@ -353,6 +361,38 @@ impl ShellRoot {
         mutate(&mut cfg);
         self.app.dispatch(AppCommand::UpdateConfig(Box::new(cfg)));
         cx.notify();
+    }
+
+    /// Show `state` and write it to the active **Workspace**. Every save carries the whole
+    /// **Sidebar** state from the shell, so a stale config echo can never roll part of it back.
+    fn set_sidebar(&mut self, state: SidebarState, cx: &mut Context<Self>) {
+        self.sidebar = state;
+        let mut workspaces = cx
+            .global::<UiStore>()
+            .config
+            .read(cx)
+            .snapshot()
+            .workspaces
+            .clone();
+        workspaces.active_mut().set_sidebar_state(state);
+        self.app
+            .dispatch(AppCommand::UpdateWorkspaces(Box::new(workspaces)));
+        cx.notify();
+    }
+
+    /// Commit the dragged width: snap to the **Rail** or save the new expanded width.
+    fn finish_sidebar_drag(&mut self, cx: &mut Context<Self>) {
+        if let Some(x) = self.sidebar_drag_x.take() {
+            self.set_sidebar(self.sidebar.dragged_to(x), cx);
+        }
+    }
+
+    /// How the **Sidebar** is shown right now, following a live drag.
+    fn sidebar_size(&self) -> SidebarSize {
+        match self.sidebar_drag_x {
+            Some(x) => self.sidebar.dragged_to(x).size(),
+            None => self.sidebar.size(),
+        }
     }
 
     fn trigger_wiki_search(&mut self, query: String, cx: &mut Context<Self>) {
@@ -901,25 +941,26 @@ impl ShellRoot {
         let store = cx.global::<UiStore>();
         let cfg = store.config.read(cx).snapshot().clone();
         let cat = store.catalog.read(cx).snapshot().clone();
-        let active_id = self.history.current().sidebar_id();
-        let hidden = &cfg.workspaces.active().hidden_routes;
+        let active = self.history.current().nav_entry();
+        let size = self.sidebar_size();
+        let rail = size.is_rail();
 
-        let groups: &[(&str, &[&str])] = &[
-            ("OVERVIEW", &["dashboard", "world"]),
-            (
-                "ARSENAL",
-                &[
-                    "inventory",
-                    "foundry",
-                    "mastery",
-                    "relics",
-                    "rivens",
-                    "syndicates",
-                ],
-            ),
-            ("TRADING", &["market", "market_analysis", "stats"]),
-            ("OPERATIONS", &["missions", "run_analysis", "wiki"]),
-        ];
+        let entry_row = |entry: NavEntry| {
+            let is_active = active == Some(entry);
+            let icon_color = if is_active {
+                theme.palette.primary
+            } else {
+                theme.palette.muted
+            };
+            sidebar_row(
+                theme,
+                rail,
+                SharedString::from(format!("nav-{}", entry.id())),
+                nav_icon(&cat, entry, 24.0, icon_color),
+                self.i18n.t(nav_look(entry).label),
+                is_active,
+            )
+        };
 
         let mut nav_scroll = div()
             .id("sidebar-nav-scroll")
@@ -927,203 +968,88 @@ impl ShellRoot {
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(2.0))
             .py(px(10.0))
             .px(px(8.0));
-
-        for &(group_title, items) in groups {
-            let mut section = div().flex().flex_col().gap(px(2.0));
-            if !self.sidebar_collapsed {
-                section = section.child(
-                    div()
-                        .px(px(10.0))
-                        .pb(px(4.0))
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.palette.muted.with_alpha(0.75))
-                        .child(group_title),
-                );
-            }
-            for &id in items {
-                if hidden.iter().any(|h| h == id) {
-                    continue;
-                }
-                let Some(route) = Route::from_sidebar_id(id) else {
-                    continue;
-                };
-                let is_active = active_id == Some(id);
-                let label = sidebar_label(&self.i18n, id);
-
-                let mut item_el = div()
-                    .id(format!("nav-{id}"))
-                    .cursor_pointer()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.0))
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .rounded(px(7.0))
-                    .bg(if is_active {
-                        theme.palette.primary.with_alpha(0.14)
-                    } else {
-                        theme.bg_deep().to_hsla()
-                    })
-                    .border_l_2()
-                    .border_color(if is_active {
-                        theme.palette.primary.to_hsla()
-                    } else {
-                        theme.bg_deep().to_hsla()
-                    })
-                    .hover(|s| {
-                        if is_active {
-                            s
-                        } else {
-                            s.bg(theme.bg_hover().to_gpui_rgb())
-                        }
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.navigate(route.clone(), cx);
-                    }))
-                    .child(sidebar_icon_el(
-                        &cat,
-                        id,
-                        17.0,
-                        if is_active {
-                            theme.palette.primary
-                        } else {
-                            theme.palette.muted
-                        },
-                    ));
-
-                if !self.sidebar_collapsed {
-                    item_el = item_el.child(
-                        div()
-                            .text_xs()
-                            .font_weight(if is_active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(if is_active {
-                                theme.palette.primary.to_gpui_rgb()
-                            } else {
-                                theme.palette.foreground.to_gpui_rgb()
-                            })
-                            .child(label.to_owned()),
-                    );
-                }
-                section = section.child(item_el);
-            }
-            nav_scroll = nav_scroll.child(section);
-        }
-
-        let settings_active = active_id == Some("settings");
-        let mut settings_btn = div()
-            .id("nav-settings")
-            .cursor_pointer()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.0))
-            .px(px(10.0))
-            .py(px(7.0))
-            .rounded(px(7.0))
-            .bg(if settings_active {
-                theme.palette.primary.with_alpha(0.14)
-            } else {
-                theme.palette.surface.to_hsla()
-            })
-            .hover(|s| s.bg(theme.palette.elevated.to_gpui_rgb()))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.navigate(
-                    Route::Settings {
-                        category: SettingsCategory::General,
-                    },
-                    cx,
-                );
-            }))
-            .child(ui_icon(
-                IconName::Settings,
-                15.0,
-                if settings_active {
-                    theme.palette.primary
-                } else {
-                    theme.palette.muted
+        for entry in cfg.workspaces.active().nav_entries() {
+            let route = Route::from_nav_entry(entry);
+            nav_scroll = nav_scroll.child(entry_row(entry).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.navigate(route.clone(), cx);
                 },
-            ));
-        if !self.sidebar_collapsed {
-            settings_btn = settings_btn.child(
-                div()
-                    .text_xs()
-                    .font_weight(if settings_active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(if settings_active {
-                        theme.palette.primary.to_gpui_rgb()
-                    } else {
-                        theme.palette.foreground.to_gpui_rgb()
-                    })
-                    .child(self.i18n.t(MsgKey::NavSettings).to_owned()),
-            );
+            )));
         }
 
-        let mut collapse_btn = div()
-            .id("nav-collapse")
-            .cursor_pointer()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.0))
-            .px(px(10.0))
-            .py(px(6.0))
-            .rounded(px(7.0))
-            .hover(|s| s.bg(theme.palette.elevated.to_gpui_rgb()))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.sidebar_collapsed = !this.sidebar_collapsed;
-                cx.notify();
-            }))
-            .child(ui_icon(
-                if self.sidebar_collapsed {
+        let settings_btn = entry_row(NavEntry::Settings).on_click(cx.listener(|this, _, _, cx| {
+            this.navigate(Route::from_nav_entry(NavEntry::Settings), cx);
+        }));
+
+        let collapse_btn = sidebar_row(
+            theme,
+            rail,
+            SharedString::from("nav-collapse"),
+            ui_icon(
+                if rail {
                     IconName::PanelLeftOpen
                 } else {
                     IconName::PanelLeftClose
                 },
-                15.0,
+                24.0,
                 theme.palette.muted,
-            ));
-        if !self.sidebar_collapsed {
-            collapse_btn = collapse_btn.child(
-                div()
-                    .text_xs()
-                    .text_color(theme.palette.muted.to_gpui_rgb())
-                    .child("Collapse"),
-            );
-        }
+            ),
+            self.i18n.t(MsgKey::NavCollapse),
+            false,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.set_sidebar(this.sidebar.toggled(), cx);
+        }));
 
         let footer = div()
             .flex()
             .flex_col()
-            .gap(px(4.0))
+            .gap(px(2.0))
             .p(px(8.0))
             .border_t_1()
             .border_color(theme.palette.border.to_gpui_rgb())
             .child(settings_btn)
             .child(collapse_btn);
 
+        // The grip overlays the panel's right edge, so the **Rail** stays exactly 64px.
+        let dragging = self.sidebar_drag_x.is_some();
+        let grip = div()
+            .id("sidebar-grip")
+            .absolute()
+            .top_0()
+            .right_0()
+            .w(px(5.0))
+            .h_full()
+            .cursor(CursorStyle::ResizeLeftRight)
+            .border_r_1()
+            .border_color(theme.hairline_border())
+            .when(dragging, |d| d.bg(theme.palette.primary.to_gpui_rgb()))
+            .hover(|s| s.bg(theme.palette.primary.to_gpui_rgb()))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                    if e.click_count == 2 {
+                        this.sidebar_drag_x = None;
+                        this.set_sidebar(SidebarState::default(), cx);
+                    }
+                }),
+            )
+            .on_drag(SidebarResize, |_, _, _, cx| cx.new(|_| SidebarResizeGhost));
+
         div()
+            .relative()
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .w(px(if self.sidebar_collapsed { 64.0 } else { 208.0 }))
+            .w(px(size.width_px()))
             .h_full()
             .bg(theme.bg_deep().to_gpui_rgb())
-            .border_r_1()
-            .border_color(theme.hairline_border())
             .child(nav_scroll)
             .child(footer)
+            .child(grip)
             .into_any_element()
     }
 
@@ -1347,7 +1273,7 @@ impl ShellRoot {
                     .flex_col()
                     .gap(px(14.0))
                     .child(page_header_with_icon(
-                        sidebar_icon_el(&catalog_state, "world", 22.0, theme.palette.primary),
+                        nav_icon(&catalog_state, NavEntry::World, 22.0, theme.palette.primary),
                         "World State & Timers",
                         "Live planetary cycles, Void Fissures, Arbitration schedule, Dailies, and Baro Ki'Teer",
                         Some(refresh_btn),
@@ -1508,7 +1434,7 @@ impl ShellRoot {
                     .flex_col()
                     .gap(px(14.0))
                     .child(page_header_with_icon(
-                        sidebar_icon_el(&catalog_state, "inventory", 22.0, theme.palette.primary),
+                        nav_icon(&catalog_state, NavEntry::Inventory, 22.0, theme.palette.primary),
                         "Inventory",
                         "Browse synced holdings, Safe-to-Sell quantities, Ducat values, and crafting usage",
                         None,
@@ -1628,7 +1554,7 @@ impl ShellRoot {
                     .flex_col()
                     .gap(px(14.0))
                     .child(page_header_with_icon(
-                        sidebar_icon_el(&catalog_state, "market", 22.0, theme.palette.primary),
+                        nav_icon(&catalog_state, NavEntry::Market, 22.0, theme.palette.primary),
                         "Warframe.Market",
                         "Browse tradables, manage inventory-backed orders, and monitor market alerts",
                         None,
@@ -1674,7 +1600,7 @@ impl ShellRoot {
                     .flex_col()
                     .gap(px(14.0))
                     .child(page_header_with_icon(
-                        sidebar_icon_el(&catalog_state, "stats", 22.0, theme.palette.primary),
+                        nav_icon(&catalog_state, NavEntry::Stats, 22.0, theme.palette.primary),
                         "Stats & Wealth History",
                         "Gap-honest daily wealth tracking, anti-double-count trades, and active loadout showcase",
                         None,
@@ -1723,7 +1649,7 @@ impl ShellRoot {
                     .flex_col()
                     .gap(px(14.0))
                     .child(page_header_with_icon(
-                        sidebar_icon_el(&catalog_state, "run_analysis", 22.0, theme.palette.primary),
+                        nav_icon(&catalog_state, NavEntry::RunAnalysis, 22.0, theme.palette.primary),
                         "Run Analysis",
                         "Host-only Arbitration Vitus Luck analytics and Profit-Taker 4-phase splits",
                         None,
@@ -1746,31 +1672,30 @@ impl ShellRoot {
         let cat = cx.global::<UiStore>().catalog.read(cx).snapshot().clone();
         let q = self.palette_query.trim().to_ascii_lowercase();
         let all_routes = [
-            ("dashboard", "Command Center / Dashboard"),
-            ("world", "World State & Timers"),
-            ("inventory", "Inventory"),
-            ("foundry", "Foundry"),
-            ("mastery", "Mastery"),
-            ("relics", "Relic Planner & Ducatonator"),
-            ("rivens", "Rivens"),
-            ("syndicates", "Syndicates"),
-            ("market", "Warframe.Market"),
-            ("market_analysis", "Market Analysis"),
-            ("stats", "Stats & Wealth"),
-            ("missions", "Missions"),
-            ("run_analysis", "Run Analysis"),
-            ("wiki", "Offline Wiki"),
-            ("settings", "Settings"),
+            (NavEntry::Dashboard, "Command Center / Dashboard"),
+            (NavEntry::World, "World State & Timers"),
+            (NavEntry::Inventory, "Inventory"),
+            (NavEntry::Foundry, "Foundry"),
+            (NavEntry::Mastery, "Mastery"),
+            (NavEntry::Relics, "Relic Planner & Ducatonator"),
+            (NavEntry::Rivens, "Rivens"),
+            (NavEntry::Syndicates, "Syndicates"),
+            (NavEntry::Market, "Warframe.Market"),
+            (NavEntry::MarketAnalysis, "Market Analysis"),
+            (NavEntry::Stats, "Stats & Wealth"),
+            (NavEntry::Missions, "Missions"),
+            (NavEntry::RunAnalysis, "Run Analysis"),
+            (NavEntry::Wiki, "Offline Wiki"),
+            (NavEntry::Settings, "Settings"),
         ];
 
         let mut list = div().flex().flex_col().gap(px(4.0));
-        for (id, name) in all_routes {
+        for (entry, name) in all_routes {
+            let id = entry.id();
             if !q.is_empty() && !name.to_ascii_lowercase().contains(&q) && !id.contains(&q) {
                 continue;
             }
-            let Some(route) = Route::from_sidebar_id(id) else {
-                continue;
-            };
+            let route = Route::from_nav_entry(entry);
             list = list.child(
                 div()
                     .id(format!("pal-route-{id}"))
@@ -1786,7 +1711,7 @@ impl ShellRoot {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.navigate(route.clone(), cx);
                     }))
-                    .child(sidebar_icon_el(&cat, id, 16.0, theme.palette.primary))
+                    .child(nav_icon(&cat, entry, 16.0, theme.palette.primary))
                     .child(div().text_xs().font_weight(FontWeight::MEDIUM).child(name)),
             );
         }
@@ -1850,7 +1775,12 @@ impl ShellRoot {
 }
 
 impl Render for ShellRoot {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // `on_drop` only fires when the release lands over the body; a release anywhere else
+        // (past the window edge, over the titlebar) still ends GPUI's drag, so commit it here.
+        if self.sidebar_drag_x.is_some() && !cx.has_active_drag() {
+            cx.defer_in(window, |this, _, cx| this.finish_sidebar_drag(cx));
+        }
         let theme = cx.global::<WarMonTheme>().clone();
         let is_setup = matches!(self.history.current(), Route::Setup);
 
@@ -1860,12 +1790,24 @@ impl Render for ShellRoot {
         }
 
         let mut body = div()
+            .id("shell-body")
             .flex()
             .flex_row()
             .flex_1()
             .min_h(px(0.0))
             .w_full()
-            .overflow_hidden();
+            .overflow_hidden()
+            .on_drag_move(
+                cx.listener(|this, e: &DragMoveEvent<SidebarResize>, _, cx| {
+                    // Centre of the 5px grip under the pointer, so the edge doesn't jump on grab.
+                    let x = f32::from(e.event.position.x - e.bounds.left()) - 2.5;
+                    this.sidebar_drag_x = Some(x);
+                    cx.notify();
+                }),
+            )
+            .on_drop(cx.listener(|this, _: &SidebarResize, _, cx| {
+                this.finish_sidebar_drag(cx);
+            }));
 
         if !is_setup {
             body = body.child(self.render_sidebar(&theme, cx));
@@ -2132,73 +2074,75 @@ impl Render for ShellRoot {
     }
 }
 
-fn sidebar_icon_el(
-    catalog: &warmon_app::CatalogState,
-    id: &str,
-    size_px: f32,
-    fallback_color: crate::theme::HexColor,
-) -> AnyElement {
-    let game_key = match id {
-        "inventory" => Some("nav_inventory"),
-        "foundry" => Some("nav_foundry"),
-        "mastery" => Some("nav_mastery"),
-        "relics" => Some("nav_relics"),
-        "rivens" => Some("nav_rivens"),
-        "market" => Some("nav_market"),
-        "market_analysis" => Some("nav_market_analysis"),
-        "world" => Some("nav_world"),
-        "syndicates" => Some("nav_syndicates"),
-        "missions" => Some("nav_missions"),
-        "run_analysis" => Some("nav_run_analysis"),
-        "stats" => Some("nav_stats"),
-        _ => None,
-    };
-    if let Some(k) = game_key {
-        return game_icon(catalog, k, sidebar_icon(id), size_px, fallback_color);
-    }
-    ui_icon(sidebar_icon(id), size_px, fallback_color)
-}
+/// Drag payload for the **Sidebar** resize grip.
+struct SidebarResize;
 
-fn sidebar_icon(id: &str) -> IconName {
-    match id {
-        "dashboard" => IconName::LayoutDashboard,
-        "inventory" => IconName::Package,
-        "foundry" => IconName::Hammer,
-        "mastery" => IconName::Award,
-        "relics" => IconName::Sparkles,
-        "rivens" => IconName::Gem,
-        "market" => IconName::Store,
-        "market_analysis" => IconName::TrendingUp,
-        "world" => IconName::Globe,
-        "syndicates" => IconName::Shield,
-        "missions" => IconName::Crosshair,
-        "run_analysis" => IconName::Activity,
-        "stats" => IconName::ChartColumn,
-        "wiki" => IconName::BookOpen,
-        "settings" => IconName::Settings,
-        _ => IconName::Layers,
+/// Invisible drag preview; the **Sidebar** itself follows the pointer.
+struct SidebarResizeGhost;
+
+impl Render for SidebarResizeGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
     }
 }
 
-fn sidebar_label<'a>(i18n: &'a I18n, id: &str) -> &'a str {
-    match id {
-        "dashboard" => i18n.t(MsgKey::NavDashboard),
-        "inventory" => i18n.t(MsgKey::NavInventory),
-        "foundry" => i18n.t(MsgKey::NavFoundry),
-        "mastery" => i18n.t(MsgKey::NavMastery),
-        "relics" => i18n.t(MsgKey::NavRelics),
-        "rivens" => i18n.t(MsgKey::NavRivens),
-        "market" => i18n.t(MsgKey::NavMarket),
-        "market_analysis" => i18n.t(MsgKey::NavMarketAnalysis),
-        "world" => i18n.t(MsgKey::NavWorld),
-        "syndicates" => i18n.t(MsgKey::NavSyndicates),
-        "missions" => i18n.t(MsgKey::NavMissions),
-        "run_analysis" => i18n.t(MsgKey::NavRunAnalysis),
-        "stats" => i18n.t(MsgKey::NavStats),
-        "wiki" => i18n.t(MsgKey::NavWiki),
-        "settings" => i18n.t(MsgKey::NavSettings),
-        _ => "View",
+/// One **Sidebar** row (a **Nav Entry** or the collapse control), styled like WFHelper:
+/// accent fill plus an inset left bar when active. On the **Rail** it shows only the icon.
+fn sidebar_row(
+    theme: &WarMonTheme,
+    rail: bool,
+    element_id: SharedString,
+    icon: AnyElement,
+    label: &str,
+    is_active: bool,
+) -> gpui::Stateful<gpui::Div> {
+    let accent = theme.palette.primary;
+    let mut row = div()
+        .id(element_id)
+        .relative()
+        .cursor_pointer()
+        .flex()
+        .flex_row()
+        .items_center()
+        .py(px(10.0))
+        .rounded(px(7.0))
+        .when(rail, Styled::justify_center)
+        .when(!rail, |d| d.gap(px(12.0)).px(px(14.0)))
+        .when(is_active, |d| d.bg(accent.with_alpha(0.15)))
+        .when(!is_active, |d| {
+            d.hover(|s| s.bg(theme.bg_hover().to_gpui_rgb()))
+        })
+        .child(icon);
+    if is_active {
+        row = row.child(
+            div()
+                .absolute()
+                .left_0()
+                .top(px(6.0))
+                .bottom(px(6.0))
+                .w(px(4.0))
+                .rounded_r(px(3.0))
+                .bg(accent.to_gpui_rgb()),
+        );
     }
+    if !rail {
+        row = row.child(
+            div()
+                .text_base()
+                .font_weight(if is_active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if is_active {
+                    accent.to_gpui_rgb()
+                } else {
+                    theme.palette.foreground.to_gpui_rgb()
+                })
+                .child(label.to_owned()),
+        );
+    }
+    row
 }
 
 /// Only subscribe to the 1-second `ClockSlice` on views that display live second countdowns
