@@ -16,7 +16,9 @@ use crate::theme::HexColor;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavIcon {
     /// WFHelper art compiled into the app (`assets/nav`, see its `NOTICE.md`).
-    Bundled(&'static str),
+    Bundled {
+        asset_path: &'static str,
+    },
     /// A cached official game icon, with a Lucide glyph until it is on disk.
     Game {
         key: &'static str,
@@ -37,11 +39,36 @@ pub fn nav_look(entry: NavEntry) -> NavLook {
             MsgKey::NavDashboard,
             NavIcon::Lucide(IconName::LayoutDashboard),
         ),
-        NavEntry::Inventory => (MsgKey::NavInventory, NavIcon::Bundled("nav/inventory.png")),
-        NavEntry::Foundry => (MsgKey::NavFoundry, NavIcon::Bundled("nav/foundry.png")),
-        NavEntry::Mastery => (MsgKey::NavMastery, NavIcon::Bundled("nav/mastery.png")),
-        NavEntry::Stats => (MsgKey::NavStats, NavIcon::Bundled("nav/stats.png")),
-        NavEntry::World => (MsgKey::NavWorld, NavIcon::Bundled("nav/world.png")),
+        NavEntry::Inventory => (
+            MsgKey::NavInventory,
+            NavIcon::Bundled {
+                asset_path: "nav/inventory.png",
+            },
+        ),
+        NavEntry::Foundry => (
+            MsgKey::NavFoundry,
+            NavIcon::Bundled {
+                asset_path: "nav/foundry.png",
+            },
+        ),
+        NavEntry::Mastery => (
+            MsgKey::NavMastery,
+            NavIcon::Bundled {
+                asset_path: "nav/mastery.png",
+            },
+        ),
+        NavEntry::Stats => (
+            MsgKey::NavStats,
+            NavIcon::Bundled {
+                asset_path: "nav/stats.png",
+            },
+        ),
+        NavEntry::World => (
+            MsgKey::NavWorld,
+            NavIcon::Bundled {
+                asset_path: "nav/world.png",
+            },
+        ),
         NavEntry::Syndicates => (
             MsgKey::NavSyndicates,
             NavIcon::Game {
@@ -49,17 +76,36 @@ pub fn nav_look(entry: NavEntry) -> NavLook {
                 fallback: IconName::Shield,
             },
         ),
-        NavEntry::Market => (MsgKey::NavMarket, NavIcon::Bundled("nav/market.png")),
+        NavEntry::Market => (
+            MsgKey::NavMarket,
+            NavIcon::Bundled {
+                asset_path: "nav/market.png",
+            },
+        ),
         NavEntry::MarketAnalysis => (
             MsgKey::NavMarketAnalysis,
-            NavIcon::Bundled("nav/market_analysis.png"),
+            NavIcon::Bundled {
+                asset_path: "nav/market_analysis.png",
+            },
         ),
-        NavEntry::Relics => (MsgKey::NavRelics, NavIcon::Bundled("nav/relics.png")),
+        NavEntry::Relics => (
+            MsgKey::NavRelics,
+            NavIcon::Bundled {
+                asset_path: "nav/relics.png",
+            },
+        ),
         NavEntry::Wiki => (MsgKey::NavWiki, NavIcon::Lucide(IconName::BookOpen)),
-        NavEntry::Rivens => (MsgKey::NavRivens, NavIcon::Bundled("nav/rivens.png")),
+        NavEntry::Rivens => (
+            MsgKey::NavRivens,
+            NavIcon::Bundled {
+                asset_path: "nav/rivens.png",
+            },
+        ),
         NavEntry::RunAnalysis => (
             MsgKey::NavRunAnalysis,
-            NavIcon::Bundled("nav/run_analysis.png"),
+            NavIcon::Bundled {
+                asset_path: "nav/run_analysis.png",
+            },
         ),
         NavEntry::Missions => (
             MsgKey::NavMissions,
@@ -68,7 +114,12 @@ pub fn nav_look(entry: NavEntry) -> NavLook {
                 fallback: IconName::Crosshair,
             },
         ),
-        NavEntry::Settings => (MsgKey::NavSettings, NavIcon::Bundled("nav/settings.png")),
+        NavEntry::Settings => (
+            MsgKey::NavSettings,
+            NavIcon::Bundled {
+                asset_path: "nav/settings.png",
+            },
+        ),
     };
     NavLook { label, icon }
 }
@@ -82,7 +133,7 @@ pub fn nav_icon(
     color: HexColor,
 ) -> AnyElement {
     match nav_look(entry).icon {
-        NavIcon::Bundled(path) => img(path)
+        NavIcon::Bundled { asset_path: path } => img(path)
             .flex_shrink_0()
             .size(px(size_px))
             .object_fit(gpui::ObjectFit::Contain)
@@ -96,7 +147,7 @@ pub fn nav_icon(
 /// frame instead of a blank square.
 pub fn predecode_nav_icons(cx: &mut gpui::App) {
     for entry in NavEntry::ALL {
-        if let NavIcon::Bundled(path) = nav_look(entry).icon {
+        if let NavIcon::Bundled { asset_path: path } = nav_look(entry).icon {
             let _ = cx.fetch_asset::<ImgResourceLoader>(&Resource::Embedded(path.into()));
         }
     }
@@ -113,7 +164,7 @@ mod tests {
     fn every_bundled_nav_icon_loads_from_the_app_assets() {
         let mut bundled = 0;
         for entry in NavEntry::ALL {
-            if let NavIcon::Bundled(path) = nav_look(entry).icon {
+            if let NavIcon::Bundled { asset_path: path } = nav_look(entry).icon {
                 let bytes = WarMonAssets.load(path).expect("load").expect("present");
                 assert!(bytes.len() > 100, "{entry:?} icon is empty");
                 bundled += 1;
@@ -131,7 +182,7 @@ mod tests {
             NavEntry::Wiki,
         ] {
             assert!(
-                !matches!(nav_look(entry).icon, NavIcon::Bundled(_)),
+                !matches!(nav_look(entry).icon, NavIcon::Bundled { .. }),
                 "{entry:?} should keep WarMon's icon"
             );
         }
@@ -143,7 +194,7 @@ mod tests {
     #[test]
     fn bundled_nav_icons_are_prescaled_with_a_transparent_margin() {
         for entry in NavEntry::ALL {
-            let NavIcon::Bundled(path) = nav_look(entry).icon else {
+            let NavIcon::Bundled { asset_path: path } = nav_look(entry).icon else {
                 continue;
             };
             let bytes = WarMonAssets.load(path).expect("load").expect("present");

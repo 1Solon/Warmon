@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use gpui::{AssetSource, Result, SharedString};
 
 /// `("nav/<file>", bytes)`, written once per file.
-macro_rules! nav_icon {
+macro_rules! nav_asset {
     ($file:literal) => {
         (
             concat!("nav/", $file),
@@ -16,17 +16,17 @@ macro_rules! nav_icon {
 }
 
 const NAV_ICONS: &[(&str, &[u8])] = &[
-    nav_icon!("inventory.png"),
-    nav_icon!("foundry.png"),
-    nav_icon!("mastery.png"),
-    nav_icon!("stats.png"),
-    nav_icon!("world.png"),
-    nav_icon!("market.png"),
-    nav_icon!("market_analysis.png"),
-    nav_icon!("relics.png"),
-    nav_icon!("rivens.png"),
-    nav_icon!("run_analysis.png"),
-    nav_icon!("settings.png"),
+    nav_asset!("inventory.png"),
+    nav_asset!("foundry.png"),
+    nav_asset!("mastery.png"),
+    nav_asset!("stats.png"),
+    nav_asset!("world.png"),
+    nav_asset!("market.png"),
+    nav_asset!("market_analysis.png"),
+    nav_asset!("relics.png"),
+    nav_asset!("rivens.png"),
+    nav_asset!("run_analysis.png"),
+    nav_asset!("settings.png"),
 ];
 
 /// WarMon's asset source: bundled nav icons first, then `gpui_kit`'s icons.
