@@ -4,6 +4,7 @@ mod assets;
 mod canary;
 mod check;
 mod dev;
+mod screenshot;
 mod seed;
 
 use std::path::PathBuf;
@@ -47,6 +48,21 @@ enum XtaskCommand {
     TestOcr,
     /// Probe live read-only upstream endpoints for schema drift (non-blocking canary).
     CheckUpstreamSchemas,
+    /// Capture a PNG screenshot of the live WarMon window (Windows PrintWindow / D3D11).
+    Screenshot {
+        /// Destination PNG path (defaults to `.cache/screenshots/warmon.png`).
+        #[arg(long, default_value = ".cache/screenshots/warmon.png")]
+        out: PathBuf,
+        /// Route to open when combined with `--launch` (e.g. `inventory`, `foundry`).
+        #[arg(long, value_name = "ROUTE")]
+        route: Option<String>,
+        /// Build and temporarily launch WarMon before capturing, then exit it automatically.
+        #[arg(long)]
+        launch: bool,
+        /// Milliseconds to wait after `--launch` before capturing.
+        #[arg(long, default_value_t = 2500)]
+        wait_ms: u64,
+    },
     /// Watch `crates/` and automatically rebuild + relaunch WarMon on file changes (`cargo dev`).
     Dev {
         /// Optional initial route to open on every relaunch (e.g. `world:dailies`, `inventory`).
@@ -100,6 +116,20 @@ fn main() -> Result<()> {
         }
         XtaskCommand::TestOcr => assets::run_test_ocr(&root),
         XtaskCommand::CheckUpstreamSchemas => canary::check_upstream_schemas(),
+        XtaskCommand::Screenshot {
+            out,
+            route,
+            launch,
+            wait_ms,
+        } => screenshot::run_screenshot(
+            &root,
+            &screenshot::ScreenshotOptions {
+                out,
+                route,
+                launch,
+                wait_ms,
+            },
+        ),
         XtaskCommand::Dev {
             route,
             data_dir,

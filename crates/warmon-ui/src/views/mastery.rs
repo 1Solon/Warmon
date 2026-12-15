@@ -4,11 +4,12 @@
 //! with 64×64 artwork, Mastered ribbon, Helminth badge, and bottom XP bar per card.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement,
-    StatefulInteractiveElement, Styled, StyledImage, div, img, px,
+    StatefulInteractiveElement, Styled, StyledImage, div, img, px, uniform_list,
 };
 use gpui_kit::assets::IconName;
 use warmon_app::{CatalogState, InventoryState};
@@ -18,6 +19,7 @@ use crate::components::{
     InspectorTarget, category_accent, compute_mastery_summary, empty_state,
     equipment_rank_from_affinity, format_compact, format_int, game_icon, is_6k_mastery_item,
     item_artwork, progress_bar, section_panel, status_pill, table_row_shell, ui_icon,
+    virtual_scroll_viewport,
 };
 use crate::i18n::{I18n, MsgKey};
 use crate::image_cache::WarMonImageCache;
@@ -37,9 +39,10 @@ const MASTERY_CATEGORIES: [Option<&str>; 6] = [
 #[allow(clippy::too_many_arguments)]
 pub fn render_mastery_view(
     inv: &Arc<InventoryState>,
-    catalog: &CatalogState,
+    catalog: &Arc<CatalogState>,
     view_state: &mut MasteryViewState,
     search_slot: AnyElement,
+    content_width_px: f32,
     theme: &WarMonTheme,
     i18n: &I18n,
     cx: &mut Context<ShellRoot>,
@@ -499,36 +502,34 @@ pub fn render_mastery_view(
 
     // Filter pre-sorted cached entries (zero catalog scan, zero sorting on scroll/hover!)
     let q = view_state.search_query.trim().to_ascii_lowercase();
-    let entries: Vec<_> = view_state
+    let filtered_indices: Vec<usize> = view_state
         .cache
         .entries
         .iter()
-        .filter(|(_, name, cat, _, mastered, _)| {
+        .enumerate()
+        .filter_map(|(i, (_, name, cat, _, mastered, _))| {
             if view_state.unmastered_only && *mastered {
-                return false;
+                return None;
             }
             if let Some(cf) = view_state.category_filter
                 && !cat.eq_ignore_ascii_case(cf)
             {
-                return false;
+                return None;
             }
             if view_state.active_tab == 4 && !name.to_ascii_lowercase().contains("incarnon") {
-                return false;
+                return None;
             }
             if !q.is_empty()
                 && !name.to_ascii_lowercase().contains(&q)
                 && !cat.to_ascii_lowercase().contains(&q)
             {
-                return false;
+                return None;
             }
-            true
+            Some(i)
         })
         .collect();
 
-    let mut missing_icons = Vec::new();
-    let limit = view_state.visible_limit;
-
-    let content_el: AnyElement = if entries.is_empty() {
+    let content_el: AnyElement = if filtered_indices.is_empty() {
         section_panel(
             theme,
             IconName::Award,
@@ -543,368 +544,408 @@ pub fn render_mastery_view(
         ))
         .into_any_element()
     } else if grid_mode {
-        // WFHelper Mastery Collection Card Grid!
-        let mut grid = div().flex().flex_row().flex_wrap().gap(px(10.0));
-        for (idx, (path, name, cat, xp, mastered, subsumed)) in
-            entries.iter().take(limit).enumerate()
-        {
-            let path_str = path.as_str();
-            if catalog.local_icon_for(path_str).is_none() {
-                missing_icons.push(path_str.to_owned());
-            }
-            let max_xp = if cat == "Warframe" || cat == "Companion" {
-                900_000.0_f32
-            } else {
-                450_000.0_f32
-            };
-            let xp_frac = if *mastered {
-                1.0
-            } else {
-                (*xp as f32 / max_xp).clamp(0.0, 1.0)
-            };
-            let accent = category_accent(cat, theme);
-            let inspect_path = path.clone();
-            let inspect_item = catalog.lookup_item(path_str).cloned();
+        let cols = ((content_width_px / 184.0).floor() as u16)
+            .clamp(2, 8)
+            .min(filtered_indices.len().max(1) as u16);
+        let cols_usize = usize::from(cols.max(1));
+        let row_count = filtered_indices.len().div_ceil(cols_usize);
+        let filtered_indices = Arc::new(filtered_indices);
+        let catalog = Arc::clone(catalog);
+        let sb_theme = theme.clone();
+        let theme = theme.clone();
+        let scroll_handle = view_state.scroll_handle.clone();
 
-            let art_hero: AnyElement = if let Some(local_path) = catalog.local_icon_for(path_str) {
-                img(local_path.clone())
-                    .size(px(64.0))
-                    .object_fit(ObjectFit::Contain)
-                    .into_any_element()
-            } else {
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(44.0))
-                    .rounded(px(8.0))
-                    .bg(accent.with_alpha(0.14))
-                    .border_1()
-                    .border_color(accent.with_alpha(0.35))
-                    .text_sm()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(accent.to_gpui_rgb())
-                    .child(WarMonImageCache::fallback_glyph(cat))
-                    .into_any_element()
-            };
+        let list = uniform_list(
+            "mastery-virtual-grid",
+            row_count,
+            cx.processor(move |this, range: Range<usize>, _window, cx| {
+                let mut batch_icons = Vec::new();
+                let mut rendered_rows = Vec::with_capacity(range.len());
 
-            grid = grid.child(
-                div()
-                    .id(format!("mastery-card-{idx}"))
-                    .cursor_pointer()
-                    .flex()
-                    .flex_col()
-                    .justify_between()
-                    .w(px(170.0))
-                    .min_h(px(184.0))
-                    .rounded(px(10.0))
-                    .bg(theme.palette.surface.to_gpui_rgb())
-                    .border_1()
-                    .border_color(if *mastered {
-                        theme.semantic.badge_mastered.with_alpha(0.38)
-                    } else {
-                        theme.hairline_border()
-                    })
-                    .hover(|s| {
-                        s.bg(theme.palette.elevated.to_gpui_rgb())
-                            .border_color(theme.strong_border())
-                    })
-                    .overflow_hidden()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_inspector(
-                            InspectorTarget::ItemDetail {
-                                internal_path: inspect_path.clone(),
-                                item: inspect_item.clone(),
-                            },
-                            cx,
-                        );
-                    }))
-                    // Artwork showcase well with Mastered / Subsumed corner badges
-                    .child(
-                        div()
-                            .relative()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .h(px(92.0))
-                            .w_full()
-                            .bg(theme.bg_deep().to_gpui_rgb())
-                            .border_b_1()
-                            .border_color(theme.hairline_border())
-                            .child(art_hero)
-                            .child(
-                                div()
-                                    .absolute()
-                                    .top(px(6.0))
-                                    .left(px(6.0))
-                                    .right(px(6.0))
-                                    .flex()
-                                    .flex_row()
-                                    .justify_between()
-                                    .items_center()
-                                    .child(if *subsumed {
-                                        div()
-                                            .px(px(5.0))
-                                            .py(px(1.0))
-                                            .rounded(px(4.0))
-                                            .bg(theme.palette.warning.with_alpha(0.20))
-                                            .text_xs()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(theme.palette.warning.to_gpui_rgb())
-                                            .child("H")
-                                            .into_any_element()
-                                    } else {
-                                        div().into_any_element()
-                                    })
-                                    .child(if *mastered {
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .size(px(20.0))
-                                            .rounded(px(999.0))
-                                            .bg(theme.semantic.badge_mastered.with_alpha(0.22))
-                                            .border_1()
-                                            .border_color(
-                                                theme.semantic.badge_mastered.with_alpha(0.55),
-                                            )
-                                            .child(ui_icon(
-                                                IconName::CircleCheck,
-                                                12.0,
-                                                theme.semantic.badge_mastered,
-                                            ))
-                                            .into_any_element()
-                                    } else {
-                                        div().into_any_element()
-                                    }),
-                            ),
-                    )
-                    // Title + category/XP meta
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .p(px(9.0))
-                            .flex_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.palette.foreground.to_gpui_rgb())
-                                    .child(name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .justify_between()
-                                    .items_center()
-                                    .text_xs()
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(accent.to_gpui_rgb())
-                                            .child(cat.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(theme.palette.muted.to_gpui_rgb())
-                                            .child(if *mastered {
-                                                "Rank 30".to_owned()
-                                            } else {
-                                                let eq_rank = equipment_rank_from_affinity(
-                                                    *xp,
-                                                    is_6k_mastery_item(path_str, cat),
-                                                );
-                                                format!("Rank {eq_rank}/30")
-                                            }),
-                                    ),
-                            ),
-                    )
-                    // Bottom-edge XP bar
-                    .child(progress_bar(
-                        xp_frac,
-                        if *mastered {
-                            theme.semantic.badge_mastered
+                for row_idx in range {
+                    let start = row_idx * cols_usize;
+                    let end = (start + cols_usize).min(filtered_indices.len());
+                    if start >= end {
+                        continue;
+                    }
+                    let mut grid_row = div().w_full().grid().grid_cols(cols).gap(px(10.0));
+                    for (col_offset, &entry_idx) in filtered_indices[start..end].iter().enumerate()
+                    {
+                        let Some((path, name, cat, xp, mastered, subsumed)) =
+                            this.view_states.mastery.cache.entries.get(entry_idx)
+                        else {
+                            continue;
+                        };
+                        let idx = start + col_offset;
+                        let path_str = path.as_str();
+                        if catalog.local_icon_for(path_str).is_none() {
+                            batch_icons.push(path_str.to_owned());
+                        }
+                        let max_xp = if cat == "Warframe" || cat == "Companion" {
+                            900_000.0_f32
                         } else {
-                            theme.palette.primary
-                        },
-                        theme.bg_deep(),
-                        4.0,
-                    )),
-            );
-        }
+                            450_000.0_f32
+                        };
+                        let xp_frac = if *mastered {
+                            1.0
+                        } else {
+                            (*xp as f32 / max_xp).clamp(0.0, 1.0)
+                        };
+                        let accent = category_accent(cat, &theme);
+                        let inspect_path = path.clone();
+                        let inspect_item = catalog.lookup_item(path_str).cloned();
 
-        let mut wrap = div().flex().flex_col().gap(px(10.0)).child(grid);
-        if entries.len() > limit {
-            let rem = entries.len() - limit;
-            wrap = wrap.child(
-                div().flex().justify_center().pt(px(4.0)).child(
-                    div()
-                        .id("mastery-show-more-grid")
-                        .cursor_pointer()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .px(px(16.0))
-                        .py(px(7.0))
-                        .rounded(px(8.0))
-                        .bg(theme.palette.surface.to_gpui_rgb())
-                        .border_1()
-                        .border_color(theme.strong_border())
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.palette.primary.to_gpui_rgb())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.view_states.mastery.visible_limit += 48;
-                            cx.notify();
-                        }))
-                        .child(ui_icon(IconName::ChevronDown, 14.0, theme.palette.primary))
-                        .child(format!("Load 48 More ({rem} remaining)")),
-                ),
-            );
-        }
-        wrap.into_any_element()
+                        let art_hero: AnyElement =
+                            if let Some(local_path) = catalog.local_icon_for(path_str) {
+                                img(local_path.clone())
+                                    .size(px(64.0))
+                                    .object_fit(ObjectFit::Contain)
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(44.0))
+                                    .rounded(px(8.0))
+                                    .bg(accent.with_alpha(0.14))
+                                    .border_1()
+                                    .border_color(accent.with_alpha(0.35))
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(accent.to_gpui_rgb())
+                                    .child(WarMonImageCache::fallback_glyph(cat))
+                                    .into_any_element()
+                            };
+
+                        grid_row = grid_row.child(
+                            div()
+                                .id(format!("mastery-card-{idx}"))
+                                .cursor_pointer()
+                                .flex()
+                                .flex_col()
+                                .justify_between()
+                                .w_full()
+                                .h(px(190.0))
+                                .min_w_0()
+                                .rounded(px(10.0))
+                                .bg(theme.palette.surface.to_gpui_rgb())
+                                .border_1()
+                                .border_color(if *mastered {
+                                    theme.semantic.badge_mastered.with_alpha(0.38)
+                                } else {
+                                    theme.hairline_border()
+                                })
+                                .hover(|s| {
+                                    s.bg(theme.palette.elevated.to_gpui_rgb())
+                                        .border_color(theme.strong_border())
+                                })
+                                .overflow_hidden()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_inspector(
+                                        InspectorTarget::ItemDetail {
+                                            internal_path: inspect_path.clone(),
+                                            item: inspect_item.clone(),
+                                        },
+                                        cx,
+                                    );
+                                }))
+                                .child(
+                                    div()
+                                        .relative()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .h(px(92.0))
+                                        .w_full()
+                                        .bg(theme.bg_deep().to_gpui_rgb())
+                                        .border_b_1()
+                                        .border_color(theme.hairline_border())
+                                        .child(art_hero)
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .top(px(6.0))
+                                                .left(px(6.0))
+                                                .right(px(6.0))
+                                                .flex()
+                                                .flex_row()
+                                                .justify_between()
+                                                .items_center()
+                                                .child(if *subsumed {
+                                                    div()
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(theme.palette.warning.with_alpha(0.20))
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(
+                                                            theme.palette.warning.to_gpui_rgb(),
+                                                        )
+                                                        .child("H")
+                                                        .into_any_element()
+                                                } else {
+                                                    div().into_any_element()
+                                                })
+                                                .child(if *mastered {
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .size(px(20.0))
+                                                        .rounded(px(999.0))
+                                                        .bg(theme
+                                                            .semantic
+                                                            .badge_mastered
+                                                            .with_alpha(0.22))
+                                                        .border_1()
+                                                        .border_color(
+                                                            theme
+                                                                .semantic
+                                                                .badge_mastered
+                                                                .with_alpha(0.55),
+                                                        )
+                                                        .child(ui_icon(
+                                                            IconName::CircleCheck,
+                                                            12.0,
+                                                            theme.semantic.badge_mastered,
+                                                        ))
+                                                        .into_any_element()
+                                                } else {
+                                                    div().into_any_element()
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .p(px(9.0))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.palette.foreground.to_gpui_rgb())
+                                                .child(name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .justify_between()
+                                                .items_center()
+                                                .text_xs()
+                                                .child(
+                                                    div()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(accent.to_gpui_rgb())
+                                                        .child(cat.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_color(
+                                                            theme.palette.muted.to_gpui_rgb(),
+                                                        )
+                                                        .child(if *mastered {
+                                                            "Rank 30".to_owned()
+                                                        } else {
+                                                            let eq_rank =
+                                                                equipment_rank_from_affinity(
+                                                                    *xp,
+                                                                    is_6k_mastery_item(
+                                                                        path_str, cat,
+                                                                    ),
+                                                                );
+                                                            format!("Rank {eq_rank}/30")
+                                                        }),
+                                                ),
+                                        ),
+                                )
+                                .child(progress_bar(
+                                    xp_frac,
+                                    if *mastered {
+                                        theme.semantic.badge_mastered
+                                    } else {
+                                        theme.palette.primary
+                                    },
+                                    theme.bg_deep(),
+                                    4.0,
+                                )),
+                        );
+                    }
+                    rendered_rows.push(
+                        div()
+                            .w_full()
+                            .pb(px(10.0))
+                            .child(grid_row)
+                            .into_any_element(),
+                    );
+                }
+
+                if !batch_icons.is_empty() {
+                    this.enqueue_missing_icons(batch_icons);
+                }
+                rendered_rows
+            }),
+        );
+        virtual_scroll_viewport(list, &scroll_handle, &sb_theme, false).into_any_element()
     } else {
-        let mut panel = section_panel(
+        let total = filtered_indices.len();
+        let filtered_indices = Arc::new(filtered_indices);
+        let catalog = Arc::clone(catalog);
+        let theme_list = theme.clone();
+        let scroll_handle = view_state.scroll_handle.clone();
+
+        section_panel(
             theme,
             IconName::Award,
             format!(
                 "{} ({} items)",
                 subtabs[view_state.active_tab],
-                format_int(entries.len() as i64)
+                format_int(total as i64)
             ),
             None,
-        );
-        for (idx, (path, name, cat, xp, mastered, subsumed)) in
-            entries.iter().take(limit).enumerate()
-        {
-            let path_str = path.as_str();
-            if catalog.local_icon_for(path_str).is_none() {
-                missing_icons.push(path_str.to_owned());
-            }
-            let max_xp = if cat == "Warframe" || cat == "Companion" {
-                900_000.0_f32
-            } else {
-                450_000.0_f32
-            };
-            let xp_frac = if *mastered {
-                1.0
-            } else {
-                (*xp as f32 / max_xp).clamp(0.0, 1.0)
-            };
-            let inspect_path = path.clone();
-            let inspect_item = catalog.lookup_item(path_str).cloned();
+        )
+        .flex_1()
+        .min_h_0()
+        .child(virtual_scroll_viewport(
+            uniform_list(
+                "mastery-virtual-list",
+                total,
+                cx.processor(move |this, range: Range<usize>, _window, cx| {
+                    let mut batch_icons = Vec::new();
+                    let mut out = Vec::with_capacity(range.len());
 
-            panel = panel.child(
-                table_row_shell(idx, theme)
-                    .id(format!("mastery-row-{idx}"))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_inspector(
-                            InspectorTarget::ItemDetail {
-                                internal_path: inspect_path.clone(),
-                                item: inspect_item.clone(),
-                            },
-                            cx,
-                        );
-                    }))
-                    .child(item_artwork(catalog, path_str, cat, 32.0, theme))
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(name.clone()),
-                                    )
-                                    .child(if *subsumed {
-                                        status_pill("Subsumed", theme.palette.warning)
+                    for idx in range {
+                        let Some(&entry_idx) = filtered_indices.get(idx) else {
+                            continue;
+                        };
+                        let Some((path, name, cat, xp, mastered, subsumed)) =
+                            this.view_states.mastery.cache.entries.get(entry_idx)
+                        else {
+                            continue;
+                        };
+                        let path_str = path.as_str();
+                        if catalog.local_icon_for(path_str).is_none() {
+                            batch_icons.push(path_str.to_owned());
+                        }
+                        let max_xp = if cat == "Warframe" || cat == "Companion" {
+                            900_000.0_f32
+                        } else {
+                            450_000.0_f32
+                        };
+                        let xp_frac = if *mastered {
+                            1.0
+                        } else {
+                            (*xp as f32 / max_xp).clamp(0.0, 1.0)
+                        };
+                        let inspect_path = path.clone();
+                        let inspect_item = catalog.lookup_item(path_str).cloned();
+
+                        out.push(
+                            table_row_shell(idx, &theme_list)
+                                .id(format!("mastery-row-{idx}"))
+                                .h(px(52.0))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_inspector(
+                                        InspectorTarget::ItemDetail {
+                                            internal_path: inspect_path.clone(),
+                                            item: inspect_item.clone(),
+                                        },
+                                        cx,
+                                    );
+                                }))
+                                .child(item_artwork(&catalog, path_str, cat, 32.0, &theme_list))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .child(name.clone()),
+                                                )
+                                                .child(if *subsumed {
+                                                    status_pill(
+                                                        "Subsumed",
+                                                        theme_list.palette.warning,
+                                                    )
+                                                } else {
+                                                    div().into_any_element()
+                                                }),
+                                        )
+                                        .child(div().w(px(160.0)).child(progress_bar(
+                                            xp_frac,
+                                            if *mastered {
+                                                theme_list.semantic.badge_mastered
+                                            } else {
+                                                theme_list.palette.accent
+                                            },
+                                            theme_list.palette.elevated,
+                                            4.0,
+                                        ))),
+                                )
+                                .child(div().w(px(100.0)).child(status_pill(
+                                    cat.clone(),
+                                    category_accent(cat, &theme_list),
+                                )))
+                                .child(
+                                    div()
+                                        .w(px(90.0))
+                                        .text_right()
+                                        .text_xs()
+                                        .text_color(theme_list.palette.muted.to_gpui_rgb())
+                                        .child(if *xp > 0 {
+                                            format!("{} XP", format_compact(*xp))
+                                        } else {
+                                            "0 XP".to_owned()
+                                        }),
+                                )
+                                .child(div().w(px(104.0)).flex().justify_end().child(
+                                    if *mastered {
+                                        status_pill("Mastered", theme_list.semantic.badge_mastered)
                                     } else {
-                                        div().into_any_element()
-                                    }),
-                            )
-                            .child(div().w(px(160.0)).child(progress_bar(
-                                xp_frac,
-                                if *mastered {
-                                    theme.semantic.badge_mastered
-                                } else {
-                                    theme.palette.accent
-                                },
-                                theme.palette.elevated,
-                                4.0,
-                            ))),
-                    )
-                    .child(
-                        div()
-                            .w(px(100.0))
-                            .child(status_pill(cat.clone(), category_accent(cat, theme))),
-                    )
-                    .child(
-                        div()
-                            .w(px(90.0))
-                            .text_right()
-                            .text_xs()
-                            .text_color(theme.palette.muted.to_gpui_rgb())
-                            .child(if *xp > 0 {
-                                format!("{} XP", format_compact(*xp))
-                            } else {
-                                "0 XP".to_owned()
-                            }),
-                    )
-                    .child(div().w(px(104.0)).flex().justify_end().child(if *mastered {
-                        status_pill("Mastered", theme.semantic.badge_mastered)
-                    } else {
-                        status_pill("Unmastered", theme.palette.muted)
-                    })),
-            );
-        }
+                                        status_pill("Unmastered", theme_list.palette.muted)
+                                    },
+                                ))
+                                .into_any_element(),
+                        );
+                    }
 
-        if entries.len() > limit {
-            let rem = entries.len() - limit;
-            panel = panel.child(
-                div().flex().justify_center().p(px(12.0)).child(
-                    div()
-                        .id("mastery-show-more")
-                        .cursor_pointer()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .px(px(14.0))
-                        .py(px(6.0))
-                        .rounded(px(8.0))
-                        .bg(theme.palette.elevated.to_gpui_rgb())
-                        .border_1()
-                        .border_color(theme.strong_border())
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.palette.primary.to_gpui_rgb())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.view_states.mastery.visible_limit += 48;
-                            cx.notify();
-                        }))
-                        .child(ui_icon(IconName::ChevronDown, 14.0, theme.palette.primary))
-                        .child(format!("Show 48 More ({rem} remaining)")),
-                ),
-            );
-        }
-        panel.into_any_element()
+                    if !batch_icons.is_empty() {
+                        this.enqueue_missing_icons(batch_icons);
+                    }
+                    out
+                }),
+            ),
+            &scroll_handle,
+            theme,
+            false,
+        ))
+        .into_any_element()
     };
 
     let root = div()
+        .w_full()
+        .flex_1()
+        .min_h_0()
         .flex()
         .flex_col()
         .gap(px(12.0))
@@ -914,5 +955,5 @@ pub fn render_mastery_view(
         .child(content_el)
         .into_any_element();
 
-    (root, missing_icons)
+    (root, Vec::new())
 }

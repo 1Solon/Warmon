@@ -115,8 +115,9 @@ pub fn run_check_deps(root: &Path) -> Result<()> {
 
     verify_crate_dag(&meta)?;
     verify_unsafe_boundaries(root)?;
+    verify_ui_svg_guard(root)?;
     println!(
-        "[xtask] check-deps passed: 7-crate DAG, zero gpui leakage, and audited unsafe boundaries verified."
+        "[xtask] check-deps passed: 7-crate DAG, zero gpui leakage, audited unsafe boundaries, and SVG tint guard verified."
     );
     Ok(())
 }
@@ -332,6 +333,68 @@ fn check_file_unsafe(rel_path: &str, content: &str) -> Result<()> {
     Ok(())
 }
 
+const SVG_HELPER_FILE: &str = "crates/warmon-ui/src/components.rs";
+
+fn verify_ui_svg_guard(root: &Path) -> Result<()> {
+    let ui_src = root.join("crates/warmon-ui/src");
+    let mut rs_files = Vec::new();
+    collect_rs_files(&ui_src, &mut rs_files)?;
+
+    for path in rs_files {
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let content = std::fs::read_to_string(&path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        check_file_raw_svg(&rel, &content)?;
+    }
+
+    Ok(())
+}
+
+/// Prevent silent invisible icons in GPUI: raw `gpui::svg()` defaults to transparent when
+/// `.text_color(...)` is omitted. Route all SVG rendering through `tinted_svg`/`ui_icon` in
+/// `components.rs` or `IconName`'s `RenderOnce` impl.
+fn check_file_raw_svg(rel_path: &str, content: &str) -> Result<()> {
+    if rel_path == SVG_HELPER_FILE {
+        return Ok(());
+    }
+    for (idx, raw_line) in content.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        let code = trimmed.split("//").next().unwrap_or("");
+        if has_raw_svg_call(code) {
+            bail!(
+                "Direct `gpui::svg()` call in `{rel_path}:{}`: use `ui_icon(...)`, `tinted_svg(...)` from `components.rs`, or render `IconName` directly so SVGs always receive an explicit color",
+                idx + 1
+            );
+        }
+    }
+    Ok(())
+}
+
+fn has_raw_svg_call(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let needle = b"svg(";
+    let mut pos = 0;
+    while let Some(found) = code[pos..].find("svg(") {
+        let abs = pos + found;
+        let prev_is_ident = abs > 0
+            && (bytes[abs - 1].is_ascii_alphanumeric()
+                || bytes[abs - 1] == b'_'
+                || bytes[abs - 1] == b'.');
+        if !prev_is_ident {
+            return true;
+        }
+        pos = abs + needle.len();
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,5 +421,37 @@ mod tests {
             "fn ok() {\n    // SAFETY: handle is valid and read-only.\n    unsafe { foo() }\n}",
         );
         assert!(present.is_ok());
+    }
+
+    #[test]
+    fn rejects_raw_svg_calls_outside_components_module() {
+        assert!(
+            check_file_raw_svg(
+                "crates/warmon-ui/src/shell.rs",
+                "div().child(svg().path(\"x.svg\"))",
+            )
+            .is_err()
+        );
+        assert!(
+            check_file_raw_svg(
+                "crates/warmon-ui/src/shell.rs",
+                "div().child(gpui::svg().path(\"x.svg\"))",
+            )
+            .is_err()
+        );
+        assert!(
+            check_file_raw_svg(
+                "crates/warmon-ui/src/shell.rs",
+                "div().child(tinted_svg(\"nav/lotus_crest.svg\", 16.0, gold))",
+            )
+            .is_ok()
+        );
+        assert!(
+            check_file_raw_svg(
+                "crates/warmon-ui/src/components.rs",
+                "svg().path(asset_path).text_color(color.to_gpui_rgb())",
+            )
+            .is_ok()
+        );
     }
 }

@@ -583,10 +583,13 @@ impl CatalogSyncClient {
                 ("ExportWeapons", pick("ExportWeapons")),
                 ("ExportUpgrades", pick("ExportUpgrades")),
                 ("ExportResources", pick("ExportResources")),
-                ("ExportRecipes", pick("ExportRecipes")),
                 ("ExportSentinels", pick("ExportSentinels")),
                 ("ExportGear", pick("ExportGear")),
                 ("ExportRelicArcane", pick("ExportRelicArcane")),
+                ("ExportCustoms", pick("ExportCustoms")),
+                ("ExportKeys", pick("ExportKeys")),
+                ("ExportDrones", pick("ExportDrones")),
+                ("ExportRecipes", pick("ExportRecipes")),
             ];
 
             let futs = manifest_names.into_iter().filter_map(|(kind, name)| {
@@ -612,6 +615,9 @@ impl CatalogSyncClient {
                 }
             }
 
+            // Parse all item manifests BEFORE `ExportRecipes` so blueprint synthesis can resolve
+            // Gear, Companion, Cosmetic, Key, Drone, and Arcane/Relic result names & textures.
+            let mut recipes_doc: Option<Value> = None;
             for (kind, res) in results {
                 let Ok(doc) = res else {
                     continue;
@@ -674,10 +680,68 @@ impl CatalogSyncClient {
                             &mut items_map,
                         );
                     }
+                    "ExportCustoms" => {
+                        parse_de_items_array(
+                            &doc,
+                            "ExportCustoms",
+                            "Cosmetic",
+                            &textures,
+                            &mut items_map,
+                        );
+                    }
+                    "ExportKeys" => {
+                        parse_de_items_array(&doc, "ExportKeys", "Key", &textures, &mut items_map);
+                    }
+                    "ExportDrones" => {
+                        parse_de_items_array(
+                            &doc,
+                            "ExportDrones",
+                            "Gear",
+                            &textures,
+                            &mut items_map,
+                        );
+                    }
                     "ExportRecipes" => {
-                        parse_de_recipes_array(&doc, &textures, &mut recipes, &mut items_map);
+                        recipes_doc = Some(doc);
                     }
                     _ => {}
+                }
+            }
+
+            if let Some(doc) = recipes_doc {
+                parse_de_recipes_array(&doc, &textures, &mut recipes, &mut items_map);
+            }
+
+            // Register manifest-only pickup/key textures (e.g. Dojo pigment pickups, Dojo keys)
+            // that appear in player inventory holdings without a dedicated item manifest entry.
+            for (path, tex) in &textures {
+                let manifest_cat = if path.contains("/DojoColors/") {
+                    Some("Resource")
+                } else if path.starts_with("/Lotus/Types/Keys/") {
+                    Some("Key")
+                } else {
+                    None
+                };
+                if let Some(cat) = manifest_cat
+                    && !items_map.contains_key(path)
+                    && let Ok(internal_path) = InternalPath::normalize(path)
+                {
+                    items_map.insert(
+                        path.clone(),
+                        CatalogItem {
+                            internal_path,
+                            category: cat.to_owned(),
+                            name_en: humanize_path_tail(path),
+                            localized_names: BTreeMap::new(),
+                            mastery_req: None,
+                            tradable: false,
+                            vaulted: false,
+                            ducats: None,
+                            max_rank: None,
+                            texture_path: Some(tex.clone()),
+                            extra: Value::Null,
+                        },
+                    );
                 }
             }
         }
@@ -883,26 +947,28 @@ fn parse_de_recipes_array(
         let build_price = entry.get("buildPrice").and_then(Value::as_i64);
 
         // Register a readable `<Result Name> Blueprint` entry for the recipe path itself so
-        // Blueprint holdings resolve cleanly in Inventory & Foundry.
+        // Blueprint holdings resolve cleanly in Inventory & Foundry (and always pick up a direct
+        // `ExportManifest` recipe texture even if the result item has no catalog entry).
         let result_name = items_map
             .get(result_path.as_str())
             .map(|it| it.name_en.clone());
-        let result_tex = items_map
-            .get(result_path.as_str())
-            .and_then(|it| it.texture_path.clone())
-            .or_else(|| textures.get(recipe_path.as_str()).cloned());
-        if let Some(rname) = result_name {
-            let bp_name = if rname.ends_with("Blueprint") {
-                rname
-            } else {
-                format!("{rname} Blueprint")
+        let result_tex = textures.get(recipe_path.as_str()).cloned().or_else(|| {
+            items_map
+                .get(result_path.as_str())
+                .and_then(|it| it.texture_path.clone())
+        });
+        if result_name.is_some() || result_tex.is_some() {
+            let bp_name = match result_name {
+                Some(rname) if rname.ends_with("Blueprint") => rname,
+                Some(rname) => format!("{rname} Blueprint"),
+                None => humanize_path_tail(recipe_path.as_str()),
             };
             let bp_cat = if bp_name.contains("Prime") {
                 "PrimePart"
             } else {
                 "Blueprint"
             };
-            items_map
+            let entry = items_map
                 .entry(recipe_path.as_str().to_owned())
                 .or_insert_with(|| CatalogItem {
                     internal_path: recipe_path.clone(),
@@ -914,9 +980,12 @@ fn parse_de_recipes_array(
                     vaulted: false,
                     ducats: None,
                     max_rank: None,
-                    texture_path: result_tex,
+                    texture_path: result_tex.clone(),
                     extra: Value::Null,
                 });
+            if entry.texture_path.is_none() && result_tex.is_some() {
+                entry.texture_path = result_tex;
+            }
         }
 
         recipes.push(CatalogRecipe {
@@ -1148,6 +1217,336 @@ fn push_drop_array(
             } else {
                 chance_pct
             },
+        });
+    }
+}
+
+fn humanize_path_tail(internal_path: &str) -> String {
+    let tail = internal_path.rsplit('/').next().unwrap_or(internal_path);
+    let mut out = String::with_capacity(tail.len() + 8);
+    let mut prev_lower = false;
+    let mut prev_alpha = false;
+    for ch in tail.chars() {
+        if ch == '_' || ch == '-' {
+            if !out.ends_with(' ') && !out.is_empty() {
+                out.push(' ');
+            }
+            prev_lower = false;
+            prev_alpha = false;
+            continue;
+        }
+        if ((ch.is_ascii_uppercase() && prev_lower) || (ch.is_ascii_digit() && prev_alpha))
+            && !out.is_empty()
+            && !out.ends_with(' ')
+        {
+            out.push(' ');
+        }
+        out.push(ch);
+        prev_lower = ch.is_ascii_lowercase();
+        prev_alpha = ch.is_ascii_alphabetic();
+    }
+    out.trim().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    #[test]
+    fn recipes_synthesize_gear_and_manifest_only_blueprints() {
+        let mut textures = BTreeMap::new();
+        textures.insert(
+            "/Lotus/Types/Restoratives/Consumable/InfestedBaitBall".to_owned(),
+            "/Lotus/Interface/Icons/StoreIcons/Gear/Spawners/BallSpawnerInfestedBait.png!00_abc"
+                .to_owned(),
+        );
+        textures.insert(
+            "/Lotus/Types/Recipes/Components/VorBoltRemoverBlueprint".to_owned(),
+            "/Lotus/Interface/Icons/StoreIcons/MiscItems/GrineerShackleRelease.png!00_def"
+                .to_owned(),
+        );
+
+        let gear_doc = serde_json::json!({
+            "ExportGear": [
+                {
+                    "uniqueName": "/Lotus/Types/Restoratives/Consumable/InfestedBaitBall",
+                    "name": "Pherliac Pods"
+                }
+            ]
+        });
+        let recipes_doc = serde_json::json!({
+            "ExportRecipes": [
+                {
+                    "uniqueName": "/Lotus/Types/Recipes/Components/InfestedBaitBallBlueprint",
+                    "resultType": "/Lotus/Types/Restoratives/Consumable/InfestedBaitBall",
+                    "ingredients": []
+                },
+                {
+                    "uniqueName": "/Lotus/Types/Recipes/Components/VorBoltRemoverBlueprint",
+                    "resultType": "/Lotus/Types/Recipes/Components/VorBoltRemoverFakeItem",
+                    "ingredients": []
+                }
+            ]
+        });
+
+        let mut items_map = BTreeMap::new();
+        let mut recipes = Vec::new();
+        parse_de_items_array(&gear_doc, "ExportGear", "Gear", &textures, &mut items_map);
+        parse_de_recipes_array(&recipes_doc, &textures, &mut recipes, &mut items_map);
+
+        let bait_bp = items_map
+            .get("/Lotus/Types/Recipes/Components/InfestedBaitBallBlueprint")
+            .expect("gear blueprint must be synthesized");
+        assert_eq!(bait_bp.name_en, "Pherliac Pods Blueprint");
+        assert_eq!(
+            bait_bp.texture_path.as_deref(),
+            Some(
+                "/Lotus/Interface/Icons/StoreIcons/Gear/Spawners/BallSpawnerInfestedBait.png!00_abc"
+            )
+        );
+
+        let vor_bp = items_map
+            .get("/Lotus/Types/Recipes/Components/VorBoltRemoverBlueprint")
+            .expect("manifest-textured blueprint must be synthesized even without result item");
+        assert_eq!(vor_bp.name_en, "Vor Bolt Remover Blueprint");
+        assert_eq!(
+            vor_bp.texture_path.as_deref(),
+            Some("/Lotus/Interface/Icons/StoreIcons/MiscItems/GrineerShackleRelease.png!00_def")
+        );
+    }
+
+    #[test]
+    fn full_live_catalog_resolves_recipes_regardless_of_manifest_order() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+
+        rt.block_on(async {
+            // Adversarially list `ExportRecipes` FIRST and `ExportManifest` LAST.
+            let index_plain = [
+                "ExportRecipes_en.json!00_rec",
+                "ExportGear_en.json!00_gear",
+                "ExportSentinels_en.json!00_sent",
+                "ExportCustoms_en.json!00_cust",
+                "ExportKeys_en.json!00_keys",
+                "ExportDrones_en.json!00_drn",
+                "ExportManifest.json!00_man",
+            ]
+            .join("\n");
+            let mut index_lzma = Vec::new();
+            lzma_rs::lzma_compress(&mut Cursor::new(index_plain.as_bytes()), &mut index_lzma)
+                .expect("lzma compress");
+
+            let routes: HashMap<&'static str, Vec<u8>> = HashMap::from([
+                ("/index_en.txt.lzma", index_lzma),
+                (
+                    "/Manifest/ExportManifest.json!00_man",
+                    serde_json::json!({
+                        "Manifest": [
+                            {
+                                "uniqueName": "/Lotus/Types/Restoratives/Consumable/InfestedBaitBall",
+                                "textureLocation": "/Lotus/Interface/Icons/BallSpawnerInfestedBait.png!00_a"
+                            },
+                            {
+                                "uniqueName": "/Lotus/Types/Sentinels/SentinelPowersuits/RadarPowerSuit",
+                                "textureLocation": "/Lotus/Interface/Icons/Oxylus.png!00_b"
+                            },
+                            {
+                                "uniqueName": "/Lotus/Upgrades/Skins/Effects/FootstepsPetals",
+                                "textureLocation": "/Lotus/Interface/Icons/PetalEphemera.png!00_c"
+                            },
+                            {
+                                "uniqueName": "/Lotus/Types/Keys/InfestedAladVQuest/AssassinateInfestedAladVKey",
+                                "textureLocation": "/Lotus/Interface/Quests/AladKey.png!00_d"
+                            },
+                            {
+                                "uniqueName": "/Lotus/Types/Items/Research/DojoColors/GenericDojoColorPigment",
+                                "textureLocation": "/Lotus/Interface/Icons/PigmentPickup.png!00_e"
+                            }
+                        ]
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+                (
+                    "/Manifest/ExportGear_en.json!00_gear",
+                    serde_json::json!({
+                        "ExportGear": [{
+                            "uniqueName": "/Lotus/Types/Restoratives/Consumable/InfestedBaitBall",
+                            "name": "Pherliac Pods"
+                        }]
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+                (
+                    "/Manifest/ExportSentinels_en.json!00_sent",
+                    serde_json::json!({
+                        "ExportSentinels": [{
+                            "uniqueName": "/Lotus/Types/Sentinels/SentinelPowersuits/RadarPowerSuit",
+                            "name": "Oxylus"
+                        }]
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+                (
+                    "/Manifest/ExportCustoms_en.json!00_cust",
+                    serde_json::json!({
+                        "ExportCustoms": [{
+                            "uniqueName": "/Lotus/Upgrades/Skins/Effects/FootstepsPetals",
+                            "name": "Spring Step Ephemera"
+                        }]
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+                (
+                    "/Manifest/ExportKeys_en.json!00_keys",
+                    serde_json::json!({
+                        "ExportKeys": [{
+                            "uniqueName": "/Lotus/Types/Keys/InfestedAladVQuest/AssassinateInfestedAladVKey",
+                            "name": "Mutalist Alad V Assassinate"
+                        }]
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+                (
+                    "/Manifest/ExportDrones_en.json!00_drn",
+                    serde_json::json!({
+                        "ExportDrones": [{
+                            "uniqueName": "/Lotus/Types/Ship/AdvancedResourceDrone",
+                            "name": "Titan Extractor Prime"
+                        }]
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+                (
+                    "/Manifest/ExportRecipes_en.json!00_rec",
+                    serde_json::json!({
+                        "ExportRecipes": [
+                            {
+                                "uniqueName": "/Lotus/Types/Recipes/Components/InfestedBaitBallBlueprint",
+                                "resultType": "/Lotus/Types/Restoratives/Consumable/InfestedBaitBall",
+                                "ingredients": []
+                            },
+                            {
+                                "uniqueName": "/Lotus/Types/Recipes/SentinelRecipes/RadarSentinelBlueprint",
+                                "resultType": "/Lotus/Types/Sentinels/SentinelPowersuits/RadarPowerSuit",
+                                "ingredients": []
+                            },
+                            {
+                                "uniqueName": "/Lotus/Types/Recipes/WarframeSkins/FootstepsPetalsBlueprint",
+                                "resultType": "/Lotus/Upgrades/Skins/Effects/FootstepsPetals",
+                                "ingredients": []
+                            },
+                            {
+                                "uniqueName": "/Lotus/Types/Keys/InfestedAladVQuest/InfestedAladKeyBlueprint",
+                                "resultType": "/Lotus/Types/Keys/InfestedAladVQuest/AssassinateInfestedAladVKey",
+                                "ingredients": []
+                            }
+                        ]
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+            ]);
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind loopback");
+            let addr = listener.local_addr().expect("addr");
+            let routes = Arc::new(routes);
+            let server = tokio::spawn({
+                let routes = Arc::clone(&routes);
+                async move {
+                    while let Ok((mut stream, _)) = listener.accept().await {
+                        let routes = Arc::clone(&routes);
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 4096];
+                            let Ok(n) = stream.read(&mut buf).await else {
+                                return;
+                            };
+                            let req_str = String::from_utf8_lossy(&buf[..n]);
+                            let path = req_str
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            let (status, body) = match routes.get(path) {
+                                Some(b) => ("200 OK", b.as_slice()),
+                                None => ("404 Not Found", b"{}".as_slice()),
+                            };
+                            let header = format!(
+                                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            let _ = stream.write_all(body).await;
+                        });
+                    }
+                }
+            });
+
+            let base = format!("http://{addr}");
+            let client = CatalogSyncClient::new(
+                CatalogEndpoints {
+                    de_origin_base: base.clone(),
+                    de_content_base: base.clone(),
+                    wfcd_drops_base: base.clone(),
+                    wfcd_items_base: base.clone(),
+                    browse_wf_base: base.clone(),
+                    wiki_base: base.clone(),
+                    wfm_base: base,
+                },
+                Arc::new(SystemClock),
+            )
+            .expect("client");
+
+            let bundle = client.fetch_full_live_catalog(GameDataLocale::En).await;
+            let by_path: HashMap<&str, &CatalogItem> = bundle
+                .catalog_items
+                .iter()
+                .map(|i| (i.internal_path.as_str(), i))
+                .collect();
+
+            let bait = by_path
+                .get("/Lotus/Types/Recipes/Components/InfestedBaitBallBlueprint")
+                .expect("gear blueprint");
+            assert_eq!(bait.name_en, "Pherliac Pods Blueprint");
+            assert!(bait.texture_path.is_some());
+
+            let oxylus = by_path
+                .get("/Lotus/Types/Recipes/SentinelRecipes/RadarSentinelBlueprint")
+                .expect("sentinel blueprint");
+            assert_eq!(oxylus.name_en, "Oxylus Blueprint");
+            assert!(oxylus.texture_path.is_some());
+
+            let ephem = by_path
+                .get("/Lotus/Types/Recipes/WarframeSkins/FootstepsPetalsBlueprint")
+                .expect("customs blueprint");
+            assert_eq!(ephem.name_en, "Spring Step Ephemera Blueprint");
+            assert!(ephem.texture_path.is_some());
+
+            let key = by_path
+                .get("/Lotus/Types/Keys/InfestedAladVQuest/InfestedAladKeyBlueprint")
+                .expect("key blueprint");
+            assert_eq!(key.name_en, "Mutalist Alad V Assassinate Blueprint");
+            assert!(key.texture_path.is_some());
+
+            let pigment = by_path
+                .get("/Lotus/Types/Items/Research/DojoColors/GenericDojoColorPigment")
+                .expect("manifest-only dojo pigment");
+            assert!(pigment.texture_path.is_some());
+
+            server.abort();
         });
     }
 }

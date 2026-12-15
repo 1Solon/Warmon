@@ -35,7 +35,9 @@ use warmon_platform::{
     FileLogWatcher, GameAuthToken, GameMemoryReader, GameProcessTracker, LogFileWatcher,
     MemoryReadError,
 };
-use warmon_storage::{CacheDb, DataPaths, UserDb, load_toml_or_default, save_toml_atomic};
+use warmon_storage::{
+    CacheDb, DataPaths, SyncMeta, UserDb, load_toml_or_default, save_toml_atomic,
+};
 
 pub use state::{
     AlertsState, CatalogState, ConfigState, InventoryState, MarketState, NotificationHealth,
@@ -55,6 +57,8 @@ const WORLD_REFRESH_IDLE_MS: u64 = 300_000;
 const WORLD_REFRESH_EXPIRY_MIN_GAP_MS: u64 = 15_000;
 const ICON_FLUSH_BATCH_SIZE: usize = 6;
 const ICON_FLUSH_INTERVAL_MS: u64 = 150;
+const LIVE_CATALOG_SYNC_KEY: &str = "live_catalog_sync";
+const LIVE_CATALOG_SCHEMA_VER: &str = "v2-customs-keys-recipes";
 
 /// Application runtime error type.
 #[derive(Debug, Error)]
@@ -409,10 +413,27 @@ impl AppHandle {
             currencies: user_db.load_currencies()?,
         });
 
+        let initial_price_snapshots = cache_db
+            .load_all_price_snapshots()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|snap| {
+                (
+                    (
+                        snap.variant.market_slug.as_str().to_owned(),
+                        snap.variant.mod_rank,
+                        snap.variant.subtype.clone(),
+                    ),
+                    snap,
+                )
+            })
+            .collect();
+
         let initial_market = Arc::new(MarketState {
             trades: user_db.load_trades()?,
             daily_wealth: user_db.load_daily_wealth()?,
             incomplete_bulk_intents: user_db.load_incomplete_bulk_sell_intents()?.len(),
+            price_snapshots: Arc::new(initial_price_snapshots),
             ..Default::default()
         });
 
@@ -475,6 +496,7 @@ impl AppHandle {
             .filter(|i| i.texture_path.as_deref().is_some_and(|s| !s.is_empty()))
             .count();
         let initial_catalog_index = CatalogState::build_index(&catalog_items);
+        let initial_recipe_index = CatalogState::build_recipe_index(&catalog_recipes);
         let initial_catalog = Arc::new(CatalogState {
             item_count: catalog_items.len(),
             relic_count: catalog_relics.len(),
@@ -487,6 +509,7 @@ impl AppHandle {
             ui_icons: initial_ui_icons,
             relics: Arc::new(catalog_relics),
             recipes: Arc::new(catalog_recipes),
+            recipes_by_path: Arc::new(initial_recipe_index),
             saved_wiki_searches,
         });
 
@@ -580,8 +603,16 @@ impl AppHandle {
         let wf_api_client = WarframeApiClient::with_defaults().ok();
         let process_tracker: Arc<dyn GameProcessTracker> = default_process_tracker();
         let memory_reader: Arc<dyn GameMemoryReader> = default_memory_reader();
-        let needs_live_catalog_hydration =
-            cat_tx.borrow().item_count < 100 || initial_textured_count < 500;
+        let catalog_sync_up_to_date = cache_db
+            .get_sync_meta(LIVE_CATALOG_SYNC_KEY)
+            .ok()
+            .flatten()
+            .and_then(|m| m.version_hash)
+            .as_deref()
+            == Some(LIVE_CATALOG_SCHEMA_VER);
+        let needs_live_catalog_hydration = cat_tx.borrow().item_count < 100
+            || initial_textured_count < 500
+            || !catalog_sync_up_to_date;
 
         let world_poll_refs = Arc::new(AtomicUsize::new(0));
         let world_last_degraded = Arc::new(AtomicBool::new(false));
@@ -1042,6 +1073,19 @@ impl AppHandle {
                             }
 
                             if hydrated_ok {
+                                let now_i64 = clock.now_ms() as i64;
+                                let db_meta = Arc::clone(&cache_db);
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    db_meta.upsert_sync_meta(&SyncMeta {
+                                        source_key: LIVE_CATALOG_SYNC_KEY.to_owned(),
+                                        etag: None,
+                                        version_hash: Some(LIVE_CATALOG_SCHEMA_VER.to_owned()),
+                                        last_fetched_at_ms: now_i64,
+                                        expires_at_ms: None,
+                                    })
+                                })
+                                .await;
+
                                 let db = Arc::clone(&cache_db);
                                 if let Ok((items, relics, recipes, sched)) =
                                     tokio::task::spawn_blocking(move || {
@@ -1056,6 +1100,7 @@ impl AppHandle {
                                     .await
                                 {
                                     let index = CatalogState::build_index(&items);
+                                    let recipe_index = CatalogState::build_recipe_index(&recipes);
                                     cat_tx.send_modify(|arc| {
                                         let mut next_cat = (**arc).clone();
                                         next_cat.item_count = items.len();
@@ -1066,6 +1111,7 @@ impl AppHandle {
                                         next_cat.items_by_path = Arc::new(index);
                                         next_cat.relics = Arc::new(relics);
                                         next_cat.recipes = Arc::new(recipes);
+                                        next_cat.recipes_by_path = Arc::new(recipe_index);
                                         *arc = Arc::new(next_cat);
                                     });
 
@@ -2592,17 +2638,10 @@ async fn process_ensure_icons_batch(
             if hit_keys.contains(&key) || in_flight.contains(&key) {
                 continue;
             }
-            if let Some(item) = cat_snap.lookup_item(&key) {
-                let tex = item.texture_path.clone();
-                let thumb = item
-                    .extra
-                    .get("wfm_thumb")
-                    .and_then(serde_json::Value::as_str)
-                    .map(ToOwned::to_owned);
-                if tex.is_some() || thumb.is_some() {
-                    in_flight.insert(key.clone());
-                    to_fetch.push((key, tex, thumb));
-                }
+            let (tex, thumb) = cat_snap.lookup_icon_sources(&key);
+            if tex.is_some() || thumb.is_some() {
+                in_flight.insert(key.clone());
+                to_fetch.push((key, tex, thumb));
             }
         }
     }
@@ -3645,5 +3684,66 @@ mod tests {
 
             server.abort();
         });
+    }
+
+    #[test]
+    fn recipe_fallback_resolves_blueprint_name_and_icon_sources() {
+        let items = vec![warmon_domain::CatalogItem {
+            internal_path: warmon_domain::InternalPath::normalize_lossy(
+                "/Lotus/Types/Restoratives/Consumable/InfestedBaitBall",
+            ),
+            name_en: "Pherliac Pods".to_owned(),
+            localized_names: std::collections::BTreeMap::new(),
+            category: "Gear".to_owned(),
+            texture_path: Some(
+                "/Lotus/Interface/Icons/StoreIcons/Gear/Spawners/BallSpawnerInfestedBait.png!00_test"
+                    .to_owned(),
+            ),
+            vaulted: false,
+            mastery_req: None,
+            max_rank: None,
+            ducats: None,
+            tradable: false,
+            extra: serde_json::json!({}),
+        }];
+        let recipes = vec![warmon_domain::CatalogRecipe {
+            recipe_path: warmon_domain::InternalPath::normalize_lossy(
+                "/Lotus/Types/Recipes/Components/InfestedBaitBallBlueprint",
+            ),
+            result_path: warmon_domain::InternalPath::normalize_lossy(
+                "/Lotus/Types/Restoratives/Consumable/InfestedBaitBall",
+            ),
+            result_count: 1,
+            build_time_sec: None,
+            build_price: None,
+            ingredients: Vec::new(),
+            extra: serde_json::Value::Null,
+        }];
+        let mut icon_paths = HashMap::new();
+        let result_icon = PathBuf::from("ball_spawner.png");
+        icon_paths.insert(
+            "/Lotus/Types/Restoratives/Consumable/InfestedBaitBall".to_owned(),
+            result_icon.clone(),
+        );
+        let cat = CatalogState {
+            item_count: items.len(),
+            recipe_count: recipes.len(),
+            items_by_path: Arc::new(CatalogState::build_index(&items)),
+            items: Arc::new(items),
+            recipes_by_path: Arc::new(CatalogState::build_recipe_index(&recipes)),
+            recipes: Arc::new(recipes),
+            icon_paths,
+            ..CatalogState::default()
+        };
+
+        let bp = "/Lotus/Types/Recipes/Components/InfestedBaitBallBlueprint";
+        assert_eq!(cat.display_name_for(bp), "Pherliac Pods Blueprint");
+        assert_eq!(
+            cat.lookup_icon_sources(bp).0.as_deref(),
+            Some(
+                "/Lotus/Interface/Icons/StoreIcons/Gear/Spawners/BallSpawnerInfestedBait.png!00_test"
+            )
+        );
+        assert_eq!(cat.local_icon_for(bp), Some(&result_icon));
     }
 }

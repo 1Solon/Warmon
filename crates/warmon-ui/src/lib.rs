@@ -17,7 +17,9 @@ pub mod views;
 
 use std::sync::Arc;
 
-use gpui::{App, AppContext, Bounds, QuitMode, WindowBounds, WindowOptions, px, size};
+use gpui::{
+    App, AppContext, Bounds, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+};
 use warmon_app::AppHandle;
 
 use crate::router::Route;
@@ -67,6 +69,11 @@ pub fn run_gui_with_route(app_handle: Arc<AppHandle>, initial_route: Option<Rout
             let open_task = gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("WarMon".into()),
+                        appears_transparent: true,
+                        traffic_light_position: None,
+                    }),
                     ..Default::default()
                 },
                 cx,

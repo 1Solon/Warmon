@@ -3,10 +3,12 @@
 //! interactive Unveiled / Veiled / Riven Finder tabs, and search filtering.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
+use std::sync::Arc;
 
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, px,
+    StatefulInteractiveElement, Styled, div, px, uniform_list,
 };
 use gpui_kit::assets::IconName;
 use serde_json::Value;
@@ -16,6 +18,7 @@ use warmon_domain::{OwnedRiven, RivenGrade, compute_riven_endo_dissolve, grade_r
 use crate::components::{
     InspectorTarget, empty_state, format_compact, format_int, game_icon, kpi_card_with_icon,
     page_header_with_icon, polarity_icon_key, section_panel, status_pill, table_row_shell, ui_icon,
+    virtual_scroll_viewport,
 };
 use crate::shell::ShellRoot;
 use crate::theme::WarMonTheme;
@@ -149,11 +152,13 @@ fn parse_challenge_label(raw: Option<&str>) -> String {
     warmon_app::state::humanize_internal_path(s)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_rivens_view(
-    inv: &InventoryState,
-    catalog: &CatalogState,
+    inv: &Arc<InventoryState>,
+    catalog: &Arc<CatalogState>,
     view_state: &RivensViewState,
     search_slot: AnyElement,
+    content_width_px: f32,
     theme: &WarMonTheme,
     cx: &mut Context<ShellRoot>,
 ) -> AnyElement {
@@ -292,14 +297,17 @@ pub fn render_rivens_view(
 
     let body: AnyElement = match view_state.active_tab {
         0 => {
-            let matching: Vec<_> = unveiled
+            let matching: Vec<(usize, String)> = inv
+                .rivens
                 .iter()
-                .filter_map(|r| {
+                .enumerate()
+                .filter(|(_, r)| !r.is_veiled)
+                .filter_map(|(r_idx, r)| {
                     let weapon = riven_weapon_display(r, catalog);
                     if !q.is_empty() && !weapon.to_ascii_lowercase().contains(&q) {
                         return None;
                     }
-                    Some((*r, weapon))
+                    Some((r_idx, weapon))
                 })
                 .collect();
 
@@ -313,287 +321,349 @@ pub fn render_rivens_view(
                     ))
                     .into_any_element()
             } else {
-                let mut cards_grid = div().flex().flex_row().flex_wrap().gap(px(12.0));
-                let limit = view_state.visible_limit;
-                for (idx, (r, weapon)) in matching.iter().take(limit).enumerate() {
-                    let endo = compute_riven_endo_dissolve(
-                        r.mastery_req.unwrap_or(8),
-                        r.mod_rank,
-                        r.rerolls,
-                    );
-                    let buffs = parse_riven_stats(r.buffs_json.as_deref());
-                    let curses = parse_riven_stats(r.curse_json.as_deref());
-                    let avg_intensity = if buffs.is_empty() {
-                        0.5
-                    } else {
-                        buffs.iter().map(|(_, v)| v.abs().clamp(0.0, 1.0)).sum::<f64>()
-                            / buffs.len() as f64
-                    };
-                    let grade = grade_riven_intensity(avg_intensity);
-                    let grade_color = match grade {
-                        RivenGrade::S => theme.semantic.grade_s,
-                        RivenGrade::A => theme.semantic.grade_a,
-                        RivenGrade::B => theme.semantic.grade_b,
-                        RivenGrade::C => theme.semantic.grade_c,
-                        RivenGrade::D | RivenGrade::F => theme.semantic.grade_f,
-                    };
+                let cols = ((content_width_px / 300.0).floor() as u16)
+                    .clamp(1, 5)
+                    .min(matching.len().max(1) as u16);
+                let cols_usize = usize::from(cols.max(1));
+                let row_count = matching.len().div_ceil(cols_usize);
+                let matching = Arc::new(matching);
+                let inv = Arc::clone(inv);
+                let catalog = Arc::clone(catalog);
+                let sb_theme = theme.clone();
+                let theme = theme.clone();
+                let scroll_handle = view_state.scroll_handle.clone();
 
-                    let mut stats_col = div().flex().flex_col().gap(px(4.0)).p(px(12.0)).flex_1();
-                    if buffs.is_empty() && curses.is_empty() {
-                        stats_col = stats_col.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.palette.muted.to_gpui_rgb())
-                                .child("Decoded stats pending fingerprint metadata"),
-                        );
-                    } else {
-                        for (name, intensity) in &buffs {
-                            let sg = grade_riven_intensity(*intensity);
-                            let sg_col = match sg {
-                                RivenGrade::S => theme.semantic.grade_s,
-                                RivenGrade::A => theme.semantic.grade_a,
-                                RivenGrade::B => theme.semantic.grade_b,
-                                RivenGrade::C => theme.semantic.grade_c,
-                                RivenGrade::D | RivenGrade::F => theme.semantic.grade_f,
-                            };
-                            stats_col = stats_col.child(
-                                div()
+                let list = uniform_list(
+                    "rivens-virtual-grid",
+                    row_count,
+                    cx.processor(move |_this, range: Range<usize>, _window, cx| {
+                        let mut rendered_rows = Vec::with_capacity(range.len());
+
+                        for row_idx in range {
+                            let start = row_idx * cols_usize;
+                            let end = (start + cols_usize).min(matching.len());
+                            if start >= end {
+                                continue;
+                            }
+                            let mut grid_row =
+                                div().w_full().grid().grid_cols(cols).gap(px(12.0));
+
+                            for (col_offset, (r_idx, weapon)) in
+                                matching[start..end].iter().enumerate()
+                            {
+                                let Some(r) = inv.rivens.get(*r_idx) else {
+                                    continue;
+                                };
+                                let idx = start + col_offset;
+                                let endo = compute_riven_endo_dissolve(
+                                    r.mastery_req.unwrap_or(8),
+                                    r.mod_rank,
+                                    r.rerolls,
+                                );
+                                let buffs = parse_riven_stats(r.buffs_json.as_deref());
+                                let curses = parse_riven_stats(r.curse_json.as_deref());
+                                let avg_intensity = if buffs.is_empty() {
+                                    0.5
+                                } else {
+                                    buffs
+                                        .iter()
+                                        .map(|(_, v)| v.abs().clamp(0.0, 1.0))
+                                        .sum::<f64>()
+                                        / buffs.len() as f64
+                                };
+                                let grade = grade_riven_intensity(avg_intensity);
+                                let grade_color = match grade {
+                                    RivenGrade::S => theme.semantic.grade_s,
+                                    RivenGrade::A => theme.semantic.grade_a,
+                                    RivenGrade::B => theme.semantic.grade_b,
+                                    RivenGrade::C => theme.semantic.grade_c,
+                                    RivenGrade::D | RivenGrade::F => theme.semantic.grade_f,
+                                };
+
+                                let mut stats_col = div()
                                     .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme.palette.success.to_gpui_rgb())
-                                            .child(format!("+ {name}")),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(sg_col.to_gpui_rgb())
-                                            .child(format!(
-                                                "{} ({:.0}%)",
-                                                sg.as_str(),
-                                                intensity * 100.0
-                                            )),
-                                    ),
-                            );
-                        }
-                        for (name, intensity) in &curses {
-                            stats_col = stats_col.child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme.palette.danger.to_gpui_rgb())
-                                            .child(format!("- {name}")),
-                                    )
-                                    .child(
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .p(px(12.0))
+                                    .flex_1()
+                                    .overflow_hidden();
+                                if buffs.is_empty() && curses.is_empty() {
+                                    stats_col = stats_col.child(
                                         div()
                                             .text_xs()
                                             .text_color(theme.palette.muted.to_gpui_rgb())
-                                            .child(format!("{:.0}%", intensity * 100.0)),
-                                    ),
-                            );
-                        }
-                    }
+                                            .child("Decoded stats pending fingerprint metadata"),
+                                    );
+                                } else {
+                                    for (name, intensity) in &buffs {
+                                        let sg = grade_riven_intensity(*intensity);
+                                        let sg_col = match sg {
+                                            RivenGrade::S => theme.semantic.grade_s,
+                                            RivenGrade::A => theme.semantic.grade_a,
+                                            RivenGrade::B => theme.semantic.grade_b,
+                                            RivenGrade::C => theme.semantic.grade_c,
+                                            RivenGrade::D | RivenGrade::F => theme.semantic.grade_f,
+                                        };
+                                        stats_col = stats_col.child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(
+                                                            theme.palette.success.to_gpui_rgb(),
+                                                        )
+                                                        .child(format!("+ {name}")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(sg_col.to_gpui_rgb())
+                                                        .child(format!(
+                                                            "{} ({:.0}%)",
+                                                            sg.as_str(),
+                                                            intensity * 100.0
+                                                        )),
+                                                ),
+                                        );
+                                    }
+                                    for (name, intensity) in &curses {
+                                        stats_col = stats_col.child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(
+                                                            theme.palette.danger.to_gpui_rgb(),
+                                                        )
+                                                        .child(format!("- {name}")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_xs()
+                                                        .text_color(
+                                                            theme.palette.muted.to_gpui_rgb(),
+                                                        )
+                                                        .child(format!("{:.0}%", intensity * 100.0)),
+                                                ),
+                                        );
+                                    }
+                                }
 
-                    let oid = r.item_oid.clone();
-                    let w_name = weapon.clone();
-                    cards_grid = cards_grid.child(
-                        div()
-                            .id(format!("riven-card-{idx}"))
-                            .cursor_pointer()
-                            .flex()
-                            .flex_col()
-                            .justify_between()
-                            .w(px(286.0))
-                            .min_h(px(186.0))
-                            .rounded(px(10.0))
-                            .bg(theme.palette.surface.to_gpui_rgb())
-                            .border_1()
-                            .border_color(theme.semantic.presence_ingame.with_alpha(0.30))
-                            .hover(|s| {
-                                s.bg(theme.palette.elevated.to_gpui_rgb())
-                                    .border_color(theme.semantic.presence_ingame.with_alpha(0.75))
-                            })
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .h(px(2.0))
-                                    .w_full()
-                                    .bg(theme.semantic.presence_ingame.with_alpha(0.85)),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_inspector(
-                                    InspectorTarget::RivenDetail {
-                                        item_oid: oid.clone(),
-                                        weapon_name: w_name.clone(),
-                                    },
-                                    cx,
-                                );
-                            }))
-                            // Violet-obsidian Riven card header
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .justify_between()
-                                    .items_start()
-                                    .gap(px(8.0))
-                                    .p(px(11.0))
-                                    .bg(theme.bg_deep().to_gpui_rgb())
-                                    .border_b_1()
-                                    .border_color(theme.semantic.presence_ingame.with_alpha(0.22))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(3.0))
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(
-                                                        theme.palette.foreground.to_gpui_rgb(),
-                                                    )
-                                                    .child(weapon.clone()),
+                                let oid = r.item_oid.clone();
+                                let w_name = weapon.clone();
+                                grid_row = grid_row.child(
+                                    div()
+                                        .id(format!("riven-card-{idx}"))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .flex_col()
+                                        .justify_between()
+                                        .w_full()
+                                        .h(px(214.0))
+                                        .min_w_0()
+                                        .rounded(px(10.0))
+                                        .bg(theme.palette.surface.to_gpui_rgb())
+                                        .border_1()
+                                        .border_color(theme.semantic.presence_ingame.with_alpha(0.30))
+                                        .hover(|s| {
+                                            s.bg(theme.palette.elevated.to_gpui_rgb()).border_color(
+                                                theme.semantic.presence_ingame.with_alpha(0.75),
                                             )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap(px(6.0))
-                                                    .text_xs()
-                                                    .text_color(theme.palette.muted.to_gpui_rgb())
-                                                    .child(format!(
-                                                        "MR {} · Rank {}/8",
-                                                        r.mastery_req.unwrap_or(8),
-                                                        r.mod_rank
-                                                    ))
-                                                    .child(
-                                                        if let Some(pol_key) = r
-                                                            .polarity
-                                                            .as_deref()
-                                                            .and_then(polarity_icon_key)
-                                                        {
+                                        })
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h(px(2.0))
+                                                .w_full()
+                                                .bg(theme.semantic.presence_ingame.with_alpha(0.85)),
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open_inspector(
+                                                InspectorTarget::RivenDetail {
+                                                    item_oid: oid.clone(),
+                                                    weapon_name: w_name.clone(),
+                                                },
+                                                cx,
+                                            );
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .justify_between()
+                                                .items_start()
+                                                .gap(px(8.0))
+                                                .p(px(11.0))
+                                                .bg(theme.bg_deep().to_gpui_rgb())
+                                                .border_b_1()
+                                                .border_color(
+                                                    theme.semantic.presence_ingame.with_alpha(0.22),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(3.0))
+                                                        .min_w_0()
+                                                        .child(
+                                                            div()
+                                                                .truncate()
+                                                                .text_sm()
+                                                                .font_weight(FontWeight::BOLD)
+                                                                .text_color(
+                                                                    theme
+                                                                        .palette
+                                                                        .foreground
+                                                                        .to_gpui_rgb(),
+                                                                )
+                                                                .child(weapon.clone()),
+                                                        )
+                                                        .child(
                                                             div()
                                                                 .flex()
+                                                                .flex_row()
                                                                 .items_center()
-                                                                .justify_center()
-                                                                .size(px(18.0))
-                                                                .rounded(px(4.0))
-                                                                .bg(theme.palette.surface.to_gpui_rgb())
-                                                                .border_1()
-                                                                .border_color(theme.hairline_border())
-                                                                .child(game_icon(
-                                                                    catalog,
-                                                                    pol_key,
-                                                                    IconName::Sparkles,
-                                                                    12.0,
-                                                                    theme.palette.foreground,
-                                                                ))
-                                                                .into_any_element()
-                                                        } else {
-                                                            div()
-                                                                .child(
-                                                                    r.polarity
-                                                                        .as_deref()
-                                                                        .unwrap_or("—")
-                                                                        .trim_start_matches("AP_")
-                                                                        .to_owned(),
+                                                                .gap(px(6.0))
+                                                                .text_xs()
+                                                                .text_color(
+                                                                    theme
+                                                                        .palette
+                                                                        .muted
+                                                                        .to_gpui_rgb(),
                                                                 )
-                                                                .into_any_element()
-                                                        },
-                                                    ),
-                                            ),
-                                    )
-                                    .child(status_pill(
-                                        format!("Grade {}", grade.as_str()),
-                                        grade_color,
-                                    )),
-                            )
-                            .child(stats_col)
-                            // Obsidian footer with Rolls & Endo Dissolve
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .justify_between()
-                                    .items_center()
-                                    .px(px(11.0))
-                                    .py(px(7.0))
-                                    .bg(theme.bg_deep().with_alpha(0.55))
-                                    .border_t_1()
-                                    .border_color(theme.hairline_border())
-                                    .text_xs()
-                                    .child(status_pill(
-                                        format!("{} Rolls", r.rerolls),
-                                        theme.palette.accent,
-                                    ))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(4.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(theme.semantic.currency_endo.to_gpui_rgb())
-                                            .child(game_icon(
-                                                catalog,
-                                                "endo",
-                                                IconName::Zap,
-                                                13.0,
-                                                theme.semantic.currency_endo,
-                                            ))
-                                            .child(format_int(endo)),
-                                    ),
-                            ),
-                    );
-                }
+                                                                .child(format!(
+                                                                    "MR {} · Rank {}/8",
+                                                                    r.mastery_req.unwrap_or(8),
+                                                                    r.mod_rank
+                                                                ))
+                                                                .child(
+                                                                    if let Some(pol_key) = r
+                                                                        .polarity
+                                                                        .as_deref()
+                                                                        .and_then(polarity_icon_key)
+                                                                    {
+                                                                        div()
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .justify_center()
+                                                                            .size(px(18.0))
+                                                                            .rounded(px(4.0))
+                                                                            .bg(theme
+                                                                                .palette
+                                                                                .surface
+                                                                                .to_gpui_rgb())
+                                                                            .border_1()
+                                                                            .border_color(
+                                                                                theme
+                                                                                    .hairline_border(
+                                                                                    ),
+                                                                            )
+                                                                            .child(game_icon(
+                                                                                &catalog,
+                                                                                pol_key,
+                                                                                IconName::Sparkles,
+                                                                                12.0,
+                                                                                theme
+                                                                                    .palette
+                                                                                    .foreground,
+                                                                            ))
+                                                                            .into_any_element()
+                                                                    } else {
+                                                                        div()
+                                                                            .child(
+                                                                                r.polarity
+                                                                                    .as_deref()
+                                                                                    .unwrap_or("—")
+                                                                                    .trim_start_matches(
+                                                                                        "AP_",
+                                                                                    )
+                                                                                    .to_owned(),
+                                                                            )
+                                                                            .into_any_element()
+                                                                    },
+                                                                ),
+                                                        ),
+                                                )
+                                                .child(status_pill(
+                                                    format!("Grade {}", grade.as_str()),
+                                                    grade_color,
+                                                )),
+                                        )
+                                        .child(stats_col)
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .justify_between()
+                                                .items_center()
+                                                .px(px(11.0))
+                                                .py(px(7.0))
+                                                .bg(theme.bg_deep().with_alpha(0.55))
+                                                .border_t_1()
+                                                .border_color(theme.hairline_border())
+                                                .text_xs()
+                                                .child(status_pill(
+                                                    format!("{} Rolls", r.rerolls),
+                                                    theme.palette.accent,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(4.0))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(
+                                                            theme
+                                                                .semantic
+                                                                .currency_endo
+                                                                .to_gpui_rgb(),
+                                                        )
+                                                        .child(game_icon(
+                                                            &catalog,
+                                                            "endo",
+                                                            IconName::Zap,
+                                                            13.0,
+                                                            theme.semantic.currency_endo,
+                                                        ))
+                                                        .child(format_int(endo)),
+                                                ),
+                                        ),
+                                );
+                            }
 
-                let mut col = div().flex().flex_col().gap(px(12.0)).child(cards_grid);
-                if matching.len() > limit {
-                    let rem = matching.len() - limit;
-                    col = col.child(
-                        div().flex().justify_center().child(
-                            div()
-                                .id("rivens-show-more")
-                                .cursor_pointer()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .px(px(16.0))
-                                .py(px(7.0))
-                                .rounded(px(8.0))
-                                .bg(theme.palette.surface.to_gpui_rgb())
-                                .border_1()
-                                .border_color(theme.strong_border())
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.palette.primary.to_gpui_rgb())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.view_states.rivens.visible_limit += 60;
-                                    cx.notify();
-                                }))
-                                .child(ui_icon(IconName::ChevronDown, 14.0, theme.palette.primary))
-                                .child(format!("Show 60 More ({rem} remaining)")),
-                        ),
-                    );
-                }
-                col.into_any_element()
+                            rendered_rows.push(
+                                div()
+                                    .w_full()
+                                    .pb(px(12.0))
+                                    .child(grid_row)
+                                    .into_any_element(),
+                            );
+                        }
+
+                        rendered_rows
+                    }),
+                );
+                virtual_scroll_viewport(list, &scroll_handle, &sb_theme, false).into_any_element()
             }
         }
         1 => {
@@ -633,36 +703,52 @@ pub fn render_rivens_view(
                     );
                 }
             }
-            panel.into_any_element()
-        }
-        _ => section_panel(
-            theme,
-            IconName::Search,
-            "WFM Riven Finder & Deep 6-Pass Scan",
-            Some(status_pill("12 req/min budget · Burst 3", theme.palette.accent)),
-        )
-        .child(
             div()
-                .p(px(16.0))
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .text_xs()
-                        .child("Dedicated Riven auction search sub-bucket (`12 req/min`, burst `3`, 5-minute TTL cache) keeps normal WFM order browsing unaffected."),
+                .id("rivens-veiled-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(panel)
+                .into_any_element()
+        }
+        _ => div()
+            .id("rivens-finder-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(
+                section_panel(
+                    theme,
+                    IconName::Search,
+                    "WFM Riven Finder & Deep 6-Pass Scan",
+                    Some(status_pill("12 req/min budget · Burst 3", theme.palette.accent)),
                 )
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(theme.palette.muted.to_gpui_rgb())
-                        .child("Connect your warframe.market account in Market to run Deep 6-Pass Riven Scans and compare live buyout prices."),
+                        .p(px(16.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .child("Dedicated Riven auction search sub-bucket (`12 req/min`, burst `3`, 5-minute TTL cache) keeps normal WFM order browsing unaffected."),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.palette.muted.to_gpui_rgb())
+                                .child("Connect your warframe.market account in Market to run Deep 6-Pass Riven Scans and compare live buyout prices."),
+                        ),
                 ),
-        )
-        .into_any_element(),
+            )
+            .into_any_element(),
     };
 
     div()
+        .w_full()
+        .flex_1()
+        .min_h_0()
         .flex()
         .flex_col()
         .gap(px(12.0))

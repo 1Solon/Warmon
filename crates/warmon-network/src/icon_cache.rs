@@ -239,6 +239,23 @@ pub const OFFICIAL_WARFRAME_UI_ICONS: &[(&str, &str)] = &[
         "foundry_crafted",
         "https://wiki.warframe.com/w/Special:FilePath/IconCrafted(xWhite).png",
     ),
+    // Official Warframe Inventory Category Tabs (64px pure-white glyphs, Lanczos-scaled for crispness)
+    (
+        "inv_cat_mods_v2",
+        "https://wiki.warframe.com/w/Special:FilePath/Equipment02ModsandcoresIcon(xWhite).png",
+    ),
+    (
+        "inv_cat_arcanes_v2",
+        "https://wiki.warframe.com/w/Special:FilePath/IconArcane(xWhite).png",
+    ),
+    (
+        "inv_cat_misc_v2",
+        "https://wiki.warframe.com/w/Special:FilePath/Equipment04ComponentsIcon(xWhite).png",
+    ),
+    (
+        "inv_cat_sets_v2",
+        "https://wiki.warframe.com/w/Special:FilePath/IconBundle(xWhite).png",
+    ),
 ];
 
 /// Optional RGB tint applied once at disk-cache write time for white-mask Warframe HUD glyphs.
@@ -457,13 +474,21 @@ impl IconFetcher {
         }
         let bytes = resp.bytes().await.ok()?;
         let ext = detect_image_ext(&bytes)?;
-        let final_bytes: Vec<u8> = if ext == "png"
+        let mut final_bytes: Vec<u8> = if ext == "png"
             && let Some(rgb) = ui_icon_tint(stem)
         {
             tint_png_rgb(&bytes, rgb).unwrap_or_else(|| bytes.to_vec())
         } else {
             bytes.to_vec()
         };
+        // GPUI shrinks PNGs without smoothing; pre-scale oversized `inv_cat_*` glyphs to 48px
+        // (2× display size) with Lanczos3 so thin lines stay crisp at 20px.
+        if ext == "png"
+            && stem.starts_with("inv_cat_")
+            && let Some(scaled) = downscale_png_lanczos(&final_bytes, 48)
+        {
+            final_bytes = scaled;
+        }
         let _ = fs::create_dir_all(cache_dir);
         let final_path = cache_dir.join(format!("{stem}.{ext}"));
         if !final_path.exists() {
@@ -490,6 +515,19 @@ pub fn tint_png_rgb(png_bytes: &[u8], rgb: [u8; 3]) -> Option<Vec<u8>> {
     image::DynamicImage::ImageRgba8(rgba)
         .write_to(&mut out, ImageFormat::Png)
         .ok()?;
+    Some(out.into_inner())
+}
+
+/// If `png_bytes` decodes to a PNG larger than `max_dim` on either axis, downscale it with
+/// Lanczos3 filtering so small HUD/category glyphs retain crisp lines in GPUI.
+pub fn downscale_png_lanczos(png_bytes: &[u8], max_dim: u32) -> Option<Vec<u8>> {
+    let img = image::load_from_memory_with_format(png_bytes, ImageFormat::Png).ok()?;
+    if img.width() <= max_dim && img.height() <= max_dim {
+        return None;
+    }
+    let resized = img.resize(max_dim, max_dim, FilterType::Lanczos3);
+    let mut out = Cursor::new(Vec::with_capacity(4 * 1024));
+    resized.write_to(&mut out, ImageFormat::Png).ok()?;
     Some(out.into_inner())
 }
 

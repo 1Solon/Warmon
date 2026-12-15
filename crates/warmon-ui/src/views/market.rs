@@ -2,9 +2,13 @@
 //! 5 tabs (`Browse` + searchable Tradable Catalog card grid & Ayatan Endo/Plat with official icons,
 //! `Sell`, `Buy`, `My Rivens`, `Alerts`), Red/Amber inventory-backing warnings, and click-to-inspect.
 
+use std::ops::Range;
+use std::sync::Arc;
+
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement,
-    StatefulInteractiveElement, Styled, StyledImage, div, img, px,
+    StatefulInteractiveElement, Styled, StyledImage, UniformListScrollHandle, div, img, px,
+    uniform_list,
 };
 use gpui_kit::assets::IconName;
 use warmon_app::{AlertsState, CatalogState, InventoryState, MarketState};
@@ -12,7 +16,7 @@ use warmon_domain::{MyMarketOrder, RepriceStrategy, compute_reprice_target};
 
 use crate::components::{
     InspectorTarget, category_accent, empty_state, format_int, game_icon, kpi_card,
-    kpi_card_with_icon, section_panel, status_pill, table_row_shell,
+    kpi_card_with_icon, section_panel, status_pill, table_row_shell, virtual_scroll_viewport,
 };
 use crate::image_cache::WarMonImageCache;
 use crate::router::MarketTab;
@@ -95,10 +99,12 @@ pub fn render_market_view(
     tab: MarketTab,
     market: &MarketState,
     inv: &InventoryState,
-    catalog: &CatalogState,
+    catalog: &Arc<CatalogState>,
     alerts: &AlertsState,
     search_query: &str,
+    browse_scroll: &UniformListScrollHandle,
     search_slot: AnyElement,
+    content_width_px: f32,
     theme: &WarMonTheme,
     cx: &mut Context<ShellRoot>,
 ) -> (AnyElement, Vec<String>) {
@@ -168,34 +174,38 @@ pub fn render_market_view(
         );
     }
 
-    let mut missing_icons = Vec::new();
+    let missing_icons = Vec::new();
     let q = search_query.trim().to_ascii_lowercase();
 
     match tab {
         MarketTab::Browse => {
             root = root.child(search_slot);
-            let tradables: Vec<_> = catalog
+            let tradable_indices: Vec<usize> = catalog
                 .items
                 .iter()
-                .filter(|it| it.tradable || it.ducats.is_some())
-                .filter(|it| {
+                .enumerate()
+                .filter(|(_, it)| it.tradable || it.ducats.is_some())
+                .filter(|(_, it)| {
                     q.is_empty()
                         || it.name_en.to_ascii_lowercase().contains(&q)
                         || it.category.to_ascii_lowercase().contains(&q)
                 })
-                .take(48)
+                .map(|(idx, _)| idx)
                 .collect();
 
             let mut browse_panel = section_panel(
                 theme,
                 IconName::Store,
-                format!("Tradable Catalog ({} shown)", tradables.len()),
+                format!(
+                    "Tradable Catalog ({} items)",
+                    format_int(tradable_indices.len() as i64)
+                ),
                 Some(status_pill(
                     "Click any card for item details",
                     theme.palette.muted,
                 )),
             );
-            if tradables.is_empty() {
+            if tradable_indices.is_empty() {
                 browse_panel = browse_panel.child(empty_state(
                     IconName::Store,
                     "No Matching Tradable Items",
@@ -203,158 +213,240 @@ pub fn render_market_view(
                     theme,
                 ));
             } else {
-                let mut cards = div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(10.0))
-                    .p(px(12.0));
-                for (idx, item) in tradables.iter().enumerate() {
-                    let path_str = item.internal_path.as_str();
-                    if catalog.local_icon_for(path_str).is_none() {
-                        missing_icons.push(path_str.to_owned());
-                    }
-                    let accent = category_accent(&item.category, theme);
-                    let inspect_path = item.internal_path.clone();
-                    let inspect_item = (*item).clone();
+                let inner_w = (content_width_px - 24.0).max(200.0);
+                let cols = ((inner_w / 196.0).floor() as u16)
+                    .clamp(1, 8)
+                    .min(tradable_indices.len().max(1) as u16);
+                let cols_usize = usize::from(cols.max(1));
+                let row_count = tradable_indices.len().div_ceil(cols_usize);
+                let tradable_indices = Arc::new(tradable_indices);
+                let catalog = Arc::clone(catalog);
+                let sb_theme = theme.clone();
+                let theme = theme.clone();
+                let scroll_handle = browse_scroll.clone();
 
-                    let art_el: AnyElement =
-                        if let Some(local_path) = catalog.local_icon_for(path_str) {
-                            img(local_path.clone())
-                                .size(px(56.0))
-                                .object_fit(ObjectFit::Contain)
-                                .into_any_element()
-                        } else {
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .size(px(40.0))
-                                .rounded(px(8.0))
-                                .bg(accent.with_alpha(0.14))
-                                .border_1()
-                                .border_color(accent.with_alpha(0.35))
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(accent.to_gpui_rgb())
-                                .child(WarMonImageCache::fallback_glyph(&item.category))
-                                .into_any_element()
-                        };
+                browse_panel = browse_panel.child(
+                    div().p(px(12.0)).child(
+                        virtual_scroll_viewport(
+                            uniform_list(
+                                "market-browse-virtual-grid",
+                                row_count,
+                                cx.processor(move |this, range: Range<usize>, _window, cx| {
+                                    let mut batch_icons = Vec::new();
+                                    let mut rendered_rows = Vec::with_capacity(range.len());
 
-                    cards = cards.child(
-                        div()
-                            .id(format!("mkt-browse-{idx}"))
-                            .cursor_pointer()
-                            .flex()
-                            .flex_col()
-                            .justify_between()
-                            .w(px(184.0))
-                            .min_h(px(166.0))
-                            .rounded(px(9.0))
-                            .bg(theme.bg_deep().to_gpui_rgb())
-                            .border_1()
-                            .border_color(theme.hairline_border())
-                            .hover(|s| {
-                                s.bg(theme.palette.elevated.to_gpui_rgb())
-                                    .border_color(theme.strong_border())
-                            })
-                            .overflow_hidden()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_inspector(
-                                    InspectorTarget::ItemDetail {
-                                        internal_path: inspect_path.clone(),
-                                        item: Some(inspect_item.clone()),
-                                    },
-                                    cx,
-                                );
-                            }))
-                            .child(
-                                div()
-                                    .relative()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .h(px(78.0))
-                                    .w_full()
-                                    .bg(theme.palette.surface.to_gpui_rgb())
-                                    .border_b_1()
-                                    .border_color(theme.hairline_border())
-                                    .child(art_el)
-                                    .child(if item.vaulted {
-                                        div()
-                                            .absolute()
-                                            .top(px(6.0))
-                                            .right(px(6.0))
-                                            .child(status_pill("V", theme.semantic.badge_vaulted))
-                                            .into_any_element()
-                                    } else {
-                                        div().into_any_element()
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .p(px(9.0))
-                                    .flex_1()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.palette.foreground.to_gpui_rgb())
-                                    .child(item.name_en.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .px(px(9.0))
-                                    .py(px(6.0))
-                                    .bg(theme.palette.surface.with_alpha(0.65))
-                                    .border_t_1()
-                                    .border_color(theme.hairline_border())
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(accent.to_gpui_rgb())
-                                            .child(item.category.clone()),
-                                    )
-                                    .child(if let Some(d) = item.ducats {
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(3.0))
-                                            .child(game_icon(
-                                                catalog,
-                                                "ducats",
-                                                IconName::Sparkles,
-                                                12.0,
-                                                theme.semantic.currency_ducats,
-                                            ))
-                                            .child(
+                                    for row_idx in range {
+                                        let start = row_idx * cols_usize;
+                                        let end = (start + cols_usize).min(tradable_indices.len());
+                                        if start >= end {
+                                            continue;
+                                        }
+                                        let mut grid_row =
+                                            div().w_full().grid().grid_cols(cols).gap(px(10.0));
+                                        for (col_offset, &item_idx) in
+                                            tradable_indices[start..end].iter().enumerate()
+                                        {
+                                            let Some(item) = catalog.items.get(item_idx) else {
+                                                continue;
+                                            };
+                                            let idx = start + col_offset;
+                                            let path_str = item.internal_path.as_str();
+                                            if catalog.local_icon_for(path_str).is_none() {
+                                                batch_icons.push(path_str.to_owned());
+                                            }
+                                            let accent = category_accent(&item.category, &theme);
+                                            let inspect_path = item.internal_path.clone();
+                                            let inspect_item = item.clone();
+
+                                            let art_el: AnyElement = if let Some(local_path) =
+                                                catalog.local_icon_for(path_str)
+                                            {
+                                                img(local_path.clone())
+                                                    .size(px(56.0))
+                                                    .object_fit(ObjectFit::Contain)
+                                                    .into_any_element()
+                                            } else {
                                                 div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .size(px(40.0))
+                                                    .rounded(px(8.0))
+                                                    .bg(accent.with_alpha(0.14))
+                                                    .border_1()
+                                                    .border_color(accent.with_alpha(0.35))
                                                     .text_xs()
                                                     .font_weight(FontWeight::BOLD)
-                                                    .text_color(
-                                                        theme
-                                                            .semantic
-                                                            .currency_ducats
-                                                            .to_gpui_rgb(),
+                                                    .text_color(accent.to_gpui_rgb())
+                                                    .child(WarMonImageCache::fallback_glyph(
+                                                        &item.category,
+                                                    ))
+                                                    .into_any_element()
+                                            };
+
+                                            grid_row = grid_row.child(
+                                                div()
+                                                    .id(format!("mkt-browse-{idx}"))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .justify_between()
+                                                    .w_full()
+                                                    .h(px(170.0))
+                                                    .min_w_0()
+                                                    .rounded(px(9.0))
+                                                    .bg(theme.bg_deep().to_gpui_rgb())
+                                                    .border_1()
+                                                    .border_color(theme.hairline_border())
+                                                    .hover(|s| {
+                                                        s.bg(theme.palette.elevated.to_gpui_rgb())
+                                                            .border_color(theme.strong_border())
+                                                    })
+                                                    .overflow_hidden()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.open_inspector(
+                                                            InspectorTarget::ItemDetail {
+                                                                internal_path: inspect_path.clone(),
+                                                                item: Some(inspect_item.clone()),
+                                                            },
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child(
+                                                        div()
+                                                            .relative()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .h(px(78.0))
+                                                            .w_full()
+                                                            .bg(theme.palette.surface.to_gpui_rgb())
+                                                            .border_b_1()
+                                                            .border_color(theme.hairline_border())
+                                                            .child(art_el)
+                                                            .child(if item.vaulted {
+                                                                div()
+                                                                    .absolute()
+                                                                    .top(px(6.0))
+                                                                    .right(px(6.0))
+                                                                    .child(status_pill(
+                                                                        "V",
+                                                                        theme
+                                                                            .semantic
+                                                                            .badge_vaulted,
+                                                                    ))
+                                                                    .into_any_element()
+                                                            } else {
+                                                                div().into_any_element()
+                                                            }),
                                                     )
-                                                    .child(d.to_string()),
-                                            )
-                                            .into_any_element()
-                                    } else {
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.palette.muted.to_gpui_rgb())
-                                            .child("—")
-                                            .into_any_element()
-                                    }),
+                                                    .child(
+                                                        div()
+                                                            .p(px(9.0))
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(
+                                                                theme
+                                                                    .palette
+                                                                    .foreground
+                                                                    .to_gpui_rgb(),
+                                                            )
+                                                            .child(item.name_en.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .px(px(9.0))
+                                                            .py(px(6.0))
+                                                            .bg(theme
+                                                                .palette
+                                                                .surface
+                                                                .with_alpha(0.65))
+                                                            .border_t_1()
+                                                            .border_color(theme.hairline_border())
+                                                            .child(
+                                                                div()
+                                                                    .truncate()
+                                                                    .text_xs()
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(
+                                                                        accent.to_gpui_rgb(),
+                                                                    )
+                                                                    .child(item.category.clone()),
+                                                            )
+                                                            .child(if let Some(d) = item.ducats {
+                                                                div()
+                                                                    .flex()
+                                                                    .flex_row()
+                                                                    .items_center()
+                                                                    .gap(px(3.0))
+                                                                    .child(game_icon(
+                                                                        &catalog,
+                                                                        "ducats",
+                                                                        IconName::Sparkles,
+                                                                        12.0,
+                                                                        theme
+                                                                            .semantic
+                                                                            .currency_ducats,
+                                                                    ))
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .font_weight(
+                                                                                FontWeight::BOLD,
+                                                                            )
+                                                                            .text_color(
+                                                                                theme
+                                                                                    .semantic
+                                                                                    .currency_ducats
+                                                                                    .to_gpui_rgb(),
+                                                                            )
+                                                                            .child(d.to_string()),
+                                                                    )
+                                                                    .into_any_element()
+                                                            } else {
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(
+                                                                        theme
+                                                                            .palette
+                                                                            .muted
+                                                                            .to_gpui_rgb(),
+                                                                    )
+                                                                    .child("—")
+                                                                    .into_any_element()
+                                                            }),
+                                                    ),
+                                            );
+                                        }
+                                        rendered_rows.push(
+                                            div()
+                                                .w_full()
+                                                .pb(px(10.0))
+                                                .child(grid_row)
+                                                .into_any_element(),
+                                        );
+                                    }
+
+                                    if !batch_icons.is_empty() {
+                                        this.enqueue_missing_icons(batch_icons);
+                                    }
+                                    rendered_rows
+                                }),
                             ),
-                    );
-                }
-                browse_panel = browse_panel.child(cards);
+                            &scroll_handle,
+                            &sb_theme,
+                            false,
+                        )
+                        .h(px(460.0)),
+                    ),
+                );
             }
 
             let mut ayatan_panel = section_panel(
