@@ -2,10 +2,11 @@
 //! KPI cards, progress bars, countdown leaves, and unified right-hand Inspector Sheet.
 
 use gpui::{
-    AnyElement, Div, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement, Styled,
-    StyledImage, div, img, px, svg,
+    AnyElement, Div, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement,
+    SharedString, Styled, StyledImage, UniformList, UniformListScrollHandle, div, img, px, svg,
 };
 use gpui_kit::assets::IconName;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode};
 use warmon_app::{CatalogState, InventoryState};
 use warmon_domain::{CatalogItem, CatalogRelic, InternalPath};
 
@@ -14,12 +15,84 @@ use crate::theme::{HexColor, WarMonTheme};
 
 /// Render a crisp Lucide SVG vector icon from `gpui_kit::assets::AllAssets`.
 pub fn ui_icon(name: IconName, size_px: f32, color: HexColor) -> AnyElement {
+    tinted_svg(name.path(), size_px, color)
+}
+
+/// Render an embedded SVG asset with an explicit `text_color` so GPUI never defaults it to
+/// transparent. All `warmon-ui` SVG rendering routes through this helper or `IconName` (`RenderOnce`).
+pub fn tinted_svg(
+    asset_path: impl Into<SharedString>,
+    size_px: f32,
+    color: HexColor,
+) -> AnyElement {
     svg()
-        .path(name.path())
+        .path(asset_path)
         .flex_shrink_0()
         .size(px(size_px))
         .text_color(color.to_gpui_rgb())
         .into_any_element()
+}
+
+/// Themed, draggable right-edge vertical scrollbar attached to any GPUI scroll handle.
+pub fn vertical_scrollbar(
+    scroll_handle: &(impl ScrollbarHandle + Clone),
+    theme: &WarMonTheme,
+    square: bool,
+) -> Scrollbar {
+    let radius = if square { px(0.0) } else { px(3.0) };
+    let track_bg = theme.bg_deep().with_alpha(0.55);
+    let track_border = theme.hairline_border();
+    let thumb_bg = theme.palette.muted.with_alpha(0.48);
+    let thumb_hover = theme.palette.primary.with_alpha(0.75);
+    let thumb_active = theme.palette.primary.to_hsla();
+
+    Scrollbar::vertical(scroll_handle)
+        .mode(ScrollbarMode::Always)
+        .styles(move |styles| {
+            styles
+                .track(|s| s.width(px(10.0)).bg(track_bg).border_color(track_border))
+                .track_hover(|s| s.width(px(10.0)).bg(track_bg).border_color(track_border))
+                .track_active(|s| s.width(px(10.0)).bg(track_bg).border_color(track_border))
+                .thumb(|s| {
+                    s.width(px(6.0))
+                        .inset(px(2.0))
+                        .radius(radius)
+                        .min_length(px(28.0))
+                        .bg(thumb_bg)
+                })
+                .thumb_hover(|s| {
+                    s.width(px(6.0))
+                        .inset(px(2.0))
+                        .radius(radius)
+                        .min_length(px(28.0))
+                        .bg(thumb_hover)
+                })
+                .thumb_active(|s| {
+                    s.width(px(6.0))
+                        .inset(px(2.0))
+                        .radius(radius)
+                        .min_length(px(28.0))
+                        .bg(thumb_active)
+                })
+        })
+}
+
+/// Bounded viewport wrapping a virtualized `uniform_list` with a dedicated right-edge vertical
+/// scrollbar and `14px` right clearance so the scrollbar never overlaps cards or buttons.
+pub fn virtual_scroll_viewport(
+    list: UniformList,
+    scroll_handle: &UniformListScrollHandle,
+    theme: &WarMonTheme,
+    square: bool,
+) -> Div {
+    div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_hidden()
+        .child(list.track_scroll(scroll_handle).size_full().pr(px(14.0)))
+        .child(vertical_scrollbar(scroll_handle, theme, square))
 }
 
 /// Render an official cached Warframe game icon (`platinum`, `ducats`, `nav_foundry`, `relic_axi`,
@@ -247,7 +320,7 @@ pub fn category_accent(category: &str, theme: &WarMonTheme) -> HexColor {
     }
 }
 
-/// Unified right-hand slide-over inspector target (`ADR-0006` / `06-app-shell-theming-and-i18n.md §2`).
+/// Unified detail modal target opened when clicking a card across any view.
 #[derive(Debug, Clone)]
 pub enum InspectorTarget {
     ItemDetail {
@@ -265,6 +338,16 @@ pub enum InspectorTarget {
         item_oid: String,
         weapon_name: String,
     },
+}
+
+/// Modal header title for a given `InspectorTarget`.
+pub const fn inspector_modal_title(target: &InspectorTarget) -> &'static str {
+    match target {
+        InspectorTarget::ItemDetail { .. } => "Item Details",
+        InspectorTarget::RelicDetail { .. } => "Relic Drop Table",
+        InspectorTarget::EnemyDetail { .. } => "Enemy Drop Table",
+        InspectorTarget::RivenDetail { .. } => "Riven Details",
+    }
 }
 
 /// Modern soft-tinted status pill (`14%` tint fill + `32%` border + crisp foreground color).
@@ -662,7 +745,7 @@ pub fn table_row_shell(index: usize, theme: &WarMonTheme) -> Div {
         .hover(|s| s.bg(theme.bg_hover().to_gpui_rgb()))
 }
 
-/// Render the unified right-hand inspector sheet body for `InspectorTarget`.
+/// Render the unified detail modal body for `InspectorTarget`.
 pub fn render_inspector_body(
     target: &InspectorTarget,
     catalog: &CatalogState,

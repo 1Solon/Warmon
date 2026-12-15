@@ -1,6 +1,6 @@
 [alias]
-dev = "run --package xtask -- dev"
-xtask = "run --package xtask --"
+dev = "run --package xtask --target-dir target/dev-xtask -- dev"
+xtask = "run --package xtask --target-dir target/xtask --"
 test-headless = "test --workspace --exclude warmon-ui"
 
 [target.x86_64-pc-windows-msvc]

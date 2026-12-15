@@ -19,6 +19,8 @@ pub mod wiki;
 pub mod world;
 
 use std::collections::{HashMap, HashSet};
+
+use gpui::UniformListScrollHandle;
 use warmon_domain::{
     ChecklistUserPeriod, FoundryStatus, InternalPath, RelicPlannerRow, RelicQuality,
 };
@@ -26,40 +28,69 @@ use warmon_domain::{
 use crate::components::MasterySummary;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InventoryCategoryTab {
+    #[default]
+    AllParts,
+    Relics,
+    Mods,
+    Arcanes,
+    Misc,
+    Sets,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum InventorySortCol {
     #[default]
+    Amount,
     Name,
-    Category,
-    Quantity,
+    Platinum,
     Ducats,
-    Sellable,
+}
+
+impl InventorySortCol {
+    pub const ALL: [Self; 4] = [Self::Amount, Self::Platinum, Self::Ducats, Self::Name];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Amount => "Amount",
+            Self::Name => "Name",
+            Self::Platinum => "Platinum",
+            Self::Ducats => "Ducats",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct InventoryViewState {
-    pub active_tab: usize,
+    pub active_tab: InventoryCategoryTab,
     pub search_query: String,
-    pub grid_mode: bool,
-    pub safe_to_sell_only: bool,
+    pub filters_open: bool,
+    pub sort_menu_open: bool,
     pub vaulted_only: bool,
+    pub unvaulted_only: bool,
     pub tradable_only: bool,
+    pub blueprints_only: bool,
+    pub prime_only: bool,
     pub sort_col: InventorySortCol,
     pub sort_desc: bool,
-    pub visible_limit: usize,
+    pub scroll_handle: UniformListScrollHandle,
 }
 
 impl Default for InventoryViewState {
     fn default() -> Self {
         Self {
-            active_tab: 0,
+            active_tab: InventoryCategoryTab::AllParts,
             search_query: String::new(),
-            grid_mode: true,
-            safe_to_sell_only: false,
+            filters_open: false,
+            sort_menu_open: false,
             vaulted_only: false,
+            unvaulted_only: false,
             tradable_only: false,
-            sort_col: InventorySortCol::Ducats,
+            blueprints_only: false,
+            prime_only: false,
+            sort_col: InventorySortCol::Amount,
             sort_desc: true,
-            visible_limit: 48,
+            scroll_handle: UniformListScrollHandle::new(),
         }
     }
 }
@@ -140,7 +171,7 @@ pub struct FoundryViewState {
     pub favorites_only: bool,
     pub hide_vaulted: bool,
     pub favorites: HashSet<String>,
-    pub visible_limit: usize,
+    pub scroll_handle: UniformListScrollHandle,
     pub cache: FoundryCache,
 }
 
@@ -158,7 +189,7 @@ impl FoundryViewState {
             favorites_only: false,
             hide_vaulted: false,
             favorites: HashSet::new(),
-            visible_limit: 48,
+            scroll_handle: UniformListScrollHandle::new(),
             cache: FoundryCache::default(),
         }
     }
@@ -180,7 +211,7 @@ pub struct MasteryViewState {
     pub category_filter: Option<&'static str>,
     pub unmastered_only: bool,
     pub search_query: String,
-    pub visible_limit: usize,
+    pub scroll_handle: UniformListScrollHandle,
     pub cache: MasteryCache,
 }
 
@@ -192,7 +223,7 @@ impl MasteryViewState {
             category_filter: None,
             unmastered_only: false,
             search_query: String::new(),
-            visible_limit: 48,
+            scroll_handle: UniformListScrollHandle::new(),
             cache: MasteryCache::default(),
         }
     }
@@ -226,7 +257,7 @@ pub struct RelicsViewState {
     pub quality: RelicQuality,
     pub squad_size: u8,
     pub search_query: String,
-    pub visible_limit: usize,
+    pub scroll_handle: UniformListScrollHandle,
     pub cache: RelicsCache,
 }
 
@@ -240,7 +271,7 @@ impl Default for RelicsViewState {
             quality: RelicQuality::Radiant,
             squad_size: 4,
             search_query: String::new(),
-            visible_limit: 48,
+            scroll_handle: UniformListScrollHandle::new(),
             cache: RelicsCache::default(),
         }
     }
@@ -251,7 +282,7 @@ pub struct RivensViewState {
     /// `0` = Unveiled, `1` = Veiled, `2` = Riven Finder.
     pub active_tab: usize,
     pub search_query: String,
-    pub visible_limit: usize,
+    pub scroll_handle: UniformListScrollHandle,
 }
 
 impl Default for RivensViewState {
@@ -259,7 +290,7 @@ impl Default for RivensViewState {
         Self {
             active_tab: 0,
             search_query: String::new(),
-            visible_limit: 60,
+            scroll_handle: UniformListScrollHandle::new(),
         }
     }
 }
@@ -275,6 +306,7 @@ pub struct ViewStates {
     /// `"7D"`, `"30D"`, `"90D"`, `"YoY"`, `"All"`.
     pub market_analysis_range: &'static str,
     pub market_search: String,
+    pub market_browse_scroll: UniformListScrollHandle,
 }
 
 impl Default for ViewStates {
@@ -288,6 +320,7 @@ impl Default for ViewStates {
             rivens: RivensViewState::default(),
             market_analysis_range: "30D",
             market_search: String::new(),
+            market_browse_scroll: UniformListScrollHandle::new(),
         }
     }
 }

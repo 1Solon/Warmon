@@ -29,6 +29,7 @@ const NAV_ICONS: &[(&str, &[u8])] = &[
     nav_asset!("rivens.png"),
     nav_asset!("run_analysis.png"),
     nav_asset!("settings.png"),
+    nav_asset!("lotus_crest.svg"),
 ];
 
 /// WarMon's asset source: bundled nav icons first, then `gpui_kit`'s icons.
@@ -60,7 +61,24 @@ mod tests {
 
     #[test]
     fn lucide_icons_still_load_through_the_layered_source() {
-        let path = gpui_kit::assets::IconName::Settings.path();
-        assert!(WarMonAssets.load(&path).expect("load").is_some());
+        for icon in [
+            gpui_kit::assets::IconName::Settings,
+            gpui_kit::assets::IconName::WindowMinimize,
+            gpui_kit::assets::IconName::WindowMaximize,
+            gpui_kit::assets::IconName::WindowRestore,
+            gpui_kit::assets::IconName::WindowClose,
+        ] {
+            let path = icon.path();
+            let bytes = WarMonAssets
+                .load(&path)
+                .expect("load")
+                .expect("icon asset must exist");
+            assert!(!bytes.is_empty(), "icon {path} must be non-empty");
+        }
+        let crest = WarMonAssets
+            .load("nav/lotus_crest.svg")
+            .expect("load crest")
+            .expect("lotus_crest.svg must exist");
+        assert!(!crest.is_empty());
     }
 }

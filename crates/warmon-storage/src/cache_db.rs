@@ -785,6 +785,52 @@ impl CacheDb {
         .map_err(Into::into)
     }
 
+    /// Load all cached `wfm_price_snapshots` rows for instant startup valuation in UI slices.
+    pub fn load_all_price_snapshots(&self) -> Result<Vec<PriceSnapshot>, StorageError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT market_slug, mod_rank, subtype, top_sell_json, top_buy_json, live_min_sell, live_max_buy, wa_price_48h, median_48h, volume_48h, hydrated_at_ms, priority_tier
+             FROM wfm_price_snapshots",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let slug_raw: String = r.get(0)?;
+            let mod_rank: i32 = r.get(1)?;
+            let subtype: String = r.get(2)?;
+            let sell_raw: Option<String> = r.get(3)?;
+            let buy_raw: Option<String> = r.get(4)?;
+            let Ok(market_slug) = MarketSlug::new(&slug_raw) else {
+                return Ok(None);
+            };
+            Ok(Some(PriceSnapshot {
+                variant: MarketVariant {
+                    market_slug,
+                    mod_rank,
+                    subtype,
+                },
+                top_sell: sell_raw
+                    .and_then(|s| serde_json::from_str::<Vec<WfmOrderSummary>>(&s).ok())
+                    .unwrap_or_default(),
+                top_buy: buy_raw
+                    .and_then(|s| serde_json::from_str::<Vec<WfmOrderSummary>>(&s).ok())
+                    .unwrap_or_default(),
+                live_min_sell: r.get(5)?,
+                live_max_buy: r.get(6)?,
+                wa_price_48h: r.get(7)?,
+                median_48h: r.get(8)?,
+                volume_48h: r.get(9)?,
+                hydrated_at_ms: r.get(10)?,
+                priority_tier: r.get(11)?,
+            }))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Some(snap) = row? {
+                out.push(snap);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn replace_my_orders(&self, orders: &[MyMarketOrder]) -> Result<(), StorageError> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;

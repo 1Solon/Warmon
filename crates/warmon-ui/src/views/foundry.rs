@@ -12,11 +12,13 @@
 //!   scrolling do zero recomputation.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement,
-    StatefulInteractiveElement, Styled, StyledImage, div, img, px,
+    Anchor, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    ObjectFit, ParentElement, ScrollStrategy, StatefulInteractiveElement, Styled, StyledImage,
+    anchored, deferred, div, img, px, uniform_list,
 };
 use gpui_kit::assets::IconName;
 use warmon_app::{CatalogState, ConfigState, InventoryState};
@@ -24,7 +26,7 @@ use warmon_domain::{CatalogItem, CatalogRecipe, FoundryStatus, evaluate_foundry_
 
 use crate::components::{
     InspectorTarget, empty_state, format_compact, format_countdown, game_icon, item_artwork,
-    section_panel, status_pill, ui_icon,
+    section_panel, status_pill, ui_icon, virtual_scroll_viewport,
 };
 use crate::i18n::{I18n, MsgKey};
 use crate::image_cache::WarMonImageCache;
@@ -358,10 +360,11 @@ fn build_foundry_cache(
 #[allow(clippy::too_many_arguments)]
 pub fn render_foundry_view(
     inv: &Arc<InventoryState>,
-    catalog: &CatalogState,
+    catalog: &Arc<CatalogState>,
     cfg: &ConfigState,
     view_state: &mut FoundryViewState,
     search_slot: AnyElement,
+    content_width_px: f32,
     now_sec: u64,
     theme: &WarMonTheme,
     i18n: &I18n,
@@ -527,7 +530,10 @@ pub fn render_foundry_view(
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.view_states.foundry.category = cat;
-                    this.view_states.foundry.visible_limit = 48;
+                    this.view_states
+                        .foundry
+                        .scroll_handle
+                        .scroll_to_item(0, ScrollStrategy::Top);
                     cx.notify();
                 }))
                 .child(
@@ -603,6 +609,203 @@ pub fn render_foundry_view(
                 }),
         );
 
+    let filter_row = |id: &'static str, label: &'static str, active: bool| {
+        div()
+            .id(id)
+            .cursor_pointer()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .px(px(10.0))
+            .py(px(7.0))
+            .bg(if active {
+                HexColor(0x0034_3B5C).to_hsla()
+            } else {
+                theme.palette.surface.to_hsla()
+            })
+            .hover(|s| s.bg(theme.bg_hover().to_gpui_rgb()))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if active {
+                        HexColor(0x00FF_FFFF).to_gpui_rgb()
+                    } else {
+                        theme.palette.muted.to_gpui_rgb()
+                    })
+                    .child(label),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(16.0))
+                    .bg(if active {
+                        theme.palette.primary.with_alpha(0.22)
+                    } else {
+                        theme.bg_deep().to_hsla()
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        theme.palette.primary.to_hsla()
+                    } else {
+                        theme.palette.border.to_hsla()
+                    })
+                    .children(
+                        active.then(|| ui_icon(IconName::Check, 11.0, theme.palette.primary)),
+                    ),
+            )
+    };
+
+    let mut filters_anchor = div().relative().child(filters_btn);
+    if filters_open {
+        let mut header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .px(px(10.0))
+            .py(px(8.0))
+            .bg(theme.bg_deep().to_gpui_rgb())
+            .border_b_1()
+            .border_color(theme.palette.border.to_gpui_rgb())
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme.palette.foreground.to_gpui_rgb())
+                    .child("Foundry Filters"),
+            );
+        if active_filter_count > 0 {
+            header = header.child(
+                div()
+                    .id("af-f-clear")
+                    .cursor_pointer()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .border_1()
+                    .border_color(theme.palette.danger.with_alpha(0.45))
+                    .text_xs()
+                    .text_color(theme.palette.danger.to_gpui_rgb())
+                    .hover(|s| s.bg(theme.palette.danger.with_alpha(0.12)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.view_states.foundry.ready_only = false;
+                        this.view_states.foundry.hide_mastered = false;
+                        this.view_states.foundry.owned_only = false;
+                        this.view_states.foundry.hide_owned = false;
+                        this.view_states.foundry.favorites_only = false;
+                        this.view_states.foundry.hide_vaulted = false;
+                        cx.notify();
+                    }))
+                    .child(ui_icon(IconName::X, 11.0, theme.palette.danger))
+                    .child("Reset"),
+            );
+        }
+
+        let popover = div()
+            .id("af-foundry-filters-popover")
+            .w(px(240.0))
+            .flex()
+            .flex_col()
+            .bg(theme.palette.surface.to_gpui_rgb())
+            .border_1()
+            .border_color(theme.strong_border())
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(header)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .py(px(4.0))
+                    .child(
+                        filter_row("af-f-ready", "Ready to Build", view_state.ready_only).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.view_states.foundry.ready_only =
+                                    !this.view_states.foundry.ready_only;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        filter_row(
+                            "af-f-hide-mastered",
+                            "Hide Mastered",
+                            view_state.hide_mastered,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.view_states.foundry.hide_mastered =
+                                !this.view_states.foundry.hide_mastered;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        filter_row("af-f-owned", "Owned Only", view_state.owned_only).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.view_states.foundry.owned_only =
+                                    !this.view_states.foundry.owned_only;
+                                if this.view_states.foundry.owned_only {
+                                    this.view_states.foundry.hide_owned = false;
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        filter_row("af-f-hide-owned", "Hide Owned", view_state.hide_owned)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.view_states.foundry.hide_owned =
+                                    !this.view_states.foundry.hide_owned;
+                                if this.view_states.foundry.hide_owned {
+                                    this.view_states.foundry.owned_only = false;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        filter_row("af-f-favs", "Favorites Only", view_state.favorites_only)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.view_states.foundry.favorites_only =
+                                    !this.view_states.foundry.favorites_only;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        filter_row("af-f-vaulted", "Hide Vaulted", view_state.hide_vaulted)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.view_states.foundry.hide_vaulted =
+                                    !this.view_states.foundry.hide_vaulted;
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        filters_anchor = filters_anchor.child(
+            div().absolute().top_full().right_0().mt(px(4.0)).child(
+                deferred(
+                    anchored()
+                        .anchor(Anchor::TopRight)
+                        .snap_to_window_with_margin(px(12.0))
+                        .child(popover),
+                )
+                .priority(20),
+            ),
+        );
+    }
+
     let toolbar = div()
         .flex()
         .flex_row()
@@ -621,120 +824,8 @@ pub fn render_foundry_view(
                 .items_center()
                 .gap(px(8.0))
                 .child(div().w(px(210.0)).child(search_slot))
-                .child(filters_btn),
+                .child(filters_anchor),
         );
-
-    // Optional collapsible Filter Chips bar
-    let filter_chip = |id: &'static str, label: &'static str, active: bool| {
-        div()
-            .id(id)
-            .cursor_pointer()
-            .px(px(10.0))
-            .py(px(5.0))
-            .rounded(px(6.0))
-            .bg(if active {
-                HexColor(0x0034_3B5C).to_hsla()
-            } else {
-                HexColor(0x0014_1926).to_hsla()
-            })
-            .border_1()
-            .border_color(if active {
-                HexColor(0x0065_73B3).to_hsla()
-            } else {
-                HexColor(0x0028_3145).to_hsla()
-            })
-            .text_xs()
-            .font_weight(if active {
-                FontWeight::SEMIBOLD
-            } else {
-                FontWeight::NORMAL
-            })
-            .text_color(if active {
-                HexColor(0x00FF_FFFF).to_gpui_rgb()
-            } else {
-                theme.palette.muted.to_gpui_rgb()
-            })
-            .child(label)
-    };
-
-    let filter_drawer: Option<AnyElement> =
-        if filters_open {
-            Some(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(6.0))
-                    .p(px(10.0))
-                    .rounded(px(8.0))
-                    .bg(HexColor(0x0013_1824).to_gpui_rgb())
-                    .border_1()
-                    .border_color(HexColor(0x0028_3145).to_gpui_rgb())
-                    .child(
-                        filter_chip("af-f-ready", "Ready to Build", view_state.ready_only)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.view_states.foundry.ready_only =
-                                    !this.view_states.foundry.ready_only;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        filter_chip(
-                            "af-f-hide-mastered",
-                            "Hide Mastered",
-                            view_state.hide_mastered,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.view_states.foundry.hide_mastered =
-                                !this.view_states.foundry.hide_mastered;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        filter_chip("af-f-owned", "Owned Only", view_state.owned_only).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.view_states.foundry.owned_only =
-                                    !this.view_states.foundry.owned_only;
-                                if this.view_states.foundry.owned_only {
-                                    this.view_states.foundry.hide_owned = false;
-                                }
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(
-                        filter_chip("af-f-hide-owned", "Hide Owned", view_state.hide_owned)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.view_states.foundry.hide_owned =
-                                    !this.view_states.foundry.hide_owned;
-                                if this.view_states.foundry.hide_owned {
-                                    this.view_states.foundry.owned_only = false;
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        filter_chip("af-f-favs", "Favorites Only", view_state.favorites_only)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.view_states.foundry.favorites_only =
-                                    !this.view_states.foundry.favorites_only;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        filter_chip("af-f-vaulted", "Hide Vaulted", view_state.hide_vaulted)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.view_states.foundry.hide_vaulted =
-                                    !this.view_states.foundry.hide_vaulted;
-                                cx.notify();
-                            })),
-                    )
-                    .into_any_element(),
-            )
-        } else {
-            None
-        };
 
     let mut missing_icons = Vec::new();
 
@@ -841,15 +932,16 @@ pub fn render_foundry_view(
         None
     };
 
-    // 3. Filter memoized AlecaFrame entries
+    // 3. Filter memoized AlecaFrame entries into index list for O(1) virtualized row rendering
     let q = view_state.search_query.trim().to_ascii_lowercase();
-    let filtered: Vec<&AlecaFoundryEntry> = view_state
+    let filtered_indices: Vec<usize> = view_state
         .cache
         .entries
         .iter()
-        .filter(|e| {
+        .enumerate()
+        .filter_map(|(i, e)| {
             if view_state.category != FoundryCategory::All && e.category != view_state.category {
-                return false;
+                return None;
             }
             if view_state.ready_only
                 && !matches!(
@@ -859,7 +951,7 @@ pub fn render_foundry_view(
                         | FoundryStatus::Claimable
                 )
             {
-                return false;
+                return None;
             }
             if view_state.crafting_only
                 && e.crafting_completion_ms.is_none()
@@ -868,34 +960,33 @@ pub fn render_foundry_view(
                     .iter()
                     .any(|c| c.crafting_completion_ms.is_some())
             {
-                return false;
+                return None;
             }
             if view_state.hide_mastered && e.mastered {
-                return false;
+                return None;
             }
             if view_state.owned_only && !e.owned {
-                return false;
+                return None;
             }
             if view_state.hide_owned && e.owned {
-                return false;
+                return None;
             }
             if view_state.favorites_only && !view_state.favorites.contains(e.internal_path.as_str())
             {
-                return false;
+                return None;
             }
             if view_state.hide_vaulted && e.vaulted {
-                return false;
+                return None;
             }
             if !q.is_empty() && !e.name.to_ascii_lowercase().contains(&q) {
-                return false;
+                return None;
             }
-            true
+            Some(i)
         })
         .collect();
 
-    // 4. Render Signature AlecaFrame 4-Column Foundry Card Grid!
-    let limit = view_state.visible_limit;
-    let body_el: AnyElement = if filtered.is_empty() {
+    // 4. Virtualized Foundry Card Grid (loads/unloads rows strictly on scroll!)
+    let body_el: AnyElement = if filtered_indices.is_empty() {
         section_panel(theme, IconName::Hammer, "Foundry (0 matching)", None)
             .child(empty_state(
                 IconName::Hammer,
@@ -905,424 +996,539 @@ pub fn render_foundry_view(
             ))
             .into_any_element()
     } else {
-        let mut grid = div().flex().flex_row().flex_wrap().gap(px(12.0));
+        let cols = ((content_width_px / 292.0).floor() as u16)
+            .clamp(1, 5)
+            .min(filtered_indices.len().max(1) as u16);
+        let cols_usize = usize::from(cols.max(1));
+        let row_count = filtered_indices.len().div_ceil(cols_usize);
+        let filtered_indices = Arc::new(filtered_indices);
+        let catalog = Arc::clone(catalog);
+        let sb_theme = theme.clone();
+        let theme = theme.clone();
+        let scroll_handle = view_state.scroll_handle.clone();
 
-        for (idx, entry) in filtered.iter().take(limit).enumerate() {
-            let path_str = entry.internal_path.as_str();
-            if catalog.local_icon_for(path_str).is_none() {
-                missing_icons.push(path_str.to_owned());
-            }
-            let is_fav = view_state.favorites.contains(path_str);
-            let fav_key = path_str.to_owned();
-            let inspect_path = entry.internal_path.clone();
-            let inspect_item = catalog.lookup_item(path_str).cloned();
+        let list = uniform_list(
+            "foundry-virtual-grid",
+            row_count,
+            cx.processor(move |this, range: Range<usize>, _window, cx| {
+                let mut batch_icons = Vec::new();
+                let mut rendered_rows = Vec::with_capacity(range.len());
 
-            // Exact AlecaFrame card colors: Mastered = warm olive-bronze + gold border;
-            // Unmastered = deep navy-slate + cool slate border!
-            let card_bg = if entry.mastered {
-                HexColor(0x0026_241E)
-            } else {
-                HexColor(0x001B_2130)
-            };
-            let card_border = if entry.mastered {
-                HexColor(0x008A_753E)
-            } else {
-                HexColor(0x002D_364D)
-            };
-            let card_hover_border = if entry.mastered {
-                HexColor(0x00B8_9B52)
-            } else {
-                HexColor(0x004B_5B80)
-            };
+                for row_idx in range {
+                    let start = row_idx * cols_usize;
+                    let end = (start + cols_usize).min(filtered_indices.len());
+                    if start >= end {
+                        continue;
+                    }
+                    let mut grid_row = div().w_full().grid().grid_cols(cols).gap(px(12.0));
+                    for (col_offset, &entry_idx) in filtered_indices[start..end].iter().enumerate()
+                    {
+                        let Some(entry) = this.view_states.foundry.cache.entries.get(entry_idx)
+                        else {
+                            continue;
+                        };
+                        let idx = start + col_offset;
+                        let is_fav = this
+                            .view_states
+                            .foundry
+                            .favorites
+                            .contains(entry.internal_path.as_str());
+                        grid_row = grid_row.child(render_foundry_card(
+                            idx,
+                            entry,
+                            is_fav,
+                            &catalog,
+                            now_sec,
+                            &theme,
+                            &mut batch_icons,
+                            cx,
+                        ));
+                    }
+                    rendered_rows.push(
+                        div()
+                            .w_full()
+                            .pb(px(12.0))
+                            .child(grid_row)
+                            .into_any_element(),
+                    );
+                }
 
-            // Left portrait (clean transparent PNG, no cramped box) + Forma badge overlay
-            let portrait_img: AnyElement =
-                if let Some(local_path) = catalog.local_icon_for(path_str) {
-                    img(local_path.clone())
-                        .size(px(88.0))
-                        .object_fit(ObjectFit::Contain)
-                        .into_any_element()
-                } else {
+                if !batch_icons.is_empty() {
+                    this.enqueue_missing_icons(batch_icons);
+                }
+                rendered_rows
+            }),
+        );
+        virtual_scroll_viewport(list, &scroll_handle, &sb_theme, false).into_any_element()
+    };
+
+    let mut root = div()
+        .relative()
+        .w_full()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(header_row)
+        .child(toolbar);
+    if let Some(cd) = crafting_drawer {
+        root = root.child(
+            div()
+                .id("af-crafting-drawer-scroll")
+                .max_h(px(220.0))
+                .overflow_y_scroll()
+                .flex_shrink_0()
+                .child(cd),
+        );
+    }
+    root = root.child(body_el);
+
+    if filters_open {
+        root = root.child(
+            div()
+                .id("af-foundry-overlay-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.view_states.foundry.filters_open = false;
+                        cx.notify();
+                    }),
+                ),
+        );
+    }
+
+    (root.into_any_element(), missing_icons)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_foundry_card(
+    idx: usize,
+    entry: &AlecaFoundryEntry,
+    is_fav: bool,
+    catalog: &CatalogState,
+    now_sec: u64,
+    theme: &WarMonTheme,
+    missing_icons: &mut Vec<String>,
+    cx: &mut Context<ShellRoot>,
+) -> AnyElement {
+    let path_str = entry.internal_path.as_str();
+    if catalog.local_icon_for(path_str).is_none() {
+        missing_icons.push(path_str.to_owned());
+    }
+    let fav_key = path_str.to_owned();
+    let inspect_path = entry.internal_path.clone();
+    let inspect_item = catalog.lookup_item(path_str).cloned();
+
+    // Exact AlecaFrame card colors: Mastered = warm olive-bronze + gold border;
+    // Unmastered = deep navy-slate + cool slate border!
+    let card_bg = if entry.mastered {
+        HexColor(0x0026_241E)
+    } else {
+        HexColor(0x001B_2130)
+    };
+    let card_border = if entry.mastered {
+        HexColor(0x008A_753E)
+    } else {
+        HexColor(0x002D_364D)
+    };
+    let card_hover_border = if entry.mastered {
+        HexColor(0x00B8_9B52)
+    } else {
+        HexColor(0x004B_5B80)
+    };
+
+    // Left portrait (clean transparent PNG, no cramped box) + Forma badge overlay
+    let portrait_img: AnyElement = if let Some(local_path) = catalog.local_icon_for(path_str) {
+        img(local_path.clone())
+            .size(px(88.0))
+            .object_fit(ObjectFit::Contain)
+            .into_any_element()
+    } else {
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(58.0))
+            .rounded(px(10.0))
+            .bg(HexColor(0x0010_1522).to_gpui_rgb())
+            .border_1()
+            .border_color(card_border.with_alpha(0.5))
+            .text_sm()
+            .font_weight(FontWeight::BOLD)
+            .text_color(theme.palette.primary.to_gpui_rgb())
+            .child(WarMonImageCache::fallback_glyph("Warframe"))
+            .into_any_element()
+    };
+
+    let portrait_box = div()
+        .relative()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .w(px(94.0))
+        .h(px(94.0))
+        .child(portrait_img)
+        .child(if entry.forma_count > 0 {
+            div()
+                .absolute()
+                .bottom(px(2.0))
+                .left(px(2.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(3.0))
+                .px(px(5.0))
+                .py(px(2.0))
+                .rounded(px(5.0))
+                .bg(HexColor(0x000A_0D14).with_alpha(0.88))
+                .border_1()
+                .border_color(theme.palette.primary.with_alpha(0.45))
+                .child(game_icon(
+                    catalog,
+                    "forma",
+                    IconName::Sparkles,
+                    11.0,
+                    theme.palette.primary,
+                ))
+                .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(58.0))
-                        .rounded(px(10.0))
-                        .bg(HexColor(0x0010_1522).to_gpui_rgb())
-                        .border_1()
-                        .border_color(card_border.with_alpha(0.5))
-                        .text_sm()
+                        .text_xs()
                         .font_weight(FontWeight::BOLD)
                         .text_color(theme.palette.primary.to_gpui_rgb())
-                        .child(WarMonImageCache::fallback_glyph("Warframe"))
-                        .into_any_element()
-                };
+                        .child(entry.forma_count.to_string()),
+                )
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        });
 
-            let portrait_box = div()
-                .relative()
+    // Right Component Blueprint Slots Grid (2 rows of 3 rounded-8 tiles — signature AlecaFrame!)
+    let mut row_top = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_end()
+        .gap(px(6.0));
+    let mut row_bot = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_end()
+        .gap(px(6.0));
+
+    for (s_idx, slot) in entry.components.iter().enumerate() {
+        if catalog.local_icon_for(&slot.art_path).is_none() {
+            missing_icons.push(slot.art_path.clone());
+        }
+        let is_owned = slot.owned >= slot.needed;
+        let is_crafting = slot.crafting_completion_ms.is_some();
+        let has_bp = slot.bp_owned > 0;
+
+        let (tile_bg, tile_border) = if is_crafting {
+            (
+                theme.palette.accent.with_alpha(0.20),
+                theme.palette.accent.with_alpha(0.75),
+            )
+        } else if is_owned {
+            (
+                HexColor(0x0022_C55E).with_alpha(0.18),
+                HexColor(0x0034_D399).with_alpha(0.48),
+            )
+        } else if has_bp {
+            (
+                theme.palette.primary.with_alpha(0.16),
+                theme.palette.primary.with_alpha(0.55),
+            )
+        } else {
+            (
+                HexColor(0x000D_121E).with_alpha(0.65),
+                HexColor(0x00FF_FFFF).with_alpha(0.08),
+            )
+        };
+
+        let icon_opacity = if is_owned || is_crafting || has_bp {
+            1.0
+        } else {
+            0.32
+        };
+
+        let slot_art: AnyElement = if slot.is_main_bp {
+            // Official Warframe Blueprint schematic icon (`Blueprint.png`)!
+            if let Some(bp_path) = catalog.ui_icon_for("foundry_blueprint") {
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(30.0))
+                    .rounded(px(999.0))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(if is_owned {
+                        HexColor(0x004A_D4A8).with_alpha(0.60)
+                    } else if is_crafting {
+                        theme.palette.accent.with_alpha(0.70)
+                    } else {
+                        HexColor(0x003A_5668).with_alpha(0.45)
+                    })
+                    .opacity(if is_owned || is_crafting { 1.0 } else { 0.48 })
+                    .child(
+                        img(bp_path.clone())
+                            .size(px(32.0))
+                            .object_fit(ObjectFit::Cover),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .opacity(icon_opacity)
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme.palette.muted.to_gpui_rgb())
+                    .child("BP")
+                    .into_any_element()
+            }
+        } else if let Some(lp) = catalog.local_icon_for(&slot.art_path) {
+            img(lp.clone())
+                .size(px(30.0))
+                .object_fit(ObjectFit::Contain)
+                .opacity(icon_opacity)
+                .into_any_element()
+        } else {
+            div()
+                .opacity(icon_opacity)
+                .text_xs()
+                .font_weight(FontWeight::BOLD)
+                .text_color(theme.palette.muted.to_gpui_rgb())
+                .child("PT")
+                .into_any_element()
+        };
+
+        // Official Warframe Void Relic badge at bottom-left when player owns a Relic
+        // that drops this missing Prime part!
+        let relic_pip: AnyElement = if slot.has_owned_relic && !is_owned {
+            div()
+                .absolute()
+                .bottom(px(1.0))
+                .left(px(1.0))
                 .flex()
                 .items_center()
                 .justify_center()
-                .flex_shrink_0()
-                .w(px(94.0))
-                .h(px(94.0))
-                .child(portrait_img)
-                .child(if entry.forma_count > 0 {
-                    div()
-                        .absolute()
-                        .bottom(px(2.0))
-                        .left(px(2.0))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(3.0))
-                        .px(px(5.0))
-                        .py(px(2.0))
-                        .rounded(px(5.0))
-                        .bg(HexColor(0x000A_0D14).with_alpha(0.88))
-                        .border_1()
-                        .border_color(theme.palette.primary.with_alpha(0.45))
-                        .child(game_icon(
-                            catalog,
-                            "forma",
-                            IconName::Sparkles,
-                            11.0,
-                            theme.palette.primary,
-                        ))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme.palette.primary.to_gpui_rgb())
-                                .child(entry.forma_count.to_string()),
-                        )
-                        .into_any_element()
-                } else {
-                    div().into_any_element()
-                });
+                .size(px(16.0))
+                .rounded(px(999.0))
+                .bg(HexColor(0x001E_190D).to_gpui_rgb())
+                .border_1()
+                .border_color(HexColor(0x00F5_C542).to_gpui_rgb())
+                .child(game_icon(
+                    catalog,
+                    "foundry_relic_gold",
+                    IconName::Flame,
+                    11.0,
+                    HexColor(0x00F5_C542),
+                ))
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
 
-            // Right Component Blueprint Slots Grid (2 rows of 3 rounded-8 tiles — signature AlecaFrame!)
-            let mut row_top = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .gap(px(6.0));
-            let mut row_bot = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .gap(px(6.0));
+        // Quantity or crafting badge in bottom-right corner
+        let corner_qty: AnyElement = if is_owned {
+            div()
+                .absolute()
+                .bottom(px(1.0))
+                .right(px(2.0))
+                .px(px(3.0))
+                .rounded(px(3.0))
+                .bg(HexColor(0x0007_0A12).with_alpha(0.90))
+                .text_xs()
+                .font_weight(FontWeight::BOLD)
+                .text_color(HexColor(0x00FF_FFFF).to_gpui_rgb())
+                .child(format_compact(slot.owned))
+                .into_any_element()
+        } else if has_bp {
+            div()
+                .absolute()
+                .bottom(px(1.0))
+                .right(px(2.0))
+                .px(px(3.0))
+                .rounded(px(3.0))
+                .bg(HexColor(0x0007_0A12).with_alpha(0.90))
+                .text_xs()
+                .font_weight(FontWeight::BOLD)
+                .text_color(theme.palette.primary.to_gpui_rgb())
+                .child(format_compact(slot.bp_owned))
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
 
-            for (s_idx, slot) in entry.components.iter().enumerate() {
-                if catalog.local_icon_for(&slot.art_path).is_none() {
-                    missing_icons.push(slot.art_path.clone());
-                }
-                let is_owned = slot.owned >= slot.needed;
-                let is_crafting = slot.crafting_completion_ms.is_some();
-                let has_bp = slot.bp_owned > 0;
+        // Top-left status pip (gold pip for BP owned / cyan clock for crafting)
+        let top_pip: AnyElement = if is_crafting {
+            div()
+                .absolute()
+                .top(px(2.0))
+                .left(px(2.0))
+                .size(px(7.0))
+                .rounded(px(999.0))
+                .bg(theme.palette.accent.to_gpui_rgb())
+                .into_any_element()
+        } else if has_bp && !is_owned {
+            div()
+                .absolute()
+                .top(px(2.0))
+                .left(px(2.0))
+                .size(px(7.0))
+                .rounded(px(999.0))
+                .bg(theme.palette.primary.to_gpui_rgb())
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
 
-                let (tile_bg, tile_border) = if is_crafting {
-                    (
-                        theme.palette.accent.with_alpha(0.20),
-                        theme.palette.accent.with_alpha(0.75),
-                    )
-                } else if is_owned {
-                    (
-                        HexColor(0x0022_C55E).with_alpha(0.18),
-                        HexColor(0x0034_D399).with_alpha(0.48),
-                    )
-                } else if has_bp {
-                    (
-                        theme.palette.primary.with_alpha(0.16),
-                        theme.palette.primary.with_alpha(0.55),
-                    )
-                } else {
-                    (
-                        HexColor(0x000D_121E).with_alpha(0.65),
-                        HexColor(0x00FF_FFFF).with_alpha(0.08),
-                    )
-                };
+        let tile = div()
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(42.0))
+            .rounded(px(8.0))
+            .bg(tile_bg)
+            .border_1()
+            .border_color(tile_border)
+            .overflow_hidden()
+            .child(slot_art)
+            .child(top_pip)
+            .child(relic_pip)
+            .child(corner_qty);
 
-                let icon_opacity = if is_owned || is_crafting || has_bp {
-                    1.0
-                } else {
-                    0.32
-                };
+        if s_idx < 3 {
+            row_top = row_top.child(tile);
+        } else {
+            row_bot = row_bot.child(tile);
+        }
+    }
 
-                let slot_art: AnyElement = if slot.is_main_bp {
-                    // Official Warframe Blueprint schematic icon (`Blueprint.png`)!
-                    if let Some(bp_path) = catalog.ui_icon_for("foundry_blueprint") {
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(30.0))
-                            .rounded(px(999.0))
-                            .overflow_hidden()
-                            .border_1()
-                            .border_color(if is_owned {
-                                HexColor(0x004A_D4A8).with_alpha(0.60)
-                            } else if is_crafting {
-                                theme.palette.accent.with_alpha(0.70)
-                            } else {
-                                HexColor(0x003A_5668).with_alpha(0.45)
-                            })
-                            .opacity(if is_owned || is_crafting { 1.0 } else { 0.48 })
-                            .child(
-                                img(bp_path.clone())
-                                    .size(px(32.0))
-                                    .object_fit(ObjectFit::Cover),
-                            )
-                            .into_any_element()
-                    } else {
-                        div()
-                            .opacity(icon_opacity)
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme.palette.muted.to_gpui_rgb())
-                            .child("BP")
-                            .into_any_element()
-                    }
-                } else if let Some(lp) = catalog.local_icon_for(&slot.art_path) {
-                    img(lp.clone())
-                        .size(px(30.0))
-                        .object_fit(ObjectFit::Contain)
-                        .opacity(icon_opacity)
-                        .into_any_element()
-                } else {
-                    div()
-                        .opacity(icon_opacity)
-                        .text_xs()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme.palette.muted.to_gpui_rgb())
-                        .child("PT")
-                        .into_any_element()
-                };
-
-                // Official Warframe Void Relic badge at bottom-left when player owns a Relic
-                // that drops this missing Prime part!
-                let relic_pip: AnyElement = if slot.has_owned_relic && !is_owned {
-                    div()
-                        .absolute()
-                        .bottom(px(1.0))
-                        .left(px(1.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(16.0))
-                        .rounded(px(999.0))
-                        .bg(HexColor(0x001E_190D).to_gpui_rgb())
-                        .border_1()
-                        .border_color(HexColor(0x00F5_C542).to_gpui_rgb())
-                        .child(game_icon(
-                            catalog,
-                            "foundry_relic_gold",
-                            IconName::Flame,
-                            11.0,
-                            HexColor(0x00F5_C542),
-                        ))
-                        .into_any_element()
-                } else {
-                    div().into_any_element()
-                };
-
-                // Quantity or crafting badge in bottom-right corner
-                let corner_qty: AnyElement = if is_owned {
-                    div()
-                        .absolute()
-                        .bottom(px(1.0))
-                        .right(px(2.0))
-                        .px(px(3.0))
-                        .rounded(px(3.0))
-                        .bg(HexColor(0x0007_0A12).with_alpha(0.90))
-                        .text_xs()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(HexColor(0x00FF_FFFF).to_gpui_rgb())
-                        .child(format_compact(slot.owned))
-                        .into_any_element()
-                } else if has_bp {
-                    div()
-                        .absolute()
-                        .bottom(px(1.0))
-                        .right(px(2.0))
-                        .px(px(3.0))
-                        .rounded(px(3.0))
-                        .bg(HexColor(0x0007_0A12).with_alpha(0.90))
-                        .text_xs()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme.palette.primary.to_gpui_rgb())
-                        .child(format_compact(slot.bp_owned))
-                        .into_any_element()
-                } else {
-                    div().into_any_element()
-                };
-
-                // Top-left status pip (gold pip for BP owned / cyan clock for crafting)
-                let top_pip: AnyElement = if is_crafting {
-                    div()
-                        .absolute()
-                        .top(px(2.0))
-                        .left(px(2.0))
-                        .size(px(7.0))
-                        .rounded(px(999.0))
-                        .bg(theme.palette.accent.to_gpui_rgb())
-                        .into_any_element()
-                } else if has_bp && !is_owned {
-                    div()
-                        .absolute()
-                        .top(px(2.0))
-                        .left(px(2.0))
-                        .size(px(7.0))
-                        .rounded(px(999.0))
-                        .bg(theme.palette.primary.to_gpui_rgb())
-                        .into_any_element()
-                } else {
-                    div().into_any_element()
-                };
-
-                let tile = div()
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(42.0))
-                    .rounded(px(8.0))
-                    .bg(tile_bg)
-                    .border_1()
-                    .border_color(tile_border)
-                    .overflow_hidden()
-                    .child(slot_art)
-                    .child(top_pip)
-                    .child(relic_pip)
-                    .child(corner_qty);
-
-                if s_idx < 3 {
-                    row_top = row_top.child(tile);
-                } else {
-                    row_bot = row_bot.child(tile);
-                }
-            }
-
-            let right_slots: AnyElement = if entry.components.is_empty() {
+    let right_slots: AnyElement = if entry.components.is_empty() {
+        div()
+            .flex_1()
+            .flex()
+            .items_center()
+            .justify_end()
+            .pr(px(4.0))
+            .child(
                 div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .pr(px(4.0))
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(6.0))
-                            .bg(HexColor(0x000D_121E).with_alpha(0.55))
-                            .text_xs()
-                            .text_color(theme.palette.muted.to_gpui_rgb())
-                            .child("Direct / Quest"),
-                    )
-                    .into_any_element()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .bg(HexColor(0x000D_121E).with_alpha(0.55))
+                    .text_xs()
+                    .text_color(theme.palette.muted.to_gpui_rgb())
+                    .child("Direct / Quest"),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(6.0))
+            .child(row_top)
+            .child(if entry.components.len() > 3 {
+                row_bot.into_any_element()
             } else {
+                div().into_any_element()
+            })
+            .into_any_element()
+    };
+
+    // Bottom Footer Strip (Mastery Laurel | Vaulted/Helminth | Owned / Ready / Crafting)
+    let any_part_crafting = entry.crafting_completion_ms.or_else(|| {
+        entry
+            .components
+            .iter()
+            .filter_map(|c| c.crafting_completion_ms)
+            .min()
+    });
+
+    let right_footer: AnyElement = if let Some(done_ms) = any_part_crafting {
+        let done = (done_ms as u64 / 1_000) <= now_sec;
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .child(ui_icon(
+                if done {
+                    IconName::CircleCheck
+                } else {
+                    IconName::Clock
+                },
+                13.0,
+                if done {
+                    theme.palette.success
+                } else {
+                    theme.palette.accent
+                },
+            ))
+            .child(
                 div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .justify_center()
-                    .gap(px(6.0))
-                    .child(row_top)
-                    .child(if entry.components.len() > 3 {
-                        row_bot.into_any_element()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if done {
+                        theme.palette.success.to_gpui_rgb()
                     } else {
-                        div().into_any_element()
+                        theme.palette.accent.to_gpui_rgb()
                     })
-                    .into_any_element()
-            };
-
-            // Bottom Footer Strip (Mastery Laurel | Vaulted/Helminth | Owned / Ready / Crafting)
-            let any_part_crafting = entry.crafting_completion_ms.or_else(|| {
-                entry
-                    .components
-                    .iter()
-                    .filter_map(|c| c.crafting_completion_ms)
-                    .min()
-            });
-
-            let right_footer: AnyElement = if let Some(done_ms) = any_part_crafting {
-                let done = (done_ms as u64 / 1_000) <= now_sec;
+                    .child(if done {
+                        "Claimable".to_owned()
+                    } else {
+                        format_countdown(done_ms as u64, now_sec)
+                    }),
+            )
+            .into_any_element()
+    } else if entry.owned {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .child(ui_icon(IconName::CircleCheck, 13.0, theme.palette.success))
+            .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(ui_icon(
-                        if done {
-                            IconName::CircleCheck
-                        } else {
-                            IconName::Clock
-                        },
-                        13.0,
-                        if done {
-                            theme.palette.success
-                        } else {
-                            theme.palette.accent
-                        },
-                    ))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if done {
-                                theme.palette.success.to_gpui_rgb()
-                            } else {
-                                theme.palette.accent.to_gpui_rgb()
-                            })
-                            .child(if done {
-                                "Claimable".to_owned()
-                            } else {
-                                format_countdown(done_ms as u64, now_sec)
-                            }),
-                    )
-                    .into_any_element()
-            } else if entry.owned {
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(HexColor(0x00E8_ECEF).to_gpui_rgb())
+                    .child("Owned"),
+            )
+            .into_any_element()
+    } else if matches!(
+        entry.status,
+        FoundryStatus::ReadyDirect | FoundryStatus::ReadyChain | FoundryStatus::Claimable
+    ) {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .child(ui_icon(IconName::Sparkles, 13.0, theme.palette.success))
+            .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(ui_icon(IconName::CircleCheck, 13.0, theme.palette.success))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(HexColor(0x00E8_ECEF).to_gpui_rgb())
-                            .child("Owned"),
-                    )
-                    .into_any_element()
-            } else if matches!(
-                entry.status,
-                FoundryStatus::ReadyDirect | FoundryStatus::ReadyChain | FoundryStatus::Claimable
-            ) {
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(ui_icon(IconName::Sparkles, 13.0, theme.palette.success))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.palette.success.to_gpui_rgb())
-                            .child("Ready"),
-                    )
-                    .into_any_element()
-            } else {
-                div().w(px(48.0)).into_any_element()
-            };
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.palette.success.to_gpui_rgb())
+                    .child("Ready"),
+            )
+            .into_any_element()
+    } else {
+        div().w(px(48.0)).into_any_element()
+    };
 
-            let footer = div()
+    let footer = div()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1387,17 +1593,16 @@ pub fn render_foundry_view(
                 // Right slot: Owned / Ready / Live Timer
                 .child(right_footer);
 
-            grid = grid.child(
-                div()
-                    .id(format!("af-card-{idx}"))
-                    .cursor_pointer()
-                    .flex()
-                    .flex_col()
-                    .justify_between()
-                    .w(px(276.0))
-                    .flex_grow(1.0)
-                    .max_w(px(345.0))
-                    .rounded(px(10.0))
+    div()
+        .id(format!("af-card-{idx}"))
+        .cursor_pointer()
+        .flex()
+        .flex_col()
+        .justify_between()
+        .w_full()
+        .h(px(178.0))
+        .min_w_0()
+        .rounded(px(10.0))
                     .bg(card_bg.to_gpui_rgb())
                     .border_1()
                     .border_color(card_border.to_gpui_rgb())
@@ -1497,56 +1702,6 @@ pub fn render_foundry_view(
                             .child(right_slots),
                     )
                     // Card Footer
-                    .child(footer),
-            );
-        }
-
-        let mut wrap = div().flex().flex_col().gap(px(12.0)).child(grid);
-        if filtered.len() > limit {
-            let rem = filtered.len() - limit;
-            wrap = wrap.child(
-                div().flex().justify_center().pt(px(4.0)).child(
-                    div()
-                        .id("af-foundry-load-more")
-                        .cursor_pointer()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .px(px(16.0))
-                        .py(px(7.0))
-                        .rounded(px(8.0))
-                        .bg(HexColor(0x001B_2130).to_gpui_rgb())
-                        .border_1()
-                        .border_color(theme.strong_border())
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.palette.primary.to_gpui_rgb())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.view_states.foundry.visible_limit += 48;
-                            cx.notify();
-                        }))
-                        .child(ui_icon(IconName::ChevronDown, 14.0, theme.palette.primary))
-                        .child(format!("Load 48 More ({rem} remaining)")),
-                ),
-            );
-        }
-        wrap.into_any_element()
-    };
-
-    let mut root = div()
-        .flex()
-        .flex_col()
-        .gap(px(10.0))
-        .child(header_row)
-        .child(toolbar);
-    if let Some(fd) = filter_drawer {
-        root = root.child(fd);
-    }
-    if let Some(cd) = crafting_drawer {
-        root = root.child(cd);
-    }
-    root = root.child(body_el);
-
-    (root.into_any_element(), missing_icons)
+                    .child(footer)
+                    .into_any_element()
 }

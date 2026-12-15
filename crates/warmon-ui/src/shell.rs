@@ -1,6 +1,5 @@
-//! Main WarMon GPUI shell: sleek titlebar with live currency mini-strip, grouped icon sidebar,
-//! native scrolling, live `gpui-kit` search inputs, Command Palette modal, Notification drawer,
-//! and right-hand slide-over Item/Relic/Riven Inspector Sheet.
+//! Main WarMon GPUI shell: grouped icon sidebar, native scrolling, live `gpui-kit` search inputs,
+//! Command Palette modal, Notification overlay drawer, and centered Item/Relic/Riven Detail Modal.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -9,8 +8,9 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, AppContext, Context, CursorStyle, DragMoveEvent, Entity, FontWeight,
-    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement,
+    Render, ScrollHandle, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Window, WindowControlArea, div, px,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -18,8 +18,8 @@ use warmon_app::{AppCommand, AppEvent, AppHandle, WikiSearchMode, WikiSearchResu
 use warmon_domain::{AppConfig, InventorySource, NavEntry, SidebarSize, SidebarState};
 
 use crate::components::{
-    InspectorTarget, format_compact, format_int, game_icon, page_header, page_header_with_icon,
-    render_inspector_body, status_pill, ui_icon,
+    InspectorTarget, inspector_modal_title, page_header, page_header_with_icon,
+    render_inspector_body, status_pill, tinted_svg, ui_icon, vertical_scrollbar,
 };
 use crate::i18n::{I18n, MsgKey};
 use crate::nav::{nav_icon, nav_look, predecode_nav_icons};
@@ -27,7 +27,7 @@ use crate::router::{
     MarketTab, Route, RouteHistory, RunAnalysisTab, SettingsCategory, StatsTab, WorldTab,
 };
 use crate::store::UiStore;
-use crate::theme::WarMonTheme;
+use crate::theme::{HexColor, WarMonTheme};
 use crate::views::{
     ViewStates, dashboard, foundry, inventory, market, market_analysis, mastery, missions, relics,
     rivens, run_analysis, settings, setup, stats, syndicates, wiki, world,
@@ -52,6 +52,9 @@ pub struct ShellRoot {
     toast_seq: u64,
     clock_subscribed: bool,
     pub view_states: ViewStates,
+    main_scroll: ScrollHandle,
+    inspector_scroll: ScrollHandle,
+    notifications_scroll: ScrollHandle,
     requested_icons: HashSet<String>,
     last_catalog_count: usize,
     inv_search: Entity<InputState>,
@@ -104,9 +107,7 @@ impl ShellRoot {
             store.clock.update(cx, crate::store::ClockSlice::subscribe);
         }
 
-        let inv_search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search items, parts, mods, relics…")
-        });
+        let inv_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let foundry_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let mastery_search = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search warframes, weapons, companions…")
@@ -135,7 +136,10 @@ impl ShellRoot {
             move |this, _, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
                     this.view_states.inventory.search_query = input.read(cx).value().to_string();
-                    this.view_states.inventory.visible_limit = 48;
+                    this.view_states
+                        .inventory
+                        .scroll_handle
+                        .scroll_to_item(0, ScrollStrategy::Top);
                     cx.notify();
                 }
             }
@@ -145,6 +149,10 @@ impl ShellRoot {
             move |this, _, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
                     this.view_states.foundry.search_query = input.read(cx).value().to_string();
+                    this.view_states
+                        .foundry
+                        .scroll_handle
+                        .scroll_to_item(0, ScrollStrategy::Top);
                     cx.notify();
                 }
             }
@@ -154,6 +162,10 @@ impl ShellRoot {
             move |this, _, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
                     this.view_states.mastery.search_query = input.read(cx).value().to_string();
+                    this.view_states
+                        .mastery
+                        .scroll_handle
+                        .scroll_to_item(0, ScrollStrategy::Top);
                     cx.notify();
                 }
             }
@@ -163,6 +175,10 @@ impl ShellRoot {
             move |this, _, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
                     this.view_states.relics.search_query = input.read(cx).value().to_string();
+                    this.view_states
+                        .relics
+                        .scroll_handle
+                        .scroll_to_item(0, ScrollStrategy::Top);
                     cx.notify();
                 }
             }
@@ -172,6 +188,10 @@ impl ShellRoot {
             move |this, _, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
                     this.view_states.rivens.search_query = input.read(cx).value().to_string();
+                    this.view_states
+                        .rivens
+                        .scroll_handle
+                        .scroll_to_item(0, ScrollStrategy::Top);
                     cx.notify();
                 }
             }
@@ -181,6 +201,9 @@ impl ShellRoot {
             move |this, _, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
                     this.view_states.market_search = input.read(cx).value().to_string();
+                    this.view_states
+                        .market_browse_scroll
+                        .scroll_to_item(0, ScrollStrategy::Top);
                     cx.notify();
                 }
             }
@@ -263,6 +286,9 @@ impl ShellRoot {
             toast_seq: 0,
             clock_subscribed: initial_clock,
             view_states: ViewStates::default(),
+            main_scroll: ScrollHandle::new(),
+            inspector_scroll: ScrollHandle::new(),
+            notifications_scroll: ScrollHandle::new(),
             requested_icons: HashSet::new(),
             last_catalog_count: 0,
             inv_search,
@@ -282,6 +308,34 @@ impl ShellRoot {
 
     pub fn dispatch(&self, cmd: AppCommand) {
         self.app.dispatch(cmd);
+    }
+
+    pub fn clear_inventory_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.view_states.inventory.search_query.clear();
+        self.view_states
+            .inventory
+            .scroll_handle
+            .scroll_to_item(0, ScrollStrategy::Top);
+        self.inv_search
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub fn open_item_in_market(
+        &mut self,
+        query: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.view_states.market_search.clone_from(&query);
+        self.market_search
+            .update(cx, |state, cx| state.set_value(query, window, cx));
+        self.navigate(
+            Route::Market {
+                tab: MarketTab::Browse,
+            },
+            cx,
+        );
     }
 
     pub fn submit_custom_daily(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -319,6 +373,10 @@ impl ShellRoot {
     pub fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
         self.history.push(route);
         self.command_palette_open = false;
+        self.view_states.inventory.filters_open = false;
+        self.view_states.inventory.sort_menu_open = false;
+        self.view_states.foundry.filters_open = false;
+        self.main_scroll.set_offset(gpui::Point::default());
         self.sync_clock_subscription(cx);
         cx.notify();
     }
@@ -339,6 +397,10 @@ impl ShellRoot {
 
     pub fn open_inspector(&mut self, target: InspectorTarget, cx: &mut Context<Self>) {
         self.notifications_open = false;
+        self.view_states.inventory.filters_open = false;
+        self.view_states.inventory.sort_menu_open = false;
+        self.view_states.foundry.filters_open = false;
+        self.inspector_scroll.set_offset(gpui::Point::default());
         self.inspector = Some(target);
         cx.notify();
     }
@@ -421,7 +483,7 @@ impl ShellRoot {
         .detach();
     }
 
-    fn enqueue_missing_icons(&mut self, keys: Vec<String>) {
+    pub(crate) fn enqueue_missing_icons(&mut self, keys: Vec<String>) {
         let mut batch = Vec::new();
         for key in keys {
             if self.requested_icons.insert(key.clone()) {
@@ -450,6 +512,52 @@ impl ShellRoot {
             .border_color(theme.palette.border.to_gpui_rgb())
             .child(ui_icon(IconName::Search, 14.0, theme.palette.muted))
             .child(div().flex_1().child(Input::new(input).appearance(false)))
+            .into_any_element()
+    }
+
+    fn render_inventory_search_box(
+        &self,
+        theme: &WarMonTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let has_query = !self.view_states.inventory.search_query.is_empty();
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .h(px(36.0))
+            .px(px(10.0))
+            .bg(theme.bg_deep().to_gpui_rgb())
+            .border_1()
+            .border_color(theme.palette.border.to_gpui_rgb())
+            .child(ui_icon(IconName::Search, 14.0, theme.palette.muted))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&self.inv_search).appearance(false)),
+            )
+            .child(
+                div()
+                    .id("inv-search-clear")
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .p(px(3.0))
+                    .hover(|s| s.bg(theme.bg_hover().to_gpui_rgb()))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.clear_inventory_search(window, cx);
+                    }))
+                    .child(ui_icon(
+                        IconName::Trash,
+                        13.0,
+                        if has_query {
+                            theme.palette.foreground
+                        } else {
+                            theme.palette.muted
+                        },
+                    )),
+            )
             .into_any_element()
     }
 
@@ -578,362 +686,276 @@ impl ShellRoot {
             .into_any_element()
     }
 
-    fn render_titlebar(&self, theme: &WarMonTheme, cx: &mut Context<Self>) -> AnyElement {
-        let store = cx.global::<UiStore>();
-        let cfg = store.config.read(cx).snapshot().clone();
-        let tel = store.telemetry.read(cx).snapshot().clone();
-        let alerts = store.alerts.read(cx).snapshot().clone();
-        let inv = store.inventory.read(cx).snapshot().clone();
-        let mkt = store.market.read(cx).snapshot().clone();
-        let cat = store.catalog.read(cx).snapshot().clone();
-
-        let title = if cfg.safe_mode {
-            self.i18n.t(MsgKey::AppSafeMode)
+    fn render_window_controls(
+        &self,
+        is_setup: bool,
+        window: &Window,
+        theme: &WarMonTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_windows = cfg!(target_os = "windows");
+        let is_maximized = window.is_maximized();
+        let rail = self.sidebar_size().is_rail();
+        let can_back = self.history.can_go_back();
+        let can_fwd = self.history.can_go_forward();
+        let max_icon = if is_maximized {
+            IconName::WindowRestore
         } else {
-            self.i18n.t(MsgKey::AppName)
+            IconName::WindowMaximize
         };
-        let presence_pill = mkt
-            .presence
-            .as_ref()
-            .map_or_else(|| "WFM Off".to_owned(), |p| format!("WFM {:?}", p.status));
 
-        let mut center_strip = div().flex().flex_row().items_center().gap(px(10.0));
+        let make_win_btn = |id: &'static str,
+                            icon: IconName,
+                            area: WindowControlArea,
+                            width_px: f32,
+                            is_close: bool| {
+            let hover_bg = if is_close {
+                theme.palette.danger.to_gpui_rgb()
+            } else {
+                theme.palette.elevated.to_gpui_rgb()
+            };
+            let hover_fg = if is_close {
+                HexColor(0x00FF_FFFF).to_gpui_rgb()
+            } else {
+                theme.palette.foreground.to_gpui_rgb()
+            };
+            div()
+                .id(id)
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(width_px))
+                .h_full()
+                .flex_shrink_0()
+                .text_size(px(14.0))
+                .text_color(theme.palette.foreground.with_alpha(0.78))
+                .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                .when(is_windows, |d| d.window_control_area(area))
+                .when(!is_windows, move |d| {
+                    d.on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        match area {
+                            WindowControlArea::Min => window.minimize_window(),
+                            WindowControlArea::Max => window.zoom_window(),
+                            WindowControlArea::Close => window.remove_window(),
+                            WindowControlArea::Drag => {}
+                        }
+                    })
+                })
+                .child(icon)
+        };
 
-        if !inv.holdings.is_empty()
-            || inv.currencies.platinum > 0
-            || inv.currencies.regular_credits > 0
-        {
-            center_strip = center_strip
+        // Minimal Crest + Accent Bars wordmark: Lotus emblem + gold `War` / `Mon` with 2px bars.
+        let gold = theme.palette.primary;
+        let highlight_col = |seg: &'static str| {
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(2.0))
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(6.0))
-                        .bg(theme.palette.elevated.to_gpui_rgb())
-                        .child(game_icon(
-                            &cat,
-                            "platinum",
-                            IconName::Coins,
-                            15.0,
-                            theme.semantic.currency_plat,
-                        ))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme.semantic.currency_plat.to_gpui_rgb())
-                                .child(format!("{}p", format_int(inv.currencies.platinum))),
-                        ),
+                        .text_sm()
+                        .line_height(px(15.0))
+                        .font_weight(FontWeight::EXTRA_BOLD)
+                        .text_color(gold.to_gpui_rgb())
+                        .child(seg),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(6.0))
-                        .bg(theme.palette.elevated.to_gpui_rgb())
-                        .child(game_icon(
-                            &cat,
-                            "ducats",
-                            IconName::Sparkles,
-                            15.0,
-                            theme.semantic.currency_ducats,
-                        ))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.semantic.currency_ducats.to_gpui_rgb())
-                                .child(format!("{}d", format_int(inv.currencies.ducats))),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(6.0))
-                        .bg(theme.palette.elevated.to_gpui_rgb())
-                        .child(game_icon(
-                            &cat,
-                            "credits",
-                            IconName::Coins,
-                            15.0,
-                            theme.semantic.currency_credits,
-                        ))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.semantic.currency_credits.to_gpui_rgb())
-                                .child(format!(
-                                    "{} cr",
-                                    format_compact(inv.currencies.regular_credits)
-                                )),
-                        ),
-                );
-        }
+                .child(div().w(px(14.0)).h(px(2.0)).bg(gold.to_gpui_rgb()))
+        };
+        let muted_seg = |seg: &'static str, right_gap: f32| {
+            div()
+                .mr(px(right_gap))
+                .text_sm()
+                .line_height(px(15.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.palette.foreground.with_alpha(0.52))
+                .child(seg)
+        };
 
-        div()
+        let wordmark = div()
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
-            .h(px(46.0))
-            .flex_shrink_0()
+            .gap(px(8.0))
+            .h_full()
             .px(px(14.0))
+            .flex_shrink_0()
+            .window_control_area(WindowControlArea::Drag)
+            .when(!is_windows, |d| {
+                d.on_mouse_down(MouseButton::Left, |e, window, _| {
+                    if e.click_count == 2 {
+                        window.titlebar_double_click();
+                    }
+                })
+            })
+            .child(tinted_svg("nav/lotus_crest.svg", 16.0, gold))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(1.0))
+                    .pt(px(2.0))
+                    .child(highlight_col("War"))
+                    .child(muted_seg("frame", 2.0))
+                    .child(highlight_col("Mon"))
+                    .child(muted_seg("itor", 0.0)),
+            );
+
+        let nav_btn = |id: &'static str, icon: IconName, enabled: bool| {
+            let fg_active = theme.palette.foreground.with_alpha(0.82);
+            let fg_disabled = theme.palette.muted.with_alpha(0.32);
+            let hover_bg = theme.palette.elevated.to_gpui_rgb();
+            let hover_fg = theme.palette.foreground.to_gpui_rgb();
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(30.0))
+                .h_full()
+                .flex_shrink_0()
+                .text_size(px(14.0))
+                .text_color(if enabled { fg_active } else { fg_disabled })
+                .when(enabled, move |d| {
+                    d.cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                })
+                .child(icon)
+        };
+
+        let back_btn =
+            nav_btn("win-btn-back", IconName::ChevronLeft, can_back).when(can_back, |d| {
+                d.on_click(cx.listener(|this, _, _, cx| {
+                    if this.history.back().is_some() {
+                        this.command_palette_open = false;
+                        this.view_states.inventory.filters_open = false;
+                        this.view_states.inventory.sort_menu_open = false;
+                        this.view_states.foundry.filters_open = false;
+                        this.main_scroll.set_offset(gpui::Point::default());
+                        this.sync_clock_subscription(cx);
+                        cx.notify();
+                    }
+                }))
+            });
+
+        let fwd_btn =
+            nav_btn("win-btn-forward", IconName::ChevronRight, can_fwd).when(can_fwd, |d| {
+                d.on_click(cx.listener(|this, _, _, cx| {
+                    if this.history.forward().is_some() {
+                        this.command_palette_open = false;
+                        this.view_states.inventory.filters_open = false;
+                        this.view_states.inventory.sort_menu_open = false;
+                        this.view_states.foundry.filters_open = false;
+                        this.main_scroll.set_offset(gpui::Point::default());
+                        this.sync_clock_subscription(cx);
+                        cx.notify();
+                    }
+                }))
+            });
+
+        let nav_group = div()
+            .flex()
+            .flex_row()
+            .items_stretch()
+            .flex_shrink_0()
+            .h_full()
+            .border_l_1()
+            .border_r_1()
+            .border_color(theme.hairline_border())
+            .child(back_btn)
+            .child(fwd_btn);
+
+        let controls = div()
+            .flex()
+            .flex_row()
+            .items_stretch()
+            .flex_shrink_0()
+            .h_full()
+            .border_l_1()
+            .border_color(theme.hairline_border())
+            .child(make_win_btn(
+                "win-btn-min",
+                IconName::WindowMinimize,
+                WindowControlArea::Min,
+                40.0,
+                false,
+            ))
+            .child(make_win_btn(
+                "win-btn-max",
+                max_icon,
+                WindowControlArea::Max,
+                40.0,
+                false,
+            ))
+            .child(make_win_btn(
+                "win-btn-close",
+                IconName::WindowClose,
+                WindowControlArea::Close,
+                42.0,
+                true,
+            ));
+
+        let mut bar = div()
+            .w_full()
+            .h(px(36.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_stretch()
             .bg(theme.bg_deep().to_gpui_rgb())
             .border_b_1()
-            .border_color(theme.hairline_border())
-            .child(
+            .border_color(theme.hairline_border());
+
+        if !is_setup {
+            let collapse_icon = if rail {
+                IconName::PanelLeftOpen
+            } else {
+                IconName::PanelLeftClose
+            };
+            bar = bar.child(
                 div()
+                    .id("win-btn-collapse")
+                    .cursor_pointer()
                     .flex()
-                    .flex_row()
                     .items_center()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(26.0))
-                            .rounded(px(7.0))
-                            .bg(theme.palette.primary.with_alpha(0.18))
-                            .border_1()
-                            .border_color(theme.palette.primary.with_alpha(0.45))
-                            .child(ui_icon(IconName::Shield, 14.0, theme.palette.primary)),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::BOLD)
+                    .justify_center()
+                    .w(px(40.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .border_r_1()
+                    .border_color(theme.hairline_border())
+                    .text_size(px(16.0))
+                    .text_color(theme.palette.foreground.with_alpha(0.78))
+                    .hover(|s| {
+                        s.bg(theme.palette.elevated.to_gpui_rgb())
                             .text_color(theme.palette.primary.to_gpui_rgb())
-                            .child(title.to_owned()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(4.0))
-                            .ml(px(6.0))
-                            .child(
-                                div()
-                                    .id("btn-back")
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .size(px(24.0))
-                                    .rounded(px(6.0))
-                                    .bg(theme.palette.elevated.to_gpui_rgb())
-                                    .hover(|s| {
-                                        s.border_1()
-                                            .border_color(theme.palette.primary.to_gpui_rgb())
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if this.history.back().is_some() {
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(ui_icon(
-                                        IconName::ChevronLeft,
-                                        14.0,
-                                        theme.palette.foreground,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .id("btn-fwd")
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .size(px(24.0))
-                                    .rounded(px(6.0))
-                                    .bg(theme.palette.elevated.to_gpui_rgb())
-                                    .hover(|s| {
-                                        s.border_1()
-                                            .border_color(theme.palette.primary.to_gpui_rgb())
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if this.history.forward().is_some() {
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(ui_icon(
-                                        IconName::ChevronRight,
-                                        14.0,
-                                        theme.palette.foreground,
-                                    )),
-                            ),
-                    ),
-            )
-            .child(center_strip)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_sidebar(this.sidebar.toggled(), cx);
+                    }))
+                    .child(collapse_icon),
+            );
+        }
+
+        bar.child(wordmark)
+            .child(nav_group)
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .id("btn-palette")
-                            .cursor_pointer()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded(px(7.0))
-                            .bg(theme.palette.elevated.to_gpui_rgb())
-                            .border_1()
-                            .border_color(theme.palette.border.to_gpui_rgb())
-                            .hover(|s| s.border_color(theme.palette.primary.to_gpui_rgb()))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.command_palette_open = !this.command_palette_open;
-                                cx.notify();
-                            }))
-                            .child(ui_icon(IconName::Search, 12.0, theme.palette.muted))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.palette.muted.to_gpui_rgb())
-                                    .child("Quick Jump"),
-                            ),
-                    )
-                    .child(if cat.syncing {
-                        status_pill("Syncing Catalog…", theme.palette.warning)
-                    } else {
-                        div()
-                            .id("btn-sync-catalog")
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, _| {
-                                this.app.dispatch(AppCommand::RefreshCatalog);
-                            }))
-                            .child(status_pill(
-                                format!("{} Items", format_compact(cat.item_count as i64)),
-                                theme.palette.accent,
-                            ))
-                            .into_any_element()
-                    })
-                    .child(
-                        div()
-                            .id("btn-wfm-presence")
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.navigate(
-                                    Route::Market {
-                                        tab: MarketTab::Sell,
-                                    },
-                                    cx,
-                                );
-                            }))
-                            .child(status_pill(
-                                presence_pill,
-                                if mkt.authenticated {
-                                    theme.palette.success
-                                } else {
-                                    theme.palette.muted
-                                },
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("btn-health")
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(28.0))
-                            .rounded(px(7.0))
-                            .bg(theme.palette.elevated.to_gpui_rgb())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.navigate(
-                                    Route::Settings {
-                                        category: SettingsCategory::About,
-                                    },
-                                    cx,
-                                );
-                            }))
-                            .child(ui_icon(
-                                if tel.network_health.offline {
-                                    IconName::WifiOff
-                                } else {
-                                    IconName::Wifi
-                                },
-                                14.0,
-                                if tel.network_health.offline {
-                                    theme.palette.warning
-                                } else {
-                                    theme.palette.success
-                                },
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("btn-bell")
-                            .cursor_pointer()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.0))
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(7.0))
-                            .bg(if self.notifications_open {
-                                theme.palette.primary.with_alpha(0.18)
-                            } else {
-                                theme.palette.elevated.to_hsla()
-                            })
-                            .border_1()
-                            .border_color(if self.notifications_open {
-                                theme.palette.primary.with_alpha(0.45)
-                            } else {
-                                theme.palette.border.to_hsla()
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.notifications_open = !this.notifications_open;
-                                if this.notifications_open {
-                                    this.inspector = None;
-                                }
-                                cx.notify();
-                            }))
-                            .child(ui_icon(
-                                if alerts.unread_count > 0 {
-                                    IconName::BellDot
-                                } else {
-                                    IconName::Bell
-                                },
-                                14.0,
-                                if alerts.unread_count > 0 {
-                                    theme.palette.primary
-                                } else {
-                                    theme.palette.foreground
-                                },
-                            ))
-                            .child(if alerts.unread_count > 0 {
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme.palette.primary.to_gpui_rgb())
-                                    .child(alerts.unread_count.to_string())
-                                    .into_any_element()
-                            } else {
-                                div().into_any_element()
-                            }),
-                    ),
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag)
+                    .when(!is_windows, |d| {
+                        d.on_mouse_down(MouseButton::Left, |e, window, _| {
+                            if e.click_count == 2 {
+                                window.titlebar_double_click();
+                            }
+                        })
+                    }),
             )
+            .child(controls)
             .into_any_element()
     }
 
@@ -984,26 +1006,6 @@ impl ShellRoot {
             this.navigate(Route::from_nav_entry(NavEntry::Settings), cx);
         }));
 
-        let collapse_btn = sidebar_row(
-            theme,
-            rail,
-            SharedString::from("nav-collapse"),
-            ui_icon(
-                if rail {
-                    IconName::PanelLeftOpen
-                } else {
-                    IconName::PanelLeftClose
-                },
-                24.0,
-                theme.palette.muted,
-            ),
-            self.i18n.t(MsgKey::NavCollapse),
-            false,
-        )
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.set_sidebar(this.sidebar.toggled(), cx);
-        }));
-
         let footer = div()
             .flex()
             .flex_col()
@@ -1011,8 +1013,7 @@ impl ShellRoot {
             .p(px(8.0))
             .border_t_1()
             .border_color(theme.palette.border.to_gpui_rgb())
-            .child(settings_btn)
-            .child(collapse_btn);
+            .child(settings_btn);
 
         // The grip overlays the panel's right edge, so the **Rail** stays exactly 64px.
         let dragging = self.sidebar_drag_x.is_some();
@@ -1099,6 +1100,7 @@ impl ShellRoot {
 
     fn render_active_view(
         &mut self,
+        content_width_px: f32,
         theme: &WarMonTheme,
         cx: &mut Context<Self>,
     ) -> (AnyElement, Vec<String>) {
@@ -1419,33 +1421,37 @@ impl ShellRoot {
                 Vec::new(),
             ),
             Route::Inventory => {
-                let search_slot = Self::render_search_box(&self.inv_search, theme);
+                let search_slot = self.render_inventory_search_box(theme, cx);
                 let (inv_el, icons) = inventory::render_inventory_view(
                     &inv_state,
                     &catalog_state,
+                    &mkt_state,
                     &self.view_states.inventory,
                     search_slot,
+                    content_width_px,
                     theme,
                     &self.i18n,
                     cx,
                 );
-                let el = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.0))
-                    .child(page_header_with_icon(
-                        nav_icon(&catalog_state, NavEntry::Inventory, 22.0, theme.palette.primary),
-                        "Inventory",
-                        "Browse synced holdings, Safe-to-Sell quantities, Ducat values, and crafting usage",
-                        None,
-                        theme,
-                    ))
-                    .child(Self::render_inventory_source_bar(
-                        "inv-view", &cfg_state, &tel_state, theme, cx,
-                    ))
-                    .child(inv_el)
-                    .into_any_element();
-                (el, icons)
+                if inv_state.holdings.is_empty() {
+                    let el = div()
+                        .id("inv-empty-scroll")
+                        .w_full()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .child(inv_el)
+                        .child(Self::render_inventory_source_bar(
+                            "inv-view", &cfg_state, &tel_state, theme, cx,
+                        ))
+                        .into_any_element();
+                    (el, icons)
+                } else {
+                    (inv_el, icons)
+                }
             }
             Route::Foundry => {
                 let search_slot = Self::render_search_box(&self.foundry_search, theme);
@@ -1455,6 +1461,7 @@ impl ShellRoot {
                     &cfg_state,
                     &mut self.view_states.foundry,
                     search_slot,
+                    content_width_px,
                     now_sec,
                     theme,
                     &self.i18n,
@@ -1468,6 +1475,7 @@ impl ShellRoot {
                     &catalog_state,
                     &mut self.view_states.mastery,
                     search_slot,
+                    content_width_px,
                     theme,
                     &self.i18n,
                     cx,
@@ -1495,6 +1503,7 @@ impl ShellRoot {
                         &catalog_state,
                         &mut self.view_states.relics,
                         search_slot,
+                        content_width_px,
                         theme,
                         cx,
                     ),
@@ -1509,6 +1518,7 @@ impl ShellRoot {
                         &catalog_state,
                         &self.view_states.rivens,
                         search_slot,
+                        content_width_px,
                         theme,
                         cx,
                     ),
@@ -1545,7 +1555,9 @@ impl ShellRoot {
                     &catalog_state,
                     &alerts_state,
                     &self.view_states.market_search,
+                    &self.view_states.market_browse_scroll,
                     search_slot,
+                    content_width_px,
                     theme,
                     cx,
                 );
@@ -1725,6 +1737,14 @@ impl ShellRoot {
             .justify_center()
             .pt(px(72.0))
             .bg(theme.palette.background.with_alpha(0.72))
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.command_palette_open = false;
+                    cx.notify();
+                }),
+            )
             .child(
                 div()
                     .w(px(520.0))
@@ -1733,10 +1753,12 @@ impl ShellRoot {
                     .flex_col()
                     .gap(px(10.0))
                     .p(px(14.0))
-                    .rounded(px(12.0))
                     .bg(theme.palette.surface.to_gpui_rgb())
                     .border_1()
-                    .border_color(theme.palette.primary.with_alpha(0.45))
+                    .border_color(theme.strong_border())
+                    .shadow_lg()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .flex()
@@ -1784,7 +1806,15 @@ impl Render for ShellRoot {
         let theme = cx.global::<WarMonTheme>().clone();
         let is_setup = matches!(self.history.current(), Route::Setup);
 
-        let (active_view_el, missing_icons) = self.render_active_view(&theme, cx);
+        let sidebar_w = if is_setup {
+            0.0
+        } else {
+            self.sidebar_size().width_px()
+        };
+        let content_width_px =
+            (f32::from(window.viewport_size().width) - sidebar_w - 40.0).max(320.0);
+
+        let (active_view_el, missing_icons) = self.render_active_view(content_width_px, &theme, cx);
         if !missing_icons.is_empty() {
             self.enqueue_missing_icons(missing_icons);
         }
@@ -1813,15 +1843,88 @@ impl Render for ShellRoot {
             body = body.child(self.render_sidebar(&theme, cx));
         }
 
-        // Native scrollable main viewport — fixes clipping across every single view!
-        let content = div()
-            .id("main-content-scroll")
-            .flex_1()
-            .h_full()
-            .overflow_y_scroll()
-            .p(px(20.0))
-            .child(active_view_el);
+        // Virtualized card-list views manage their own bounded `uniform_list` viewport so headers
+        // stay pinned and rows load/unload on scroll; other views use a native scrollable container.
+        let content = if route_owns_scroll(self.history.current()) {
+            div()
+                .id("main-content-fixed")
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .min_h_0()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .px(px(20.0))
+                .pt(px(8.0))
+                .pb(px(20.0))
+                .child(active_view_el)
+        } else {
+            div()
+                .id("main-content-wrap")
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .min_h_0()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id("main-content-scroll")
+                        .track_scroll(&self.main_scroll)
+                        .size_full()
+                        .overflow_y_scroll()
+                        .pl(px(20.0))
+                        .pr(px(28.0))
+                        .pt(px(8.0))
+                        .pb(px(20.0))
+                        .child(active_view_el),
+                )
+                .child(vertical_scrollbar(&self.main_scroll, &theme, false))
+        };
         body = body.child(content);
+
+        let window_chrome = self.render_window_controls(is_setup, window, &theme, cx);
+
+        let mut root = div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme.palette.background.to_gpui_rgb())
+            .text_color(theme.palette.foreground.to_gpui_rgb())
+            .when(!window.is_maximized(), |d| {
+                d.border_1().border_color(theme.hairline_border())
+            })
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+                if (e.keystroke.modifiers.control || e.keystroke.modifiers.platform)
+                    && e.keystroke.key == "k"
+                {
+                    this.command_palette_open = !this.command_palette_open;
+                    cx.notify();
+                } else if e.keystroke.key == "escape" {
+                    if this.command_palette_open {
+                        this.command_palette_open = false;
+                        cx.notify();
+                    } else if this.inspector.is_some() {
+                        this.inspector = None;
+                        cx.notify();
+                    } else if this.notifications_open {
+                        this.notifications_open = false;
+                        cx.notify();
+                    } else if this.view_states.inventory.filters_open
+                        || this.view_states.inventory.sort_menu_open
+                        || this.view_states.foundry.filters_open
+                    {
+                        this.view_states.inventory.filters_open = false;
+                        this.view_states.inventory.sort_menu_open = false;
+                        this.view_states.foundry.filters_open = false;
+                        cx.notify();
+                    }
+                }
+            }))
+            .child(window_chrome)
+            .child(body);
 
         if self.notifications_open {
             let alerts = cx.global::<UiStore>().alerts.read(cx).snapshot().clone();
@@ -1838,7 +1941,6 @@ impl Render for ShellRoot {
                     list = list.child(
                         div()
                             .p(px(10.0))
-                            .rounded(px(8.0))
                             .bg(theme.palette.elevated.to_gpui_rgb())
                             .border_1()
                             .border_color(theme.palette.border.to_gpui_rgb())
@@ -1865,15 +1967,18 @@ impl Render for ShellRoot {
                 }
             }
 
-            let panel = div()
-                .w(px(350.0))
-                .flex_shrink_0()
+            let drawer = div()
+                .id("notif-overlay-drawer")
+                .w(px(360.0))
                 .h_full()
                 .flex()
                 .flex_col()
                 .bg(theme.palette.surface.to_gpui_rgb())
                 .border_l_1()
-                .border_color(theme.palette.border.to_gpui_rgb())
+                .border_color(theme.strong_border())
+                .shadow_lg()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     div()
                         .flex()
@@ -1920,7 +2025,6 @@ impl Render for ShellRoot {
                                         .id("btn-close-notifs")
                                         .cursor_pointer()
                                         .p(px(4.0))
-                                        .rounded(px(4.0))
                                         .hover(|s| s.bg(theme.palette.elevated.to_gpui_rgb()))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.notifications_open = false;
@@ -1940,32 +2044,70 @@ impl Render for ShellRoot {
                 )
                 .child(
                     div()
-                        .id("notif-scroll")
+                        .relative()
                         .flex_1()
-                        .overflow_y_scroll()
-                        .px(px(14.0))
-                        .pb(px(14.0))
-                        .child(list),
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id("notif-scroll")
+                                .track_scroll(&self.notifications_scroll)
+                                .size_full()
+                                .overflow_y_scroll()
+                                .px(px(14.0))
+                                .pr(px(22.0))
+                                .pb(px(14.0))
+                                .child(list),
+                        )
+                        .child(vertical_scrollbar(&self.notifications_scroll, &theme, true)),
                 );
-            body = body.child(panel);
-        } else if let Some(ref target) = self.inspector {
+
+            root = root.child(
+                div()
+                    .id("notif-drawer-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .bg(theme.palette.background.with_alpha(0.45))
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.notifications_open = false;
+                            cx.notify();
+                        }),
+                    )
+                    .child(drawer),
+            );
+        }
+
+        if let Some(ref target) = self.inspector {
             let catalog_snap = cx.global::<UiStore>().catalog.read(cx).snapshot().clone();
-            let panel = div()
-                .w(px(380.0))
-                .flex_shrink_0()
-                .h_full()
+            let modal_title = inspector_modal_title(target);
+            let modal = div()
+                .id("inspector-modal-dialog")
+                .w(px(560.0))
+                .max_w(px(640.0))
+                .max_h(px(620.0))
                 .flex()
                 .flex_col()
                 .bg(theme.palette.surface.to_gpui_rgb())
-                .border_l_1()
-                .border_color(theme.palette.border.to_gpui_rgb())
+                .border_1()
+                .border_color(theme.strong_border())
+                .shadow_lg()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .justify_between()
                         .items_center()
-                        .p(px(14.0))
+                        .px(px(16.0))
+                        .py(px(12.0))
+                        .bg(theme.bg_deep().to_gpui_rgb())
                         .border_b_1()
                         .border_color(theme.palette.border.to_gpui_rgb())
                         .child(
@@ -1973,42 +2115,67 @@ impl Render for ShellRoot {
                                 .text_sm()
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(theme.palette.primary.to_gpui_rgb())
-                                .child("Inspector"),
+                                .child(modal_title),
                         )
                         .child(
                             div()
                                 .id("btn-close-inspector")
                                 .cursor_pointer()
-                                .p(px(4.0))
-                                .rounded(px(6.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(26.0))
+                                .bg(theme.palette.surface.to_gpui_rgb())
+                                .border_1()
+                                .border_color(theme.palette.border.to_gpui_rgb())
                                 .hover(|s| s.bg(theme.palette.elevated.to_gpui_rgb()))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.inspector = None;
                                     cx.notify();
                                 }))
-                                .child(ui_icon(IconName::X, 14.0, theme.palette.muted)),
+                                .child(ui_icon(IconName::X, 14.0, theme.palette.foreground)),
                         ),
                 )
                 .child(
                     div()
-                        .id("inspector-scroll")
+                        .relative()
                         .flex_1()
-                        .overflow_y_scroll()
-                        .p(px(14.0))
-                        .child(render_inspector_body(target, &catalog_snap, &theme)),
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id("inspector-scroll")
+                                .track_scroll(&self.inspector_scroll)
+                                .size_full()
+                                .overflow_y_scroll()
+                                .p(px(16.0))
+                                .pr(px(24.0))
+                                .child(render_inspector_body(target, &catalog_snap, &theme)),
+                        )
+                        .child(vertical_scrollbar(&self.inspector_scroll, &theme, true)),
                 );
-            body = body.child(panel);
-        }
 
-        let mut root = div()
-            .relative()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(theme.palette.background.to_gpui_rgb())
-            .text_color(theme.palette.foreground.to_gpui_rgb())
-            .child(self.render_titlebar(&theme, cx))
-            .child(body);
+            root = root.child(
+                div()
+                    .id("inspector-modal-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(px(24.0))
+                    .bg(theme.palette.background.with_alpha(0.72))
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.inspector = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(modal),
+            );
+        }
 
         if let Some(ref toast) = self.last_toast {
             root = root.child(
@@ -2143,6 +2310,15 @@ fn sidebar_row(
         );
     }
     row
+}
+
+/// Views that host a virtualized `uniform_list` manage their own vertical scroll viewport so
+/// `uniform_list` receives a bounded height and loads/unloads rows strictly on scroll.
+pub fn route_owns_scroll(route: &Route) -> bool {
+    matches!(
+        route,
+        Route::Inventory | Route::Foundry | Route::Mastery | Route::Relics | Route::Rivens
+    )
 }
 
 /// Only subscribe to the 1-second `ClockSlice` on views that display live second countdowns

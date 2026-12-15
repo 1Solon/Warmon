@@ -11,8 +11,9 @@ use warmon_domain::{
     BaroItemHistoryStats, CatalogItem, CatalogRecipe, CatalogRelic, CurrencyBalances,
     DailiesTrackerState, DailyWealthSnapshot, InventoryHolding, MarketAlertHit, MarketAlertRule,
     MasteryXpRecord, MissionRun, MyMarketOrder, MyRivenContract, NotificationLogEntry,
-    OverlayConfig, OverlaySnapshot, OwnedRiven, PendingRecipe, PresenceHold, ProfitTakerRun,
-    SyndicateStanding, TradeRecord, TriggerAction, WorkspacesConfig, WorldStateSnapshot,
+    OverlayConfig, OverlaySnapshot, OwnedRiven, PendingRecipe, PresenceHold, PriceSnapshot,
+    ProfitTakerRun, SyndicateStanding, TradeRecord, TriggerAction, WorkspacesConfig,
+    WorldStateSnapshot,
 };
 use warmon_network::NetworkHealth;
 use warmon_storage::{CatalogSearchHit, DropSearchHit};
@@ -41,6 +42,26 @@ pub struct MarketState {
     pub trades: Vec<TradeRecord>,
     pub daily_wealth: Vec<DailyWealthSnapshot>,
     pub incomplete_bulk_intents: usize,
+    pub price_snapshots: Arc<HashMap<(String, i32, String), PriceSnapshot>>,
+}
+
+impl MarketState {
+    /// Resolve cached integer Platinum valuation for a `(market_slug, mod_rank, subtype)` variant,
+    /// falling back to the unranked/default variant `(-1, "")` when an exact variant snapshot is absent.
+    pub fn primary_plat_for(&self, market_slug: &str, mod_rank: i32, subtype: &str) -> Option<i64> {
+        let snap = self
+            .price_snapshots
+            .get(&(market_slug.to_owned(), mod_rank, subtype.to_owned()))
+            .or_else(|| {
+                self.price_snapshots
+                    .get(&(market_slug.to_owned(), -1, String::new()))
+            })
+            .or_else(|| {
+                self.price_snapshots
+                    .get(&(market_slug.to_owned(), 0, String::new()))
+            })?;
+        snap.primary_price().map(|p| p.round().max(1.0) as i64)
+    }
 }
 
 /// Slice 3: Live & pure-math World State, Arbitration schedule, Baro history, Dailies checklist.
@@ -92,8 +113,8 @@ pub struct RunsState {
 }
 
 /// Slice 6: Static/semi-static catalog summary & saved wiki searches.
-/// Heavy immutable tables (`items`, `items_by_path`, `relics`, `recipes`) are `Arc`-shared so
-/// publishing icon path updates clones in O(1) with zero multi-megabyte heap copies.
+/// Heavy immutable tables (`items`, `items_by_path`, `relics`, `recipes`, `recipes_by_path`) are
+/// `Arc`-shared so publishing icon path updates clones in O(1) with zero multi-megabyte heap copies.
 #[derive(Debug, Clone, Default)]
 pub struct CatalogState {
     pub item_count: usize,
@@ -107,6 +128,7 @@ pub struct CatalogState {
     pub ui_icons: HashMap<String, PathBuf>,
     pub relics: Arc<Vec<CatalogRelic>>,
     pub recipes: Arc<Vec<CatalogRecipe>>,
+    pub recipes_by_path: Arc<HashMap<String, usize>>,
     pub saved_wiki_searches: Vec<String>,
 }
 
@@ -116,6 +138,15 @@ impl CatalogState {
         let mut map = HashMap::with_capacity(items.len());
         for (idx, item) in items.iter().enumerate() {
             map.insert(item.internal_path.as_str().to_owned(), idx);
+        }
+        map
+    }
+
+    /// Build an O(1) index map from `recipes` keyed by `recipe_path`.
+    pub fn build_recipe_index(recipes: &[CatalogRecipe]) -> HashMap<String, usize> {
+        let mut map = HashMap::with_capacity(recipes.len());
+        for (idx, recipe) in recipes.iter().enumerate() {
+            map.insert(recipe.recipe_path.as_str().to_owned(), idx);
         }
         map
     }
@@ -134,6 +165,20 @@ impl CatalogState {
         None
     }
 
+    /// Look up a `CatalogRecipe` by its blueprint `recipe_path` (handling `/Lotus/StoreItems/` aliases).
+    pub fn lookup_recipe(&self, recipe_path: &str) -> Option<&CatalogRecipe> {
+        if let Some(&idx) = self.recipes_by_path.get(recipe_path) {
+            return self.recipes.get(idx);
+        }
+        if let Some(stripped) = recipe_path.strip_prefix("/Lotus/StoreItems/") {
+            let alt = format!("/Lotus/{stripped}");
+            if let Some(&idx) = self.recipes_by_path.get(&alt) {
+                return self.recipes.get(idx);
+            }
+        }
+        None
+    }
+
     /// Resolve a clean human-readable display name for any `InternalPath`.
     pub fn display_name_for(&self, internal_path: &str) -> String {
         if let Some(item) = self.lookup_item(internal_path)
@@ -141,15 +186,62 @@ impl CatalogState {
         {
             return item.name_en.clone();
         }
+        if let Some(recipe) = self.lookup_recipe(internal_path)
+            && let Some(res_item) = self.lookup_item(recipe.result_path.as_str())
+            && !res_item.name_en.is_empty()
+        {
+            return if res_item.name_en.ends_with("Blueprint") {
+                res_item.name_en.clone()
+            } else {
+                format!("{} Blueprint", res_item.name_en)
+            };
+        }
         humanize_internal_path(internal_path)
+    }
+
+    /// Resolve downloadable `(texture_path, wfm_thumb)` for `internal_path`, falling back to the
+    /// recipe's result item when a blueprint itself lacks a direct catalog entry or texture.
+    pub fn lookup_icon_sources(&self, internal_path: &str) -> (Option<String>, Option<String>) {
+        let extract = |item: &CatalogItem| -> (Option<String>, Option<String>) {
+            let tex = item.texture_path.clone().filter(|s| !s.is_empty());
+            let thumb = item
+                .extra
+                .get("wfm_thumb")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            (tex, thumb)
+        };
+
+        let (mut tex, mut thumb) = self
+            .lookup_item(internal_path)
+            .map_or((None, None), extract);
+        if (tex.is_none() || thumb.is_none())
+            && let Some(recipe) = self.lookup_recipe(internal_path)
+            && let Some(res_item) = self.lookup_item(recipe.result_path.as_str())
+        {
+            let (r_tex, r_thumb) = extract(res_item);
+            if tex.is_none() {
+                tex = r_tex;
+            }
+            if thumb.is_none() {
+                thumb = r_thumb;
+            }
+        }
+        (tex, thumb)
     }
 
     /// Look up a local disk icon path for `internal_path` (strictly local files, never remote URLs).
     pub fn local_icon_for(&self, internal_path: &str) -> Option<&PathBuf> {
-        self.icon_paths.get(internal_path).or_else(|| {
-            internal_path
-                .strip_prefix("/Lotus/StoreItems/")
-                .and_then(|s| self.icon_paths.get(&format!("/Lotus/{s}")))
+        let lookup_direct = |p: &str| -> Option<&PathBuf> {
+            self.icon_paths.get(p).or_else(|| {
+                p.strip_prefix("/Lotus/StoreItems/")
+                    .and_then(|s| self.icon_paths.get(&format!("/Lotus/{s}")))
+            })
+        };
+        lookup_direct(internal_path).or_else(|| {
+            self.lookup_recipe(internal_path)
+                .and_then(|rec| lookup_direct(rec.result_path.as_str()))
         })
     }
 

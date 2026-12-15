@@ -4,19 +4,21 @@
 //! simulator, and click-to-inspect 6-drop Relic drawer.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, px,
+    StatefulInteractiveElement, Styled, div, px, uniform_list,
 };
 use gpui_kit::assets::IconName;
 use warmon_app::{CatalogState, InventoryState};
-use warmon_domain::{CatalogRelic, RelicQuality, select_relic_planner_rows};
+use warmon_domain::{RelicQuality, select_relic_planner_rows};
 
 use crate::components::{
     InspectorTarget, empty_state, format_int, game_icon, kpi_card_with_icon, page_header_with_icon,
     relic_era_icon_key, section_panel, status_pill, table_row_shell, ui_icon,
+    virtual_scroll_viewport,
 };
 use crate::shell::ShellRoot;
 use crate::theme::{HexColor, WarMonTheme};
@@ -49,11 +51,13 @@ fn era_color(era: &str, theme: &WarMonTheme) -> HexColor {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_relics_view(
     inv: &Arc<InventoryState>,
-    catalog: &CatalogState,
+    catalog: &Arc<CatalogState>,
     view_state: &mut RelicsViewState,
     search_slot: AnyElement,
+    content_width_px: f32,
     theme: &WarMonTheme,
     cx: &mut Context<ShellRoot>,
 ) -> AnyElement {
@@ -99,36 +103,47 @@ pub fn render_relics_view(
     let owned_types = view_state.cache.owned_types;
     let all_rows = &view_state.cache.rows;
 
-    let relic_by_name: HashMap<&str, &CatalogRelic> = catalog
-        .relics
-        .iter()
-        .map(|r| (r.name_en.as_str(), r))
-        .collect();
+    let relic_idx_by_name: Arc<HashMap<String, usize>> = Arc::new(
+        catalog
+            .relics
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.name_en.clone(), i))
+            .collect(),
+    );
 
     let q = view_state.search_query.trim().to_ascii_lowercase();
-    let filtered: Vec<_> = all_rows
+    let filtered_indices: Vec<usize> = all_rows
         .iter()
-        .filter(|r| {
-            view_state
+        .enumerate()
+        .filter_map(|(i, r)| {
+            if !view_state
                 .era_filter
                 .is_none_or(|e| r.era.eq_ignore_ascii_case(e))
-        })
-        .filter(|r| !view_state.owned_only || r.owned_count > 0)
-        .filter(|r| !view_state.hide_vaulted || !r.vaulted)
-        .filter(|r| {
-            if q.is_empty() {
-                return true;
-            }
-            if r.relic_name.to_ascii_lowercase().contains(&q)
-                || r.era.to_ascii_lowercase().contains(&q)
             {
-                return true;
+                return None;
             }
-            relic_by_name.get(r.relic_name.as_str()).is_some_and(|rel| {
-                rel.rewards
-                    .iter()
-                    .any(|rw| rw.reward_name.to_ascii_lowercase().contains(&q))
-            })
+            if view_state.owned_only && r.owned_count <= 0 {
+                return None;
+            }
+            if view_state.hide_vaulted && r.vaulted {
+                return None;
+            }
+            if !q.is_empty()
+                && !r.relic_name.to_ascii_lowercase().contains(&q)
+                && !r.era.to_ascii_lowercase().contains(&q)
+                && !relic_idx_by_name
+                    .get(r.relic_name.as_str())
+                    .and_then(|&ri| catalog.relics.get(ri))
+                    .is_some_and(|rel| {
+                        rel.rewards
+                            .iter()
+                            .any(|rw| rw.reward_name.to_ascii_lowercase().contains(&q))
+                    })
+            {
+                return None;
+            }
+            Some(i)
         })
         .collect();
 
@@ -147,7 +162,7 @@ pub fn render_relics_view(
                 "{:?} · {}p Squad · {} matching",
                 view_state.quality,
                 view_state.squad_size,
-                format_int(filtered.len() as i64)
+                format_int(filtered_indices.len() as i64)
             ),
             theme.palette.primary,
         )),
@@ -496,8 +511,8 @@ pub fn render_relics_view(
 
     controls = controls.child(row1).child(row2);
 
-    let limit = view_state.visible_limit;
-    let body_el: AnyElement = if filtered.is_empty() {
+    let total_filtered = filtered_indices.len();
+    let body_el: AnyElement = if filtered_indices.is_empty() {
         section_panel(theme, IconName::Sparkles, "Relics (0 matching)", None)
             .child(empty_state(
                 IconName::Sparkles,
@@ -507,282 +522,324 @@ pub fn render_relics_view(
             ))
             .into_any_element()
     } else if grid_mode {
-        // WFHelper Signature Relic Compact Card Grid!
-        let mut grid = div().flex().flex_row().flex_wrap().gap(px(10.0));
-        for (idx, row) in filtered.iter().take(limit).enumerate() {
-            let e_col = era_color(&row.era, theme);
-            let ducats_display = row
-                .expected_ducats
-                .map_or_else(|| "—".to_owned(), |d| format!("{d:.1}d"));
-            let relic_ref = relic_by_name.get(row.relic_name.as_str()).copied();
-            let rare_drop = relic_ref
-                .and_then(|rel| {
-                    rel.rewards
-                        .iter()
-                        .find(|rw| rw.rarity.eq_ignore_ascii_case("rare"))
-                })
-                .map(|rw| rw.reward_name.clone());
-            let uncommon_names: Vec<String> = relic_ref.map_or_default(|rel| {
-                rel.rewards
-                    .iter()
-                    .filter(|rw| rw.rarity.eq_ignore_ascii_case("uncommon"))
-                    .take(2)
-                    .map(|rw| rw.reward_name.clone())
-                    .collect()
-            });
+        let cols = ((content_width_px / 276.0).floor() as u16)
+            .clamp(1, 5)
+            .min(total_filtered.max(1) as u16);
+        let cols_usize = usize::from(cols.max(1));
+        let row_count = total_filtered.div_ceil(cols_usize);
+        let filtered_indices = Arc::new(filtered_indices);
+        let catalog = Arc::clone(catalog);
+        let sb_theme = theme.clone();
+        let theme = theme.clone();
+        let scroll_handle = view_state.scroll_handle.clone();
 
-            let mut card = div()
-                .id(format!("relic-card-{idx}"))
-                .flex()
-                .flex_col()
-                .justify_between()
-                .w(px(262.0))
-                .min_h(px(154.0))
-                .rounded(px(10.0))
-                .bg(theme.palette.surface.to_gpui_rgb())
-                .border_1()
-                .border_color(theme.hairline_border())
-                .hover(|s| {
-                    s.bg(theme.palette.elevated.to_gpui_rgb())
-                        .border_color(theme.strong_border())
-                })
-                .overflow_hidden();
+        let list = uniform_list(
+            "relics-virtual-grid",
+            row_count,
+            cx.processor(move |this, range: Range<usize>, _window, cx| {
+                let mut rendered_rows = Vec::with_capacity(range.len());
 
-            if let Some(relic_obj) = relic_ref.cloned() {
-                card = card
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_inspector(
-                            InspectorTarget::RelicDetail {
-                                relic: relic_obj.clone(),
-                            },
-                            cx,
-                        );
-                    }));
-            }
+                for row_idx in range {
+                    let start = row_idx * cols_usize;
+                    let end = (start + cols_usize).min(filtered_indices.len());
+                    if start >= end {
+                        continue;
+                    }
+                    let mut grid_row = div().w_full().grid().grid_cols(cols).gap(px(10.0));
+                    for (col_offset, &entry_idx) in filtered_indices[start..end].iter().enumerate()
+                    {
+                        let Some(row) = this.view_states.relics.cache.rows.get(entry_idx) else {
+                            continue;
+                        };
+                        let idx = start + col_offset;
+                        let e_col = era_color(&row.era, &theme);
+                        let ducats_display = row
+                            .expected_ducats
+                            .map_or_else(|| "—".to_owned(), |d| format!("{d:.1}d"));
+                        let relic_ref = relic_idx_by_name
+                            .get(row.relic_name.as_str())
+                            .and_then(|&ri| catalog.relics.get(ri));
+                        let rare_drop = relic_ref
+                            .and_then(|rel| {
+                                rel.rewards
+                                    .iter()
+                                    .find(|rw| rw.rarity.eq_ignore_ascii_case("rare"))
+                            })
+                            .map(|rw| rw.reward_name.clone());
+                        let uncommon_names: Vec<String> = relic_ref.map_or_default(|rel| {
+                            rel.rewards
+                                .iter()
+                                .filter(|rw| rw.rarity.eq_ignore_ascii_case("uncommon"))
+                                .take(2)
+                                .map(|rw| rw.reward_name.clone())
+                                .collect()
+                        });
 
-            // Card Top Header: Era Relic PNG + Name + Owned & Status pills
-            card = card
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .p(px(10.0))
-                        .bg(theme.bg_deep().to_gpui_rgb())
-                        .border_b_1()
-                        .border_color(theme.hairline_border())
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .size(px(36.0))
-                                        .rounded(px(8.0))
-                                        .bg(theme.palette.surface.to_gpui_rgb())
-                                        .border_1()
-                                        .border_color(e_col.with_alpha(0.35))
-                                        .child(game_icon(
-                                            catalog,
-                                            relic_era_icon_key(&row.era),
-                                            IconName::Sparkles,
-                                            26.0,
-                                            e_col,
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.0))
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(theme.palette.foreground.to_gpui_rgb())
-                                                .child(row.relic_name.clone()),
-                                        )
-                                        .child(if row.resurgence_varzia {
-                                            status_pill("Varzia", theme.palette.accent)
-                                        } else if row.vaulted {
-                                            status_pill("Vaulted", theme.semantic.badge_vaulted)
-                                        } else {
-                                            status_pill("Active", theme.palette.success)
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .px(px(7.0))
-                                .py(px(3.0))
-                                .rounded(px(6.0))
-                                .bg(theme.palette.surface.to_gpui_rgb())
-                                .border_1()
-                                .border_color(if row.owned_count > 0 {
-                                    theme.strong_border()
-                                } else {
-                                    theme.hairline_border()
-                                })
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(if row.owned_count > 0 {
-                                    theme.palette.primary.to_gpui_rgb()
-                                } else {
-                                    theme.palette.muted.to_gpui_rgb()
-                                })
-                                .child(format!("×{}", row.owned_count)),
-                        ),
-                )
-                // Middle Body: Inline Rare (Gold) drop + Uncommon preview
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .p(px(10.0))
-                        .flex_1()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .size(px(7.0))
-                                        .rounded(px(999.0))
-                                        .bg(theme.semantic.rarity_rare.to_gpui_rgb()),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.semantic.rarity_rare.to_gpui_rgb())
-                                        .child(
-                                            rare_drop
-                                                .unwrap_or_else(|| "Inspect drop table".to_owned()),
-                                        ),
-                                ),
-                        )
-                        .child(if uncommon_names.is_empty() {
-                            div().into_any_element()
-                        } else {
-                            div()
-                                .text_xs()
-                                .text_color(theme.palette.muted.to_gpui_rgb())
-                                .child(uncommon_names.join(" · "))
-                                .into_any_element()
-                        }),
-                )
-                // Footer: Plat EV + Ducat EV
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .px(px(10.0))
-                        .py(px(7.0))
-                        .bg(theme.bg_deep().with_alpha(0.55))
-                        .border_t_1()
-                        .border_color(theme.hairline_border())
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(4.0))
-                                .child(game_icon(
-                                    catalog,
-                                    "platinum",
-                                    IconName::Coins,
-                                    13.0,
-                                    theme.semantic.currency_plat,
-                                ))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(theme.semantic.currency_plat.to_gpui_rgb())
-                                        .child(format!("{:.1}p EV", row.expected_plat)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(4.0))
-                                .child(game_icon(
-                                    catalog,
-                                    "ducats",
-                                    IconName::Sparkles,
-                                    13.0,
-                                    theme.semantic.currency_ducats,
-                                ))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(theme.semantic.currency_ducats.to_gpui_rgb())
-                                        .child(ducats_display),
-                                ),
-                        ),
-                );
+                        let mut card = div()
+                            .id(format!("relic-card-{idx}"))
+                            .flex()
+                            .flex_col()
+                            .justify_between()
+                            .w_full()
+                            .h(px(164.0))
+                            .min_w_0()
+                            .rounded(px(10.0))
+                            .bg(theme.palette.surface.to_gpui_rgb())
+                            .border_1()
+                            .border_color(theme.hairline_border())
+                            .hover(|s| {
+                                s.bg(theme.palette.elevated.to_gpui_rgb())
+                                    .border_color(theme.strong_border())
+                            })
+                            .overflow_hidden();
 
-            grid = grid.child(card);
-        }
+                        if let Some(relic_obj) = relic_ref.cloned() {
+                            card = card.cursor_pointer().on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.open_inspector(
+                                        InspectorTarget::RelicDetail {
+                                            relic: relic_obj.clone(),
+                                        },
+                                        cx,
+                                    );
+                                },
+                            ));
+                        }
 
-        let mut wrap = div().flex().flex_col().gap(px(10.0)).child(grid);
-        if filtered.len() > limit {
-            let rem = filtered.len() - limit;
-            wrap = wrap.child(
-                div().flex().justify_center().pt(px(4.0)).child(
-                    div()
-                        .id("relics-show-more-grid")
-                        .cursor_pointer()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .px(px(16.0))
-                        .py(px(7.0))
-                        .rounded(px(8.0))
-                        .bg(theme.palette.surface.to_gpui_rgb())
-                        .border_1()
-                        .border_color(theme.strong_border())
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.palette.primary.to_gpui_rgb())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.view_states.relics.visible_limit += 48;
-                            cx.notify();
-                        }))
-                        .child(ui_icon(IconName::ChevronDown, 14.0, theme.palette.primary))
-                        .child(format!("Load 48 More ({rem} remaining)")),
-                ),
-            );
-        }
-        wrap.into_any_element()
+                        card = card
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .p(px(10.0))
+                                    .bg(theme.bg_deep().to_gpui_rgb())
+                                    .border_b_1()
+                                    .border_color(theme.hairline_border())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .flex_shrink_0()
+                                                    .size(px(36.0))
+                                                    .rounded(px(8.0))
+                                                    .bg(theme.palette.surface.to_gpui_rgb())
+                                                    .border_1()
+                                                    .border_color(e_col.with_alpha(0.35))
+                                                    .child(game_icon(
+                                                        &catalog,
+                                                        relic_era_icon_key(&row.era),
+                                                        IconName::Sparkles,
+                                                        26.0,
+                                                        e_col,
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.0))
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .truncate()
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(
+                                                                theme
+                                                                    .palette
+                                                                    .foreground
+                                                                    .to_gpui_rgb(),
+                                                            )
+                                                            .child(row.relic_name.clone()),
+                                                    )
+                                                    .child(if row.resurgence_varzia {
+                                                        status_pill("Varzia", theme.palette.accent)
+                                                    } else if row.vaulted {
+                                                        status_pill(
+                                                            "Vaulted",
+                                                            theme.semantic.badge_vaulted,
+                                                        )
+                                                    } else {
+                                                        status_pill("Active", theme.palette.success)
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(7.0))
+                                            .py(px(3.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.palette.surface.to_gpui_rgb())
+                                            .border_1()
+                                            .border_color(if row.owned_count > 0 {
+                                                theme.strong_border()
+                                            } else {
+                                                theme.hairline_border()
+                                            })
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(if row.owned_count > 0 {
+                                                theme.palette.primary.to_gpui_rgb()
+                                            } else {
+                                                theme.palette.muted.to_gpui_rgb()
+                                            })
+                                            .child(format!("×{}", row.owned_count)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .p(px(10.0))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .size(px(7.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(theme.semantic.rarity_rare.to_gpui_rgb()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(
+                                                        theme.semantic.rarity_rare.to_gpui_rgb(),
+                                                    )
+                                                    .child(rare_drop.unwrap_or_else(|| {
+                                                        "Inspect drop table".to_owned()
+                                                    })),
+                                            ),
+                                    )
+                                    .child(if uncommon_names.is_empty() {
+                                        div().into_any_element()
+                                    } else {
+                                        div()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(theme.palette.muted.to_gpui_rgb())
+                                            .child(uncommon_names.join(" · "))
+                                            .into_any_element()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .px(px(10.0))
+                                    .py(px(7.0))
+                                    .bg(theme.bg_deep().with_alpha(0.55))
+                                    .border_t_1()
+                                    .border_color(theme.hairline_border())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(game_icon(
+                                                &catalog,
+                                                "platinum",
+                                                IconName::Coins,
+                                                13.0,
+                                                theme.semantic.currency_plat,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(
+                                                        theme.semantic.currency_plat.to_gpui_rgb(),
+                                                    )
+                                                    .child(format!("{:.1}p EV", row.expected_plat)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(game_icon(
+                                                &catalog,
+                                                "ducats",
+                                                IconName::Sparkles,
+                                                13.0,
+                                                theme.semantic.currency_ducats,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(
+                                                        theme
+                                                            .semantic
+                                                            .currency_ducats
+                                                            .to_gpui_rgb(),
+                                                    )
+                                                    .child(ducats_display),
+                                            ),
+                                    ),
+                            );
+
+                        grid_row = grid_row.child(card);
+                    }
+                    rendered_rows.push(
+                        div()
+                            .w_full()
+                            .pb(px(10.0))
+                            .child(grid_row)
+                            .into_any_element(),
+                    );
+                }
+
+                rendered_rows
+            }),
+        );
+        virtual_scroll_viewport(list, &scroll_handle, &sb_theme, false).into_any_element()
     } else {
-        let mut table = section_panel(
+        let filtered_indices = Arc::new(filtered_indices);
+        let catalog = Arc::clone(catalog);
+        let theme_list = theme.clone();
+        let scroll_handle = view_state.scroll_handle.clone();
+
+        section_panel(
             theme,
             IconName::Sparkles,
-            format!("Relics ({} matching)", filtered.len()),
+            format!("Relics ({total_filtered} matching)"),
             Some(status_pill(
                 "Click any relic to inspect drops",
                 theme.palette.muted,
             )),
-        );
-        table = table.child(
+        )
+        .flex_1()
+        .min_h_0()
+        .child(
             div()
                 .flex()
                 .flex_row()
@@ -802,136 +859,139 @@ pub fn render_relics_view(
                 .child(div().w(px(90.0)).text_right().child("PLAT EV"))
                 .child(div().w(px(96.0)).text_right().child("DUCAT EV"))
                 .child(div().w(px(120.0)).text_right().child("STATUS")),
-        );
+        )
+        .child(virtual_scroll_viewport(
+            uniform_list(
+                "relics-virtual-list",
+                total_filtered,
+                cx.processor(move |this, range: Range<usize>, _window, cx| {
+                    let mut out = Vec::with_capacity(range.len());
+                    for idx in range {
+                        let Some(&entry_idx) = filtered_indices.get(idx) else {
+                            continue;
+                        };
+                        let Some(row) = this.view_states.relics.cache.rows.get(entry_idx) else {
+                            continue;
+                        };
+                        let e_col = era_color(&row.era, &theme_list);
+                        let ducats_display = row
+                            .expected_ducats
+                            .map_or_else(|| "—".to_owned(), |d| format!("{d:.1}d"));
+                        let relic_match = relic_idx_by_name
+                            .get(row.relic_name.as_str())
+                            .and_then(|&ri| catalog.relics.get(ri))
+                            .cloned();
 
-        for (idx, row) in filtered.iter().take(limit).enumerate() {
-            let e_col = era_color(&row.era, theme);
-            let ducats_display = row
-                .expected_ducats
-                .map_or_else(|| "—".to_owned(), |d| format!("{d:.1}d"));
-            let relic_match = relic_by_name.get(row.relic_name.as_str()).copied().cloned();
+                        let mut row_el = table_row_shell(idx, &theme_list)
+                            .id(format!("relic-row-{idx}"))
+                            .h(px(46.0));
+                        if let Some(relic_obj) = relic_match {
+                            row_el = row_el.cursor_pointer().on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.open_inspector(
+                                        InspectorTarget::RelicDetail {
+                                            relic: relic_obj.clone(),
+                                        },
+                                        cx,
+                                    );
+                                },
+                            ));
+                        }
 
-            let mut row_el = table_row_shell(idx, theme).id(format!("relic-row-{idx}"));
-            if let Some(relic_obj) = relic_match {
-                row_el = row_el
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_inspector(
-                            InspectorTarget::RelicDetail {
-                                relic: relic_obj.clone(),
-                            },
-                            cx,
+                        out.push(
+                            row_el
+                                .child(
+                                    div()
+                                        .w(px(96.0))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(game_icon(
+                                            &catalog,
+                                            relic_era_icon_key(&row.era),
+                                            IconName::Sparkles,
+                                            22.0,
+                                            e_col,
+                                        ))
+                                        .child(status_pill(row.era.clone(), e_col)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(row.relic_name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(74.0))
+                                        .text_right()
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(if row.owned_count > 0 {
+                                            theme_list.palette.foreground.to_gpui_rgb()
+                                        } else {
+                                            theme_list.palette.muted.to_gpui_rgb()
+                                        })
+                                        .child(format!("×{}", row.owned_count)),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(90.0))
+                                        .text_right()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme_list.semantic.currency_plat.to_gpui_rgb())
+                                        .child(format!("{:.1}p", row.expected_plat)),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(96.0))
+                                        .text_right()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(
+                                            theme_list.semantic.currency_ducats.to_gpui_rgb(),
+                                        )
+                                        .child(ducats_display),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(120.0))
+                                        .flex()
+                                        .flex_row()
+                                        .justify_end()
+                                        .gap(px(4.0))
+                                        .child(if row.resurgence_varzia {
+                                            status_pill("Varzia", theme_list.palette.accent)
+                                        } else if row.vaulted {
+                                            status_pill(
+                                                "Vaulted",
+                                                theme_list.semantic.badge_vaulted,
+                                            )
+                                        } else {
+                                            status_pill("Active", theme_list.palette.success)
+                                        }),
+                                )
+                                .into_any_element(),
                         );
-                    }));
-            }
-
-            table = table.child(
-                row_el
-                    .child(
-                        div()
-                            .w(px(96.0))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(game_icon(
-                                catalog,
-                                relic_era_icon_key(&row.era),
-                                IconName::Sparkles,
-                                22.0,
-                                e_col,
-                            ))
-                            .child(status_pill(row.era.clone(), e_col)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(row.relic_name.clone()),
-                    )
-                    .child(
-                        div()
-                            .w(px(74.0))
-                            .text_right()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(if row.owned_count > 0 {
-                                theme.palette.foreground.to_gpui_rgb()
-                            } else {
-                                theme.palette.muted.to_gpui_rgb()
-                            })
-                            .child(format!("×{}", row.owned_count)),
-                    )
-                    .child(
-                        div()
-                            .w(px(90.0))
-                            .text_right()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.semantic.currency_plat.to_gpui_rgb())
-                            .child(format!("{:.1}p", row.expected_plat)),
-                    )
-                    .child(
-                        div()
-                            .w(px(96.0))
-                            .text_right()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.semantic.currency_ducats.to_gpui_rgb())
-                            .child(ducats_display),
-                    )
-                    .child(
-                        div()
-                            .w(px(120.0))
-                            .flex()
-                            .flex_row()
-                            .justify_end()
-                            .gap(px(4.0))
-                            .child(if row.resurgence_varzia {
-                                status_pill("Varzia", theme.palette.accent)
-                            } else if row.vaulted {
-                                status_pill("Vaulted", theme.semantic.badge_vaulted)
-                            } else {
-                                status_pill("Active", theme.palette.success)
-                            }),
-                    ),
-            );
-        }
-
-        if filtered.len() > limit {
-            let rem = filtered.len() - limit;
-            table = table.child(
-                div().flex().justify_center().p(px(12.0)).child(
-                    div()
-                        .id("relics-show-more")
-                        .cursor_pointer()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .px(px(14.0))
-                        .py(px(6.0))
-                        .rounded(px(8.0))
-                        .bg(theme.palette.elevated.to_gpui_rgb())
-                        .border_1()
-                        .border_color(theme.strong_border())
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.palette.primary.to_gpui_rgb())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.view_states.relics.visible_limit += 48;
-                            cx.notify();
-                        }))
-                        .child(ui_icon(IconName::ChevronDown, 14.0, theme.palette.primary))
-                        .child(format!("Show 48 More ({rem} remaining)")),
-                ),
-            );
-        }
-        table.into_any_element()
+                    }
+                    out
+                }),
+            ),
+            &scroll_handle,
+            theme,
+            false,
+        ))
+        .into_any_element()
     };
 
     div()
+        .w_full()
+        .flex_1()
+        .min_h_0()
         .flex()
         .flex_col()
         .gap(px(12.0))

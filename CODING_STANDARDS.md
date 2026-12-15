@@ -19,9 +19,7 @@ Judgement-call standards for code review. Mechanical invariants (formatting, `cl
 
 ## UI & Iconography (`warmon-ui` / `warmon-network`)
 
-- **Two-tier icon mapping**:
-  - Warframe concepts (Sidebar tabs, categories, Warframes, weapons, Blueprints, Mastered/Vaulted/Helminth emblems, Relics, currencies, polarities, factions, cycles) use official DE/Wiki/`browse.wf` art via either bundled `crates/warmon-ui/assets/nav/` (`NavIcon::Bundled`, 48×48 with ≥2px transparent margin per `ADR-0007`) or runtime `OFFICIAL_WARFRAME_UI_ICONS` + `game_icon(...)`.
-  - Generic desktop chrome (search, chevrons, filter toggles, checkmarks, close buttons, offline fallback placeholders) uses `ui_icon(IconName::...)`.
+- **Official Warframe iconography & GPUI idioms**: Enforce the two-tier icon mapping in `.agents/rules/official-warframe-icons.md` (`ADR-0007`) and the overlay/virtualization conventions in `docs/GPUI_PATTERNS.md` (clicking cards opens centered modals; filter/sort menus open as overlaid popovers with zero layout shift).
 
 ## Testing
 

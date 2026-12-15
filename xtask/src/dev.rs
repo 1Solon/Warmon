@@ -16,7 +16,7 @@ use anyhow::{Context, Result, bail};
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(300);
-const WATCHED_EXTENSIONS: &[&str] = &["rs", "ftl", "sql", "toml"];
+const WATCHED_EXTENSIONS: &[&str] = &["rs", "ftl", "sql", "toml", "svg", "png"];
 
 pub struct DevOptions {
     pub route: Option<String>,
@@ -230,6 +230,12 @@ mod tests {
         )));
         assert!(should_trigger_rebuild(Path::new(
             "crates/warmon-storage/schema/cache.sql"
+        )));
+        assert!(should_trigger_rebuild(Path::new(
+            "crates/warmon-ui/assets/nav/lotus_crest.svg"
+        )));
+        assert!(should_trigger_rebuild(Path::new(
+            "crates/warmon-ui/assets/nav/inventory.png"
         )));
         assert!(!should_trigger_rebuild(Path::new(
             "target/debug/warmon.exe"
