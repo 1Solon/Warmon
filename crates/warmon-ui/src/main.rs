@@ -29,12 +29,7 @@ fn main() -> Result<()> {
         };
     }
 
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .try_init();
+    warmon_ui::logging::init(&data_dir);
 
     let Some(app_handle) = AppHandle::boot_single_instance(&AppBootConfig {
         data_dir,

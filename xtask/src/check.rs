@@ -59,6 +59,44 @@ pub fn run_check(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Full local verification gate matching CI (`headless-check` + `ui-check`):
+/// fmt, clippy across the full workspace including `warmon-ui`, `check-deps`, optional local
+/// `cargo deny check`, `cargo test-headless`, and `cargo test -p warmon-ui --lib`.
+pub fn run_check_all(root: &Path) -> Result<()> {
+    run_cmd(root, "cargo", &["fmt", "--all", "--check"])?;
+    run_check_deps(root)?;
+    run_cmd(
+        root,
+        "cargo",
+        &[
+            "clippy",
+            "--workspace",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    )?;
+    if is_cargo_subcommand_available("deny") {
+        run_cmd(root, "cargo", &["deny", "check"])?;
+    } else {
+        println!("[xtask] skipping `cargo deny check` (not installed locally; enforced in CI)");
+    }
+    run_cmd(root, "cargo", &["test-headless"])?;
+    run_cmd(root, "cargo", &["test", "-p", "warmon-ui", "--lib"])?;
+    println!("[xtask] All workspace + UI check gates passed.");
+    Ok(())
+}
+
+fn is_cargo_subcommand_available(subcommand: &str) -> bool {
+    Command::new("cargo")
+        .args([subcommand, "--version"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 pub fn run_check_deps(root: &Path) -> Result<()> {
     let output = Command::new("cargo")
         .current_dir(root)
