@@ -922,6 +922,52 @@ impl CacheDb {
         }
         Ok(entry)
     }
+
+    /// Load all indexed icon `(source_key, sha256, ext)` rows in a single read for startup
+    /// hydration so previously cached item icons render immediately on frame 1.
+    pub fn load_all_cached_icons(&self) -> Result<Vec<(String, String, String)>, StorageError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare("SELECT source_key, sha256, ext FROM icon_cache_index")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Look up multiple icon cache entries and refresh their LRU timestamps inside a single
+    /// transaction instead of issuing one auto-commit `UPDATE` per icon.
+    pub fn lookup_icons_batch(
+        &self,
+        source_keys: &[String],
+        now_ms: i64,
+    ) -> Result<Vec<(String, String, String)>, StorageError> {
+        if source_keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let mut found = Vec::new();
+        {
+            let mut select_stmt =
+                tx.prepare("SELECT sha256, ext FROM icon_cache_index WHERE source_key = ?1")?;
+            let mut touch_stmt = tx.prepare(
+                "UPDATE icon_cache_index SET last_accessed_at_ms = ?1 WHERE source_key = ?2",
+            )?;
+            for key in source_keys {
+                if let Some((sha, ext)) = select_stmt
+                    .query_row(params![key], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .optional()?
+                {
+                    let _ = touch_stmt.execute(params![now_ms, key]);
+                    found.push((key.clone(), sha, ext));
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(found)
+    }
 }
 
 fn apply_cache_pragmas(conn: &Connection, is_file: bool) -> Result<(), StorageError> {

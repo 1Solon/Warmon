@@ -304,4 +304,39 @@ mod tests {
             .expect("rec2");
         assert_eq!(ev2, vec![("h1".to_owned(), "png".to_owned())]);
     }
+
+    #[test]
+    fn icon_cache_load_all_and_batch_lookup_refresh_lru() {
+        let cache = CacheDb::open_in_memory().expect("mem cache");
+        cache
+            .record_icon_and_evict("k1", "h1", "png", 50, 100, 200)
+            .expect("rec1");
+        cache
+            .record_icon_and_evict("k2", "h2", "webp", 50, 200, 200)
+            .expect("rec2");
+
+        let mut all = cache.load_all_cached_icons().expect("load all");
+        all.sort();
+        assert_eq!(
+            all,
+            vec![
+                ("k1".to_owned(), "h1".to_owned(), "png".to_owned()),
+                ("k2".to_owned(), "h2".to_owned(), "webp".to_owned()),
+            ]
+        );
+
+        // Batch-touch `k1` at t=300 so `k2` (t=200) becomes the oldest and gets evicted next.
+        let hits = cache
+            .lookup_icons_batch(&["k1".to_owned(), "missing".to_owned()], 300)
+            .expect("batch lookup");
+        assert_eq!(
+            hits,
+            vec![("k1".to_owned(), "h1".to_owned(), "png".to_owned())]
+        );
+
+        let evicted = cache
+            .record_icon_and_evict("k3", "h3", "png", 120, 400, 200)
+            .expect("rec3");
+        assert_eq!(evicted, vec![("h2".to_owned(), "webp".to_owned())]);
+    }
 }

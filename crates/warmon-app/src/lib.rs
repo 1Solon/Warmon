@@ -7,6 +7,7 @@ pub mod run_archive;
 pub mod state;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -52,6 +53,8 @@ const LOGIN_SYNC_DELAY_MS: u64 = 250;
 const WORLD_REFRESH_ACTIVE_MS: u64 = 60_000;
 const WORLD_REFRESH_IDLE_MS: u64 = 300_000;
 const WORLD_REFRESH_EXPIRY_MIN_GAP_MS: u64 = 15_000;
+const ICON_FLUSH_BATCH_SIZE: usize = 6;
+const ICON_FLUSH_INTERVAL_MS: u64 = 150;
 
 /// Application runtime error type.
 #[derive(Debug, Error)]
@@ -249,6 +252,7 @@ pub struct SliceWatches {
 pub struct AppHandle {
     runtime: Arc<tokio::runtime::Runtime>,
     cmd_tx: mpsc::UnboundedSender<AppCommand>,
+    icon_tx: mpsc::UnboundedSender<Vec<String>>,
     status_rx: watch::Receiver<Arc<AppStatusSnapshot>>,
     slices: SliceWatches,
     events_rx: async_channel::Receiver<AppEvent>,
@@ -448,7 +452,9 @@ impl AppHandle {
             pt_runs: user_db.load_pt_runs()?,
         });
 
-        let ui_icons_dir = paths.icon_cache_dir().join("ui");
+        let icon_dir = paths.icon_cache_dir();
+        let initial_icon_paths = preload_cached_icon_paths(&cache_db, &icon_dir);
+        let ui_icons_dir = icon_dir.join("ui");
         let mut initial_ui_icons = HashMap::new();
         for &(stem, _) in OFFICIAL_WARFRAME_UI_ICONS {
             for ext in ["png", "webp", "jpg", "gif"] {
@@ -459,6 +465,11 @@ impl AppHandle {
                 }
             }
         }
+        let missing_ui_icons: Vec<(&'static str, &'static str)> = OFFICIAL_WARFRAME_UI_ICONS
+            .iter()
+            .copied()
+            .filter(|(stem, _)| !initial_ui_icons.contains_key(*stem))
+            .collect();
         let initial_textured_count = catalog_items
             .iter()
             .filter(|i| i.texture_path.as_deref().is_some_and(|s| !s.is_empty()))
@@ -472,7 +483,7 @@ impl AppHandle {
             syncing: false,
             items: Arc::new(catalog_items),
             items_by_path: Arc::new(initial_catalog_index),
-            icon_paths: HashMap::new(),
+            icon_paths: initial_icon_paths,
             ui_icons: initial_ui_icons,
             relics: Arc::new(catalog_relics),
             recipes: Arc::new(catalog_recipes),
@@ -515,6 +526,7 @@ impl AppHandle {
         });
 
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<AppCommand>();
+        let (icon_tx, mut icon_rx) = mpsc::unbounded_channel::<Vec<String>>();
         let (status_tx, status_rx) = watch::channel(initial_status);
         let (inv_tx, inv_rx) = watch::channel(initial_inventory);
         let (mkt_tx, mkt_rx) = watch::channel(initial_market);
@@ -593,15 +605,18 @@ impl AppHandle {
                 }
             });
 
-            // Hydrate official Warframe UI icons (currencies, relics, HUD nav, polarities, planets)
-            // into `<data_dir>/cache/icons/ui/` once and publish local disk paths to `CatalogState`.
-            if let Some(ref fetcher) = icon_fetcher {
+            // Hydrate any missing official Warframe UI icons (currencies, relics, HUD nav,
+            // polarities, planets) into `<data_dir>/cache/icons/ui/` and merge atomically into
+            // `CatalogState` (already-cached icons are loaded synchronously above).
+            if !missing_ui_icons.is_empty()
+                && let Some(ref fetcher) = icon_fetcher
+            {
                 let fetcher = fetcher.clone();
                 let cat_tx_ui = cat_tx.clone();
                 let dir = ui_icons_dir.clone();
                 runtime.spawn(async move {
                     let mut set = tokio::task::JoinSet::new();
-                    for &(stem, url) in OFFICIAL_WARFRAME_UI_ICONS {
+                    for (stem, url) in missing_ui_icons {
                         let f = fetcher.clone();
                         let d = dir.clone();
                         set.spawn(async move {
@@ -616,11 +631,13 @@ impl AppHandle {
                         }
                     }
                     if !fetched.is_empty() {
-                        let mut next_cat = (**cat_tx_ui.borrow()).clone();
-                        for (stem, path) in fetched {
-                            next_cat.ui_icons.insert(stem, path);
-                        }
-                        let _ = cat_tx_ui.send(Arc::new(next_cat));
+                        cat_tx_ui.send_modify(|arc| {
+                            let mut next_cat = (**arc).clone();
+                            for (stem, path) in fetched {
+                                next_cat.ui_icons.insert(stem, path);
+                            }
+                            *arc = Arc::new(next_cat);
+                        });
                     }
                 });
             }
@@ -827,9 +844,35 @@ impl AppHandle {
             });
         }
 
+        // Dedicated item-icon hydration worker so `EnsureIcons` is never head-of-line blocked
+        // behind startup `RefreshWorldState`, Wiki scrapes, `SyncInventoryNow`, or `RefreshCatalog`.
+        {
+            let icons_in_flight = Arc::new(tokio::sync::Mutex::new(HashSet::<String>::new()));
+            let cache_db_icons = Arc::clone(&cache_db);
+            let cat_tx_icons = cat_tx.clone();
+            let icon_fetcher_worker = icon_fetcher.clone();
+            let icon_dir_worker = icon_dir.clone();
+            let clock_icons = Arc::clone(&clock);
+            let rt_handle_icons = runtime.handle().clone();
+            runtime.spawn(async move {
+                while let Some(keys) = icon_rx.recv().await {
+                    process_ensure_icons_batch(
+                        keys,
+                        icon_fetcher_worker.as_ref(),
+                        &cache_db_icons,
+                        &cat_tx_icons,
+                        &icons_in_flight,
+                        &icon_dir_worker,
+                        clock_icons.now_ms() as i64,
+                        &rt_handle_icons,
+                    )
+                    .await;
+                }
+            });
+        }
+
         // Core orchestrator loop.
-        let icons_in_flight = Arc::new(tokio::sync::Mutex::new(HashSet::<String>::new()));
-        let rt_handle_orch = runtime.handle().clone();
+        let icon_tx_orch = icon_tx.clone();
         runtime.spawn(async move {
             let mut latest_baseline: Option<NormalizedInventory> = initial_baseline;
             let mut latest_raw_inv: Option<(serde_json::Value, u64)> = initial_raw_inv;
@@ -975,9 +1018,11 @@ impl AppHandle {
                     }
                     AppCommand::RefreshCatalog => {
                         if let Some(ref client) = catalog_client {
-                            let mut start_cat = (**cat_tx.borrow()).clone();
-                            start_cat.syncing = true;
-                            let _ = cat_tx.send(Arc::new(start_cat));
+                            cat_tx.send_modify(|arc| {
+                                let mut start_cat = (**arc).clone();
+                                start_cat.syncing = true;
+                                *arc = Arc::new(start_cat);
+                            });
 
                             let locale = cfg_tx.borrow().config.game_data_locale;
                             let bundle = client.fetch_full_live_catalog(locale).await;
@@ -1011,16 +1056,18 @@ impl AppHandle {
                                     .await
                                 {
                                     let index = CatalogState::build_index(&items);
-                                    let mut next_cat = (**cat_tx.borrow()).clone();
-                                    next_cat.item_count = items.len();
-                                    next_cat.relic_count = relics.len();
-                                    next_cat.recipe_count = recipes.len();
-                                    next_cat.syncing = false;
-                                    next_cat.items = Arc::new(items);
-                                    next_cat.items_by_path = Arc::new(index);
-                                    next_cat.relics = Arc::new(relics);
-                                    next_cat.recipes = Arc::new(recipes);
-                                    let _ = cat_tx.send(Arc::new(next_cat));
+                                    cat_tx.send_modify(|arc| {
+                                        let mut next_cat = (**arc).clone();
+                                        next_cat.item_count = items.len();
+                                        next_cat.relic_count = relics.len();
+                                        next_cat.recipe_count = recipes.len();
+                                        next_cat.syncing = false;
+                                        next_cat.items = Arc::new(items);
+                                        next_cat.items_by_path = Arc::new(index);
+                                        next_cat.relics = Arc::new(relics);
+                                        next_cat.recipes = Arc::new(recipes);
+                                        *arc = Arc::new(next_cat);
+                                    });
 
                                     if !sched.is_empty() {
                                         let mut next_w = (**world_tx.borrow()).clone();
@@ -1039,9 +1086,11 @@ impl AppHandle {
                                     });
                                 }
                             } else {
-                                let mut done_cat = (**cat_tx.borrow()).clone();
-                                done_cat.syncing = false;
-                                let _ = cat_tx.send(Arc::new(done_cat));
+                                cat_tx.send_modify(|arc| {
+                                    let mut done_cat = (**arc).clone();
+                                    done_cat.syncing = false;
+                                    *arc = Arc::new(done_cat);
+                                });
                             }
 
                             let mut tel = (**tel_tx.borrow()).clone();
@@ -1404,11 +1453,13 @@ impl AppHandle {
                                 None,
                                 clock.now_ms() as i64,
                             );
-                            let mut next = (**cat_tx.borrow()).clone();
-                            if !next.saved_wiki_searches.contains(&trimmed) {
-                                next.saved_wiki_searches.insert(0, trimmed);
-                            }
-                            let _ = cat_tx.send(Arc::new(next));
+                            cat_tx.send_modify(|arc| {
+                                let mut next = (**arc).clone();
+                                if !next.saved_wiki_searches.contains(&trimmed) {
+                                    next.saved_wiki_searches.insert(0, trimmed);
+                                }
+                                *arc = Arc::new(next);
+                            });
                         }
                     }
                     AppCommand::ImportInventoryRaw {
@@ -1717,117 +1768,7 @@ impl AppHandle {
                         let _ = alerts_tx.send(Arc::new(next));
                     }
                     AppCommand::EnsureIcons(keys) => {
-                        if let Some(ref fetcher) = icon_fetcher {
-                            let cat_snap = Arc::clone(&*cat_tx.borrow());
-                            let icon_dir = paths.icon_cache_dir();
-                            let now_ms = clock.now_ms() as i64;
-                            let mut to_fetch: Vec<(String, Option<String>, Option<String>)> =
-                                Vec::new();
-                            let mut found_cached: Vec<(String, PathBuf)> = Vec::new();
-
-                            {
-                                let mut in_flight = icons_in_flight.lock().await;
-                                for key in keys {
-                                    if cat_snap.icon_paths.contains_key(&key)
-                                        || in_flight.contains(&key)
-                                    {
-                                        continue;
-                                    }
-                                    if let Ok(Some((sha, ext))) = cache_db.lookup_icon(&key, now_ms)
-                                    {
-                                        let candidate = icon_dir.join(format!("{sha}.{ext}"));
-                                        if candidate.exists() {
-                                            found_cached.push((key, candidate));
-                                            continue;
-                                        }
-                                    }
-                                    if let Some(item) = cat_snap.lookup_item(&key) {
-                                        let tex = item.texture_path.clone();
-                                        let thumb = item
-                                            .extra
-                                            .get("wfm_thumb")
-                                            .and_then(serde_json::Value::as_str)
-                                            .map(ToOwned::to_owned);
-                                        if tex.is_some() || thumb.is_some() {
-                                            in_flight.insert(key.clone());
-                                            to_fetch.push((key, tex, thumb));
-                                        }
-                                    }
-                                }
-                            }
-
-                            if !found_cached.is_empty() {
-                                let mut next_cat = (**cat_tx.borrow()).clone();
-                                for (k, p) in found_cached {
-                                    next_cat.icon_paths.insert(k, p);
-                                }
-                                let _ = cat_tx.send(Arc::new(next_cat));
-                            }
-
-                            if !to_fetch.is_empty() {
-                                let fetcher = fetcher.clone();
-                                let db = Arc::clone(&cache_db);
-                                let cat_tx_icons = cat_tx.clone();
-                                let in_flight_ref = Arc::clone(&icons_in_flight);
-                                rt_handle_orch.spawn(async move {
-                                    let mut set = tokio::task::JoinSet::new();
-                                    for (key, tex, thumb) in to_fetch {
-                                        let f = fetcher.clone();
-                                        let dir = icon_dir.clone();
-                                        set.spawn(async move {
-                                            let res = f
-                                                .fetch_icon_with_wfm(
-                                                    &dir,
-                                                    tex.as_deref(),
-                                                    None,
-                                                    None,
-                                                    thumb.as_deref(),
-                                                )
-                                                .await
-                                                .ok()
-                                                .flatten();
-                                            (key, res)
-                                        });
-                                    }
-                                    let mut resolved = Vec::new();
-                                    let mut done_keys = Vec::new();
-                                    while let Some(joined) = set.join_next().await {
-                                        let Ok((key, fetched)) = joined else {
-                                            continue;
-                                        };
-                                        done_keys.push(key.clone());
-                                        if let Some(icon) = fetched {
-                                            if let Ok(evicted) = db.record_icon_and_evict(
-                                                &key,
-                                                &icon.sha256,
-                                                icon.ext,
-                                                icon.byte_size,
-                                                now_ms,
-                                                ICON_CACHE_MAX_BYTES,
-                                            ) {
-                                                for (sha, ext) in evicted {
-                                                    let _ = std::fs::remove_file(
-                                                        icon_dir.join(format!("{sha}.{ext}")),
-                                                    );
-                                                }
-                                            }
-                                            resolved.push((key, icon.path));
-                                        }
-                                    }
-                                    if !resolved.is_empty() {
-                                        let mut next_cat = (**cat_tx_icons.borrow()).clone();
-                                        for (k, p) in resolved {
-                                            next_cat.icon_paths.insert(k, p);
-                                        }
-                                        let _ = cat_tx_icons.send(Arc::new(next_cat));
-                                    }
-                                    let mut guard = in_flight_ref.lock().await;
-                                    for k in done_keys {
-                                        guard.remove(&k);
-                                    }
-                                });
-                            }
-                        }
+                        let _ = icon_tx_orch.send(keys);
                     }
                     AppCommand::SetQuickSnoozeMinutes(mins) => {
                         let mut next = (**alerts_tx.borrow()).clone();
@@ -1848,6 +1789,7 @@ impl AppHandle {
         Ok(Self {
             runtime,
             cmd_tx,
+            icon_tx,
             status_rx,
             slices,
             events_rx,
@@ -1857,6 +1799,10 @@ impl AppHandle {
 
     /// Primitive 1: Dispatch a typed intent into the background Tokio runtime.
     pub fn dispatch(&self, cmd: AppCommand) {
+        if let AppCommand::EnsureIcons(keys) = cmd {
+            let _ = self.icon_tx.send(keys);
+            return;
+        }
         let _ = self.cmd_tx.send(cmd);
     }
 
@@ -2531,6 +2477,241 @@ fn execute_wiki_search(
             }
         }
     }
+}
+
+/// Preload all indexed icon cache entries whose files currently exist in `icon_dir` using a
+/// single `read_dir` scan + single SQLite query so cached item icons render on frame 1.
+fn preload_cached_icon_paths(cache_db: &CacheDb, icon_dir: &Path) -> HashMap<String, PathBuf> {
+    let Ok(rows) = cache_db.load_all_cached_icons() else {
+        return HashMap::new();
+    };
+    if rows.is_empty() {
+        return HashMap::new();
+    }
+    let existing_files: HashSet<OsString> = std::fs::read_dir(icon_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|ft| ft.is_file()))
+        .map(|e| e.file_name())
+        .collect();
+    if existing_files.is_empty() {
+        return HashMap::new();
+    }
+
+    let mut out = HashMap::with_capacity(rows.len());
+    for (source_key, sha, ext) in rows {
+        let file_name = format!("{sha}.{ext}");
+        if existing_files.contains(std::ffi::OsStr::new(&file_name)) {
+            out.insert(source_key, icon_dir.join(file_name));
+        }
+    }
+    out
+}
+
+/// Atomically merge a batch of resolved icon paths into `CatalogState` via `watch::Sender::send_modify`
+/// so concurrent catalog / UI-icon / item-icon updates never overwrite each other.
+fn publish_icon_paths(
+    cat_tx: &watch::Sender<Arc<CatalogState>>,
+    resolved: &mut Vec<(String, PathBuf)>,
+) {
+    if resolved.is_empty() {
+        return;
+    }
+    let batch = std::mem::take(resolved);
+    cat_tx.send_modify(|arc| {
+        let mut next_cat = (**arc).clone();
+        for (k, p) in batch {
+            next_cat.icon_paths.insert(k, p);
+        }
+        *arc = Arc::new(next_cat);
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn process_ensure_icons_batch(
+    keys: Vec<String>,
+    icon_fetcher: Option<&IconFetcher>,
+    cache_db: &Arc<CacheDb>,
+    cat_tx: &watch::Sender<Arc<CatalogState>>,
+    icons_in_flight: &Arc<tokio::sync::Mutex<HashSet<String>>>,
+    icon_dir: &Path,
+    now_ms: i64,
+    rt_handle: &tokio::runtime::Handle,
+) {
+    let Some(fetcher) = icon_fetcher else {
+        return;
+    };
+
+    let cat_snap = Arc::clone(&*cat_tx.borrow());
+    let mut seen_in_batch = HashSet::with_capacity(keys.len());
+    let candidate_keys: Vec<String> = {
+        let in_flight = icons_in_flight.lock().await;
+        keys.into_iter()
+            .filter(|k| {
+                seen_in_batch.insert(k.clone())
+                    && !cat_snap.icon_paths.contains_key(k)
+                    && !in_flight.contains(k)
+            })
+            .collect()
+    };
+    if candidate_keys.is_empty() {
+        return;
+    }
+
+    // Batch-check SQLite in a single transaction on the blocking pool.
+    let db_lookup = Arc::clone(cache_db);
+    let lookup_keys = candidate_keys.clone();
+    let db_hits = tokio::task::spawn_blocking(move || {
+        db_lookup
+            .lookup_icons_batch(&lookup_keys, now_ms)
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
+
+    let mut found_cached: Vec<(String, PathBuf)> = Vec::new();
+    let mut hit_keys: HashSet<String> = HashSet::with_capacity(db_hits.len());
+    for (key, sha, ext) in db_hits {
+        let candidate = icon_dir.join(format!("{sha}.{ext}"));
+        if candidate.exists() {
+            hit_keys.insert(key.clone());
+            found_cached.push((key, candidate));
+        }
+    }
+
+    if !found_cached.is_empty() {
+        publish_icon_paths(cat_tx, &mut found_cached);
+    }
+
+    let mut to_fetch: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+    {
+        let mut in_flight = icons_in_flight.lock().await;
+        for key in candidate_keys {
+            if hit_keys.contains(&key) || in_flight.contains(&key) {
+                continue;
+            }
+            if let Some(item) = cat_snap.lookup_item(&key) {
+                let tex = item.texture_path.clone();
+                let thumb = item
+                    .extra
+                    .get("wfm_thumb")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned);
+                if tex.is_some() || thumb.is_some() {
+                    in_flight.insert(key.clone());
+                    to_fetch.push((key, tex, thumb));
+                }
+            }
+        }
+    }
+
+    if to_fetch.is_empty() {
+        return;
+    }
+
+    let fetcher = fetcher.clone();
+    let db = Arc::clone(cache_db);
+    let cat_tx_icons = cat_tx.clone();
+    let in_flight_ref = Arc::clone(icons_in_flight);
+    let icon_dir_batch = icon_dir.to_path_buf();
+
+    rt_handle.spawn(async move {
+        let mut set = tokio::task::JoinSet::new();
+        for (key, tex, thumb) in to_fetch {
+            let f = fetcher.clone();
+            let dir = icon_dir_batch.clone();
+            set.spawn(async move {
+                let res = f
+                    .fetch_icon_with_wfm(&dir, tex.as_deref(), None, None, thumb.as_deref())
+                    .await
+                    .ok()
+                    .flatten();
+                (key, res)
+            });
+        }
+
+        let mut pending_publish: Vec<(String, PathBuf)> = Vec::new();
+        let mut pending_in_flight_clear: Vec<String> = Vec::new();
+        let flush_interval = std::time::Duration::from_millis(ICON_FLUSH_INTERVAL_MS);
+        let mut last_flush = tokio::time::Instant::now();
+
+        loop {
+            let next_joined = if pending_publish.is_empty() {
+                set.join_next().await
+            } else {
+                let remaining = flush_interval.saturating_sub(last_flush.elapsed());
+                tokio::select! {
+                    res = set.join_next() => res,
+                    () = tokio::time::sleep(remaining) => {
+                        publish_icon_paths(&cat_tx_icons, &mut pending_publish);
+                        let mut guard = in_flight_ref.lock().await;
+                        for k in pending_in_flight_clear.drain(..) {
+                            guard.remove(&k);
+                        }
+                        last_flush = tokio::time::Instant::now();
+                        continue;
+                    }
+                }
+            };
+
+            let Some(joined) = next_joined else {
+                break;
+            };
+            let Ok((key, fetched)) = joined else {
+                continue;
+            };
+
+            if let Some(icon) = fetched {
+                let db_rec = Arc::clone(&db);
+                let dir_rec = icon_dir_batch.clone();
+                let key_rec = key.clone();
+                let sha_rec = icon.sha256.clone();
+                let ext_rec = icon.ext;
+                let byte_size = icon.byte_size;
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(evicted) = db_rec.record_icon_and_evict(
+                        &key_rec,
+                        &sha_rec,
+                        ext_rec,
+                        byte_size,
+                        now_ms,
+                        ICON_CACHE_MAX_BYTES,
+                    ) {
+                        for (sha, ext) in evicted {
+                            let _ = std::fs::remove_file(dir_rec.join(format!("{sha}.{ext}")));
+                        }
+                    }
+                })
+                .await;
+
+                pending_publish.push((key.clone(), icon.path));
+                pending_in_flight_clear.push(key);
+
+                if pending_publish.len() >= ICON_FLUSH_BATCH_SIZE {
+                    publish_icon_paths(&cat_tx_icons, &mut pending_publish);
+                    let mut guard = in_flight_ref.lock().await;
+                    for k in pending_in_flight_clear.drain(..) {
+                        guard.remove(&k);
+                    }
+                    last_flush = tokio::time::Instant::now();
+                }
+            } else {
+                in_flight_ref.lock().await.remove(&key);
+            }
+        }
+
+        if !pending_publish.is_empty() {
+            publish_icon_paths(&cat_tx_icons, &mut pending_publish);
+        }
+        if !pending_in_flight_clear.is_empty() {
+            let mut guard = in_flight_ref.lock().await;
+            for k in pending_in_flight_clear.drain(..) {
+                guard.remove(&k);
+            }
+        }
+    });
 }
 
 fn check_ocr_assets_present() -> bool {
@@ -3273,5 +3454,196 @@ mod tests {
         assert_eq!(auto.tasks.get("archonHunt").map(|t| t.count), Some(1));
 
         app.dispatch(AppCommand::Shutdown);
+    }
+
+    #[test]
+    fn boot_preloads_cached_icons_from_disk_and_skips_missing_files() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = DataPaths::new(tmp.path());
+        paths.ensure_dirs().expect("dirs");
+
+        let icon_dir = paths.icon_cache_dir();
+        let present_file = icon_dir.join("aaa111.png");
+        std::fs::write(&present_file, b"fake-png-bytes").expect("write icon");
+
+        let cache_db = CacheDb::open(paths.cache_db()).expect("cache db");
+        cache_db
+            .record_icon_and_evict(
+                "/Lotus/Types/Items/PresentItem",
+                "aaa111",
+                "png",
+                14,
+                1_000,
+                ICON_CACHE_MAX_BYTES,
+            )
+            .expect("record present");
+        cache_db
+            .record_icon_and_evict(
+                "/Lotus/Types/Items/MissingOnDisk",
+                "bbb222",
+                "png",
+                14,
+                1_000,
+                ICON_CACHE_MAX_BYTES,
+            )
+            .expect("record missing");
+        drop(cache_db);
+
+        let app = AppHandle::boot_headless(&AppBootConfig {
+            data_dir: tmp.path().to_path_buf(),
+            safe_mode: false,
+        })
+        .expect("boot headless");
+
+        // Present cached icon is immediately available on frame 1 with zero EnsureIcons calls.
+        let cat = app.slices().catalog.borrow().clone();
+        assert_eq!(
+            cat.local_icon_for("/Lotus/Types/Items/PresentItem"),
+            Some(&present_file)
+        );
+        assert_eq!(cat.local_icon_for("/Lotus/Types/Items/MissingOnDisk"), None);
+
+        app.dispatch(AppCommand::Shutdown);
+    }
+
+    #[test]
+    fn ensure_icons_streams_fast_icons_before_slow_straggler_finishes() {
+        use std::collections::BTreeMap;
+        use std::io::Cursor;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use warmon_domain::{CatalogItem, InternalPath};
+        use warmon_network::IconCdnEndpoints;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+
+        rt.block_on(async {
+            // Generate a tiny valid 2x2 PNG.
+            let mut png_buf = Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(2, 2, image::Rgba([212, 168, 67, 255]))
+                .write_to(&mut png_buf, image::ImageFormat::Png)
+                .expect("encode png");
+            let png_bytes = Arc::new(png_buf.into_inner());
+
+            // Local HTTP server: `/fast.png` answers immediately; `/slow.png` stalls for 900 ms.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let png_srv = Arc::clone(&png_bytes);
+            let server = tokio::spawn(async move {
+                for _ in 0..2 {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let body = Arc::clone(&png_srv);
+                    tokio::spawn(async move {
+                        let mut req = [0u8; 512];
+                        let n = sock.read(&mut req).await.unwrap_or(0);
+                        let req_str = String::from_utf8_lossy(&req[..n]);
+                        if req_str.contains("/slow.png") {
+                            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+                        }
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(header.as_bytes()).await;
+                        let _ = sock.write_all(&body).await;
+                    });
+                }
+            });
+
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let icon_dir = tmp.path().join("icons");
+            std::fs::create_dir_all(&icon_dir).expect("mkdir");
+            let cache_db = Arc::new(CacheDb::open_in_memory().expect("mem cache"));
+
+            let base_url = format!("http://{addr}");
+            let fetcher = IconFetcher::new(IconCdnEndpoints {
+                de_content_base: base_url.clone(),
+                browse_wf_base: base_url.clone(),
+                wfcd_img_base: base_url,
+            })
+            .expect("fetcher");
+
+            let items = vec![
+                CatalogItem {
+                    internal_path: InternalPath::normalize_lossy("/Lotus/Fast"),
+                    name_en: "Fast".into(),
+                    localized_names: BTreeMap::new(),
+                    category: "Resource".into(),
+                    texture_path: Some("fast.png".into()),
+                    vaulted: false,
+                    mastery_req: None,
+                    max_rank: None,
+                    ducats: None,
+                    tradable: false,
+                    extra: serde_json::json!({}),
+                },
+                CatalogItem {
+                    internal_path: InternalPath::normalize_lossy("/Lotus/Slow"),
+                    name_en: "Slow".into(),
+                    localized_names: BTreeMap::new(),
+                    category: "Resource".into(),
+                    texture_path: Some("slow.png".into()),
+                    vaulted: false,
+                    mastery_req: None,
+                    max_rank: None,
+                    ducats: None,
+                    tradable: false,
+                    extra: serde_json::json!({}),
+                },
+            ];
+            let index = CatalogState::build_index(&items);
+            let initial_cat = Arc::new(CatalogState {
+                item_count: items.len(),
+                items: Arc::new(items),
+                items_by_path: Arc::new(index),
+                ..CatalogState::default()
+            });
+            let (cat_tx, mut cat_rx) = watch::channel(initial_cat);
+            let in_flight = Arc::new(tokio::sync::Mutex::new(HashSet::new()));
+
+            let started = tokio::time::Instant::now();
+            process_ensure_icons_batch(
+                vec!["/Lotus/Fast".into(), "/Lotus/Slow".into()],
+                Some(&fetcher),
+                &cache_db,
+                &cat_tx,
+                &in_flight,
+                &icon_dir,
+                1_000,
+                &tokio::runtime::Handle::current(),
+            )
+            .await;
+
+            // Fast icon must flush via the 150ms incremental timer well BEFORE the 900ms straggler!
+            tokio::time::timeout(std::time::Duration::from_millis(600), cat_rx.changed())
+                .await
+                .expect("fast icon should stream promptly")
+                .expect("watch open");
+            let elapsed_fast = started.elapsed();
+            let first_snap = cat_rx.borrow().clone();
+            assert!(first_snap.local_icon_for("/Lotus/Fast").is_some());
+            assert!(
+                first_snap.local_icon_for("/Lotus/Slow").is_none(),
+                "fast icon should publish before slow straggler completes (elapsed={elapsed_fast:?})"
+            );
+
+            // Then the slow icon arrives once its response completes.
+            tokio::time::timeout(std::time::Duration::from_secs(2), cat_rx.changed())
+                .await
+                .expect("slow icon should arrive next")
+                .expect("watch open");
+            let second_snap = cat_rx.borrow().clone();
+            assert!(second_snap.local_icon_for("/Lotus/Fast").is_some());
+            assert!(second_snap.local_icon_for("/Lotus/Slow").is_some());
+
+            server.abort();
+        });
     }
 }

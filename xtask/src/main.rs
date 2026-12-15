@@ -22,6 +22,8 @@ struct XtaskCli {
 enum XtaskCommand {
     /// Run fmt, clippy (headless), check-deps, cargo deny, and cargo test-headless.
     Check,
+    /// Run full local gate matching CI: fmt, check-deps, workspace + UI clippy, and headless + UI tests.
+    CheckAll,
     /// Verify the 7-crate dependency DAG, zero gpui leakage, and audited unsafe submodules.
     CheckDeps,
     /// Download and SHA-256 verify Apache-2.0 ONNX models and CPU ORT dylibs into `.cache/ocr-assets/`.
@@ -74,6 +76,7 @@ fn main() -> Result<()> {
     let root = workspace_root();
     match cli.command {
         XtaskCommand::Check => check::run_check(&root),
+        XtaskCommand::CheckAll => check::run_check_all(&root),
         XtaskCommand::CheckDeps => check::run_check_deps(&root),
         XtaskCommand::FetchOcrAssets => assets::fetch_ocr_assets(&root),
         XtaskCommand::BuildSeed { synthetic } => seed::build_seed(&root, synthetic),
