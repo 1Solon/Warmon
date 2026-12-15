@@ -331,6 +331,9 @@ impl WorldStateClient {
                 });
             }
         }
+
+        // 3. If Sortie or Archon Hunt was absent from DE worldState, fallback to warframestat.us.
+        self.merge_warframestat_sortie_and_archon(snap, base).await;
     }
 
     async fn load_sol_nodes_cached(&self) -> HashMap<String, (String, String)> {
@@ -533,8 +536,180 @@ impl WorldStateClient {
                 .collect();
         }
 
+        self.merge_warframestat_sortie_and_archon(snap, base).await;
+
         Ok(())
     }
+
+    async fn merge_warframestat_sortie_and_archon(
+        &self,
+        snap: &mut WorldStateSnapshot,
+        base: &str,
+    ) {
+        if snap.sortie.is_none()
+            && let Ok(resp) = self.http.get(format!("{base}/sortie")).send().await
+            && resp.status().is_success()
+            && let Ok(doc) = resp.json::<Value>().await
+        {
+            let id = doc
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            if !id.is_empty() {
+                let boss = doc
+                    .get("boss")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let faction = doc
+                    .get("faction")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let activation_ms = doc
+                    .get("activation")
+                    .and_then(Value::as_str)
+                    .and_then(parse_iso8601_utc_ms)
+                    .unwrap_or(0);
+                let expiry_ms = doc
+                    .get("expiry")
+                    .and_then(Value::as_str)
+                    .and_then(parse_iso8601_utc_ms)
+                    .unwrap_or(0);
+                let missions = doc
+                    .get("variants")
+                    .and_then(Value::as_array)
+                    .map_or_default(|arr| {
+                        arr.iter()
+                            .filter_map(|m| {
+                                let mt = m.get("missionType").and_then(Value::as_str)?;
+                                let node = m.get("node").and_then(Value::as_str).unwrap_or("");
+                                let modifier =
+                                    m.get("modifier").and_then(Value::as_str).unwrap_or("");
+                                Some(format!("{mt} - {node} - {modifier}"))
+                            })
+                            .collect()
+                    });
+                snap.sortie = Some(SortieInfo {
+                    id,
+                    boss,
+                    faction,
+                    activation_ms,
+                    expiry_ms,
+                    missions,
+                });
+            }
+        }
+
+        if snap.archon_hunt.is_none()
+            && let Ok(resp) = self.http.get(format!("{base}/archonHunt")).send().await
+            && resp.status().is_success()
+            && let Ok(doc) = resp.json::<Value>().await
+        {
+            let id = doc
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            if !id.is_empty() {
+                let raw_boss = doc.get("boss").and_then(Value::as_str).unwrap_or_default();
+                let shard_color = archon_shard_color_for_boss(raw_boss).to_owned();
+                let boss = raw_boss
+                    .strip_prefix("Archon ")
+                    .unwrap_or(raw_boss)
+                    .to_owned();
+                let activation_ms = doc
+                    .get("activation")
+                    .and_then(Value::as_str)
+                    .and_then(parse_iso8601_utc_ms)
+                    .unwrap_or(0);
+                let expiry_ms = doc
+                    .get("expiry")
+                    .and_then(Value::as_str)
+                    .and_then(parse_iso8601_utc_ms)
+                    .unwrap_or(0);
+                let missions = doc
+                    .get("missions")
+                    .and_then(Value::as_array)
+                    .map_or_default(|arr| {
+                        arr.iter()
+                            .filter_map(|m| {
+                                let mt = m.get("type").and_then(Value::as_str)?;
+                                let node = m.get("node").and_then(Value::as_str).unwrap_or("");
+                                Some(format!("{mt} - {node}"))
+                            })
+                            .collect()
+                    });
+                snap.archon_hunt = Some(ArchonHunt {
+                    id,
+                    boss,
+                    shard_color,
+                    activation_ms,
+                    expiry_ms,
+                    missions,
+                });
+            }
+        }
+    }
+}
+
+fn archon_shard_color_for_boss(raw_boss: &str) -> &'static str {
+    let upper = raw_boss.to_ascii_uppercase();
+    if upper.contains("BOREAL") {
+        "Azure"
+    } else if upper.contains("AMAR") {
+        "Crimson"
+    } else {
+        "Amber"
+    }
+}
+
+/// Parse an RFC-3339 / ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS(.fff)Z`) into epoch ms.
+fn parse_iso8601_utc_ms(iso: &str) -> Option<u64> {
+    let trimmed = iso.trim().strip_suffix('Z')?;
+    let (date_part, time_part) = trimmed.split_once('T')?;
+    let mut date_parts = date_part.split('-');
+    let year: i64 = date_parts.next()?.parse().ok()?;
+    let month: u32 = date_parts.next()?.parse().ok()?;
+    let day: u32 = date_parts.next()?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (hms, frac) = match time_part.split_once('.') {
+        Some((hms_part, frac_part)) => (hms_part, Some(frac_part)),
+        None => (time_part, None),
+    };
+    let mut time_parts = hms.split(':');
+    let hour: u64 = time_parts.next()?.parse().ok()?;
+    let min: u64 = time_parts.next()?.parse().ok()?;
+    let sec: u64 = time_parts.next()?.parse().ok()?;
+    if hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    let ms: u64 = match frac {
+        Some(frac_str) if !frac_str.is_empty() => {
+            let digits: String = frac_str.chars().take(3).collect();
+            let mut millis = digits.parse::<u64>().ok()?;
+            for _ in digits.len()..3 {
+                millis *= 10;
+            }
+            millis
+        }
+        _ => 0,
+    };
+    // Howard Hinnant's days_from_civil algorithm.
+    let adj_year = year - i64::from(month <= 2);
+    let era = adj_year.div_euclid(400);
+    let yoe = (adj_year - era * 400) as u64;
+    let m_adj = u64::from(if month > 2 { month - 3 } else { month + 9 });
+    let doy = (153 * m_adj + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    if days < 0 {
+        return None;
+    }
+    Some((days as u64) * 86_400_000 + (hour * 3_600 + min * 60 + sec) * 1_000 + ms)
 }
 
 /// Extract DE Mongo `$date.$numberLong` UTC epoch milliseconds.
@@ -984,15 +1159,7 @@ fn merge_de_worldstate(
     if let Some(ah) = active_entry(doc.get("LiteSorties"), now_ms) {
         let raw_boss = ah.get("Boss").and_then(Value::as_str).unwrap_or("");
         let boss = humanize_boss(raw_boss);
-        let upper = raw_boss.to_ascii_uppercase();
-        let shard_color = if upper.contains("BOREAL") {
-            "Azure"
-        } else if upper.contains("AMAR") {
-            "Crimson"
-        } else {
-            "Amber"
-        }
-        .to_owned();
+        let shard_color = archon_shard_color_for_boss(raw_boss).to_owned();
         let missions = ah
             .get("Missions")
             .and_then(Value::as_array)
@@ -1632,5 +1799,113 @@ mod tests {
         let varzia = snap.varzia.expect("varzia");
         assert!(varzia.active);
         assert_eq!(varzia.inventory.len(), 1);
+    }
+
+    #[test]
+    fn parse_iso8601_utc_ms_parses_warframestat_timestamps() {
+        assert_eq!(
+            parse_iso8601_utc_ms("2026-12-14T00:00:00.000Z"),
+            Some(1_797_206_400_000)
+        );
+        assert_eq!(
+            parse_iso8601_utc_ms("2026-12-21T00:00:00.000Z"),
+            Some(1_797_811_200_000)
+        );
+        assert_eq!(
+            parse_iso8601_utc_ms("2026-12-14T17:00:00Z"),
+            Some(1_797_267_600_000)
+        );
+        assert_eq!(parse_iso8601_utc_ms("not-a-timestamp"), None);
+    }
+
+    #[tokio::test]
+    async fn warframestat_fallback_populates_archon_hunt_and_sortie_oids() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status, body) = match path {
+                    "/de/worldState.php" => ("503 Service Unavailable", "{}"),
+                    "/ws/voidTrader" => (
+                        "200 OK",
+                        r#"{"active":false,"location":"Relay","inventory":[]}"#,
+                    ),
+                    "/ws/invasions" => ("200 OK", "[]"),
+                    "/ws/sortie" => (
+                        "200 OK",
+                        r#"{
+                            "id":"6b201d0fb1293d353c2472d1",
+                            "activation":"2026-12-14T17:00:00.000Z",
+                            "expiry":"2026-12-15T17:00:00.000Z",
+                            "boss":"Mutalist Alad V",
+                            "faction":"Infestation",
+                            "variants":[{"missionType":"Spy","node":"Callisto (Jupiter)","modifier":"Radiation Hazard"}]
+                        }"#,
+                    ),
+                    "/ws/archonHunt" => (
+                        "200 OK",
+                        r#"{
+                            "id":"6b1f2dfe7de1d337aaf80f3c",
+                            "activation":"2026-12-14T00:00:00.000Z",
+                            "expiry":"2026-12-21T00:00:00.000Z",
+                            "boss":"Archon Boreal",
+                            "missions":[{"type":"Mobile Defense","node":"Everest (Earth)"}]
+                        }"#,
+                    ),
+                    _ => ("404 Not Found", "{}"),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = WorldStateClient::new(
+            WorldStateEndpoints {
+                de_worldstate_url: format!("http://{addr}/de/worldState.php"),
+                warframestat_base: format!("http://{addr}/ws"),
+                bounty_cycle_url: String::new(),
+                sol_nodes_url: String::new(),
+                public_export_plus_base: String::new(),
+            },
+            Arc::new(crate::FakeClock::new(1_797_291_477_000)),
+        )
+        .expect("client");
+
+        let (snap, _) = client.fetch().await.expect("fallback fetch");
+        assert_eq!(snap.source, "warframestat-fallback");
+        let archon = snap.archon_hunt.expect("archon_hunt populated on fallback");
+        assert_eq!(archon.id, "6b1f2dfe7de1d337aaf80f3c");
+        assert_eq!(archon.boss, "Boreal");
+        assert_eq!(archon.shard_color, "Azure");
+        assert_eq!(archon.expiry_ms, 1_797_811_200_000);
+        assert_eq!(archon.missions, vec!["Mobile Defense - Everest (Earth)"]);
+
+        let sortie = snap.sortie.expect("sortie populated on fallback");
+        assert_eq!(sortie.id, "6b201d0fb1293d353c2472d1");
+        assert_eq!(sortie.boss, "Mutalist Alad V");
+        assert_eq!(sortie.expiry_ms, 1_797_354_000_000);
+        assert_eq!(
+            sortie.missions,
+            vec!["Spy - Callisto (Jupiter) - Radiation Hazard"]
+        );
+
+        server.abort();
     }
 }
