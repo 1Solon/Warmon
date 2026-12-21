@@ -26,6 +26,10 @@ if (-not $OutPath) {
     Write-Error "WARMON_SCREENSHOT_OUT is not set."
     exit 1
 }
+$TargetPid = 0
+if ($env:WARMON_SCREENSHOT_PID) {
+    [int]::TryParse($env:WARMON_SCREENSHOT_PID, [ref]$TargetPid) | Out-Null
+}
 Add-Type -AssemblyName System.Drawing
 Add-Type @"
 using System;
@@ -41,9 +45,22 @@ public static class WinCapture {
 "@
 [WinCapture]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null
 
-$proc = Get-Process | Where-Object {
-    ($_.ProcessName -like 'warmon*' -or $_.MainWindowTitle -eq 'WarMon') -and $_.MainWindowHandle -ne 0
-} | Sort-Object StartTime -Descending | Select-Object -First 1
+$proc = $null
+if ($TargetPid -gt 0) {
+    for ($i = 0; $i -lt 30; $i++) {
+        $cand = Get-Process -Id $TargetPid -ErrorAction SilentlyContinue
+        if (-not $cand -or $cand.HasExited) { break }
+        if ($cand.MainWindowHandle -ne 0) {
+            $proc = $cand
+            break
+        }
+        Start-Sleep -Milliseconds 500
+    }
+} else {
+    $proc = Get-Process | Where-Object {
+        ($_.ProcessName -like 'warmon*' -or $_.MainWindowTitle -eq 'WarMon') -and $_.MainWindowHandle -ne 0
+    } | Sort-Object StartTime -Descending | Select-Object -First 1
+}
 
 if (-not $proc) {
     Write-Error "No visible WarMon window found. Start `cargo dev` or pass `--launch`."
@@ -90,15 +107,89 @@ try {
 }
 "#;
 
-struct ChildGuard(Option<Child>);
+struct LaunchGuard {
+    child: Option<Child>,
+    temp_data_dir: Option<PathBuf>,
+}
 
-impl Drop for ChildGuard {
+impl Drop for LaunchGuard {
     fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
+        if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
+        if let Some(dir) = self.temp_data_dir.take() {
+            #[cfg(target_os = "windows")]
+            {
+                let icons_junction = dir.join("icons");
+                if icons_junction.exists() {
+                    let _ = Command::new("cmd")
+                        .args(["/C", "rmdir", &icons_junction.to_string_lossy()])
+                        .status();
+                }
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
+}
+
+/// Stage a disposable copy of the local WarMon data directory so `--launch` runs in an isolated
+/// single-instance scope (never hijacking a running `cargo dev` window) while rendering real data.
+fn stage_isolated_data_dir(root: &Path) -> Result<PathBuf> {
+    let dir = root
+        .join(".cache")
+        .join(format!("screenshot-data-{}", std::process::id()));
+    if dir.exists() {
+        #[cfg(target_os = "windows")]
+        {
+            let icons_junction = dir.join("icons");
+            if icons_junction.exists() {
+                let _ = Command::new("cmd")
+                    .args(["/C", "rmdir", &icons_junction.to_string_lossy()])
+                    .status();
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+    fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
+
+    #[cfg(target_os = "windows")]
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let src = PathBuf::from(local_app_data).join("WarMon");
+        if src.is_dir() {
+            for name in [
+                "config.toml",
+                "user.db",
+                "user.db-wal",
+                "user.db-shm",
+                "cache.db",
+                "cache.db-wal",
+                "cache.db-shm",
+            ] {
+                let from = src.join(name);
+                if from.is_file() {
+                    let _ = fs::copy(&from, dir.join(name));
+                }
+            }
+            let icons_src = src.join("icons");
+            if icons_src.is_dir() {
+                let icons_dst = dir.join("icons");
+                let _ = Command::new("cmd")
+                    .args([
+                        "/C",
+                        "mklink",
+                        "/J",
+                        &icons_dst.to_string_lossy(),
+                        &icons_src.to_string_lossy(),
+                    ])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+        }
+    }
+
+    Ok(dir)
 }
 
 pub fn run_screenshot(root: &Path, opts: &ScreenshotOptions) -> Result<()> {
@@ -112,37 +203,54 @@ pub fn run_screenshot(root: &Path, opts: &ScreenshotOptions) -> Result<()> {
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
 
-    let _guard = if opts.launch {
+    let (guard, target_pid) = if opts.launch {
+        let target_dir = root.join("target").join("xtask");
         let mut build = Command::new("cargo");
-        build.current_dir(root).args(["build", "-p", "warmon-ui"]);
+        build
+            .current_dir(root)
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .args(["build", "-p", "warmon-ui", "--bin", "warmon"]);
         let status = build.status().context("failed to build warmon-ui")?;
         if !status.success() {
-            bail!("`cargo build -p warmon-ui` failed with {status}");
+            bail!("`cargo build -p warmon-ui --bin warmon` failed with {status}");
         }
+        let temp_data_dir = stage_isolated_data_dir(root)?;
         let exe_suffix = std::env::consts::EXE_SUFFIX;
-        let bin = root
-            .join("target")
-            .join("debug")
-            .join(format!("warmon{exe_suffix}"));
+        let bin = target_dir.join("debug").join(format!("warmon{exe_suffix}"));
         let mut cmd = Command::new(&bin);
-        cmd.current_dir(root);
+        cmd.current_dir(root).arg("--data-dir").arg(&temp_data_dir);
         if let Some(ref route) = opts.route {
             cmd.args(["--route", route]);
         }
         let child = cmd
             .spawn()
             .with_context(|| format!("failed to launch {}", bin.display()))?;
+        let pid = child.id();
         thread::sleep(Duration::from_millis(opts.wait_ms.max(500)));
-        ChildGuard(Some(child))
+        (
+            LaunchGuard {
+                child: Some(child),
+                temp_data_dir: Some(temp_data_dir),
+            },
+            Some(pid),
+        )
     } else {
-        ChildGuard(None)
+        (
+            LaunchGuard {
+                child: None,
+                temp_data_dir: None,
+            },
+            None,
+        )
     };
 
-    capture_window_png(&out_path)
+    let res = capture_window_png(&out_path, target_pid);
+    drop(guard);
+    res
 }
 
 #[cfg(target_os = "windows")]
-fn capture_window_png(out_path: &Path) -> Result<()> {
+fn capture_window_png(out_path: &Path, target_pid: Option<u32>) -> Result<()> {
     let out_str = out_path.to_string_lossy().to_string();
     let shell = if Command::new("pwsh")
         .arg("-Version")
@@ -154,8 +262,12 @@ fn capture_window_png(out_path: &Path) -> Result<()> {
         "powershell"
     };
 
-    let output = Command::new(shell)
-        .env("WARMON_SCREENSHOT_OUT", &out_str)
+    let mut cmd = Command::new(shell);
+    cmd.env("WARMON_SCREENSHOT_OUT", &out_str);
+    if let Some(pid) = target_pid {
+        cmd.env("WARMON_SCREENSHOT_PID", pid.to_string());
+    }
+    let output = cmd
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -182,6 +294,6 @@ fn capture_window_png(out_path: &Path) -> Result<()> {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn capture_window_png(_out_path: &Path) -> Result<()> {
+fn capture_window_png(_out_path: &Path, _target_pid: Option<u32>) -> Result<()> {
     bail!("`cargo xtask screenshot` is currently implemented for Windows hosts only")
 }

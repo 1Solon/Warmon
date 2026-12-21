@@ -19,7 +19,11 @@ Judgement-call standards for code review. Mechanical invariants (formatting, `cl
 
 ## UI & Iconography (`warmon-ui` / `warmon-network`)
 
-- **Official Warframe iconography & GPUI idioms**: Enforce the two-tier icon mapping in `.agents/rules/official-warframe-icons.md` (`ADR-0007`) and the overlay/virtualization conventions in `docs/GPUI_PATTERNS.md` (clicking cards opens centered modals; filter/sort menus open as overlaid popovers with zero layout shift).
+- **Official Warframe iconography & GPUI idioms**: Enforce the two-tier icon mapping in `.agents/rules/official-warframe-icons.md` (`ADR-0007`) and the visual/overlay/virtualization conventions in `docs/GPUI_PATTERNS.md` (`Inventory` visual grammar, centered modals, overlaid popovers with outside-click backdrop and zero layout shift).
+
+## Domain Classifiers (`warmon-domain`)
+
+- **Verify catalog & inventory classifiers against live `cache.db`**: Check real `catalog_items` categories and internal path prefixes (e.g., resources under `/KubrowPet/`, exalted weapons under `/Powersuits/`, non-mastery modular sub-parts) so synthetic unit tests do not mask leaks on live DE exports.
 
 ## Testing
 

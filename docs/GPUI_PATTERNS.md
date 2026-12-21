@@ -43,7 +43,12 @@ Verified idioms for `gpui 0.3.0` and the git-pinned `gpui-kit` used by `warmon-u
   - On Windows (`cfg!(target_os = "windows")`), attach **only** `.window_control_area(WindowControlArea::{Min, Max, Close})` with **no** `on_click` handler (GPUI's `handle_nc_mouse_up_msg` suppresses native minimize/maximize/close if an app handler consumes the event).
   - On non-Windows, attach `.on_click` calling `window.minimize_window()`, `window.zoom_window()`, or `window.remove_window()`.
 
-## 5. SVG Icons (No Raw `gpui::svg()`)
+## 5. Visual Language & Styling Gotchas
+
+- **Reference view**: Match `crates/warmon-ui/src/views/inventory.rs` for new or redesigned views—single-line `text_2xl` title + calm right-hand stats, one `36px` primary toolbar (borderless ghost tabs, square `36px` search box, `Filters`/`Sort` popovers), `1px` quiet hairline borders, recessed `bg_deep` artwork bays, restrained monochrome + `palette.primary` gold palette, and crisp icons (`ui_icon` / `game_icon`) instead of raw Unicode symbols (`⚠`, `★`, `☆`, `▾`).
+- **Single `border_color` per element**: GPUI 0.3 stores one `border_color` for all four sides. Calling `.border_1().border_color(hairline).border_l_4().border_color(accent)` paints all four borders `accent`; if a single-edge stripe is needed, render it as a sibling `div().w(px(3.0)).flex_shrink_0().bg(...)` inside a `flex_row().items_stretch().overflow_hidden()` container.
+
+## 6. SVG Icons (No Raw `gpui::svg()`)
 
 - Raw `gpui::svg()` defaults to **transparent** if `.text_color(...)` is not set directly on the SVG element. `cargo xtask check-deps` forbids direct `svg()` calls outside `crates/warmon-ui/src/components.rs`.
 - Use one of:
@@ -52,6 +57,6 @@ Verified idioms for `gpui 0.3.0` and the git-pinned `gpui-kit` used by `warmon-u
   - `.text_size(px(size)).text_color(...).hover(|s| s.text_color(...)).child(IconName::...)` (`IconName`'s `RenderOnce` reads `window.text_style().color` so hover color transitions work automatically).
 - For Warframe game artwork, use `components::game_icon(catalog, key, fallback, size, color)` backed by `OFFICIAL_WARFRAME_UI_ICONS` or bundled `crates/warmon-ui/assets/nav/` assets.
 
-## 6. Visual Verification
+## 7. Visual Verification
 
-- Capture the running WarMon window with `cargo xtask screenshot` (writes `.cache/screenshots/warmon.png`, or pass `--out <path>` / `--launch --route <route>`) and inspect it with `read_file`.
+- Capture the running WarMon window with `cargo xtask screenshot` (writes `.cache/screenshots/warmon.png`), or pass `--launch --route <route>` to build into isolated `target/xtask` and launch a disposable `--data-dir` snapshot of `%LOCALAPPDATA%\WarMon` alongside a running `cargo dev`. Inspect captures with `read_file`.

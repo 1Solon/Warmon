@@ -459,7 +459,8 @@ pub fn render_mastery_view(
         _ => render_incarnon_body(&proj, catalog, world, view_state, theme, cx),
     };
 
-    let root = div()
+    let mut root = div()
+        .relative()
         .w_full()
         .flex_1()
         .min_h_0()
@@ -470,6 +471,26 @@ pub fn render_mastery_view(
         .child(header_row)
         .child(primary_toolbar)
         .child(body_el);
+
+    if view_state.details_open || view_state.filters_open || view_state.sort_menu_open {
+        root = root.child(
+            div()
+                .id("mastery-overlay-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.view_states.mastery.details_open = false;
+                        this.view_states.mastery.filters_open = false;
+                        this.view_states.mastery.sort_menu_open = false;
+                        cx.notify();
+                    }),
+                ),
+        );
+    }
 
     (root.into_any_element(), Vec::new())
 }

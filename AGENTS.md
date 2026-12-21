@@ -2,7 +2,7 @@
 
 Use these pointers instead of guessing paths, schemas, or endpoints:
 
-- **Verification gate**: Run `cargo xtask check-all` before finishing (matches `.github/workflows/ci.yml`; DAG, `unsafe`, and SVG guards live in `xtask/src/check.rs`). Uses isolated `target/xtask` so it works while `cargo dev` runs.
+- **Verification gate**: Run `cargo xtask check-all` before finishing (matches `.github/workflows/ci.yml`; DAG, `unsafe`, and SVG guards live in `xtask/src/check.rs`). Uses isolated `target/xtask` so it works while `cargo dev` runs; set `CARGO_TARGET_DIR=target/xtask` for ad-hoc `cargo` commands too.
 - **Visual verification**: Run `cargo xtask screenshot` to capture the live WarMon window to `.cache/screenshots/warmon.png` (or `--launch --route <route>`).
 - **GPUI 0.3 / `gpui-kit` patterns**: Read `docs/GPUI_PATTERNS.md` before adding virtualized lists, scrollbars, popovers/modals, custom window chrome, or SVGs.
 - **Architecture & upstream endpoints**: Read `docs/SPEC.md` and `docs/spec/` when changing sync, world state, inventory, telemetry, or overlays.
