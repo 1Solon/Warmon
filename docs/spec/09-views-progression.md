@@ -45,19 +45,22 @@ All five progression and valuation views build on [GLOSSARY.md](../../GLOSSARY.m
 
 ## 3. Mastery View
 
-- **Summary Strip, MR Projection, Breakdown & Archon Shards:**
-  - **Summary Ring & MR Strip:** Current MR, banked/remaining XP, and **MR Projection = `Current XP + Claimable Foundry XP`** (with a hover/sub-pill readout for `In-Progress Foundry XP`).
-  - **Collapsible Breakdown** (bars or rings toggle): 9 item categories + Star Chart (Normal, Junctions, Steel Path, SP Junctions) + Railjack & Drifter Intrinsics. Shows a `Profile synced <age> ago` chip + manual **`Refresh Profile`** button (`getProfileViewingData.php`) and flags when **Personal Profile** data has not been synced yet.
-  - **Archon Shards Strip:** Totals by color (standard + Tauforged, equipped vs. unequipped) plus per-Warframe shard pips.
-- **5 Sub-Tabs:**
-  1. **`Collection`**: Virtualized `CardGrid` with category tabs + **`Incomplete Sets`** sub-tab (unmastered Prime sets with `>= 1` owned part, sorted by fewest missing parts + cost-to-complete + one-click **Pin to Mastery Plan**). Classifies Rank-40 gear (Kuva / Tenet / Coda / Necramechs / Paracesis) at Rank `30..39` as **`Partially Mastered`** (`30/40 · N XP left`) and un-gilded Rank-30 modulars as **`Ungilded`**. Hides Founder exclusives by default (`hide_founder_mastery_items = true`).
-  2. **`Roadmap`**:
-     - *Easy*: 8-tier priority ladder — `0: Owned (Unmastered / Partial Rank-40 XP)` → `1: Ready to Gild` → `2: Claimable` → `3: Building` → `4: Buildable` → `5: Parts Building` → `6: Craft Parts` → `7: Market Credit BP`.
-     - *Relics*: Exact joint-distribution DP over owned relics (mutually exclusive single-drop transitions), defaulting to **1p Solo** owned refinements with a **1–4p Squad toggle** and a `100,000`-state safety cap (falling back to Monte Carlo if exceeded).
-     - *Platinum*: Computes `masteryXpRemaining / min(fullSetPrice, sum(missingParts))` strictly from cached `Price Snapshot`s, partitioning unpriced items below a clear **`Hydrate Missing Prices (N items, ~Xs)`** action rather than auto-bursting WFM on tab open.
-  3. **`Planned` (`Mastery Plan`)**: Tracks pinned goals with auto-unpin on mastery (+ Undo toast), directly feeding `Safe-to-Sell`'s `pinnedGoal` rule and `Relics`' `Contains Needed Reward`.
-  4. **`Codex`**: Merges `profile_codex_state` scans with bundled `codexScanRequirements.json`; clicking opens `EnemyDetail` `Sheet`; surfaces `Refresh Profile` CTA when missing/stale.
-  5. **`Incarnon`**: Tracks both Zariman native Incarnons and Duviri Circuit Genesis Adapters (installed / adapter owned / unowned), cross-highlighted against active and upcoming Steel Path Circuit weeks from `WorldSlice`.
+- **Sharp-Square Next-Up Header & Stacked Milestone Strip (Braytech Triage Rows):**
+  - **Single-Line Header:** Bold `Mastery` title + sync subtitle (`Profile synced <age> ago` / `Profile unsynced (approx.)`), paired on the right with sharp-square view buttons (`Next Up` [default], `Collection (done/total)`, `Plan (N)`, `Codex`, `Incarnon`) and a manual **`Profile`** refresh button (`getProfileViewingData.php`, 60 s cooldown).
+  - **Single-Line `Inventory`-Style Header:** Bold `Mastery` title on left; inline right-side readouts for Mastery Rank (`MR N` + slim monochrome gold bar + remaining XP to `MR N+1`), `Mastered` count (`done / total`), `Ready XP`, and an on-demand **`Account`** popover showing Total Mastery XP, Equipment, Star Chart / Steel Path, Junctions, Railjack / Duviri Intrinsics, Helminth subsumed count, Archon Shards stock, and `Sync Profile`.
+- **3 Views (default landing view: `Next Up`, remembering last-opened view) in one unified `36px` toolbar row** (borderless ghost tabs, square `Search` input, collapsible `Filters` popover, and right-hand `Effort tier` / `Sort` / `Status` dropdown):
+  1. **`Next Up`** (*Mastery Roadmap*):
+     - Toolbar controls: `Filters` popover (`Hide MR-locked`, Relic squad `1p–4p`, `Fetch missing prices (N)`), and `Effort tier` dropdown (`All tiers`, `World`, `Ready to level`, `Craftable`, `From relics`, `Platinum`).
+     - Unified virtualized `uniform_list` of `56px` sharp rows with `60px` recessed artwork bays grouped into:
+       - **`World`** (top): Remaining **Star Chart** & **Steel Path** nodes/junctions (`63 XP/node + 1,000 XP/junction`) and **Railjack / Duviri Intrinsics** (`+1,500 XP`/rank) with official Warframe artwork (`NavigationSegment`, `SteelEssence`, `RailjackShipA`, `DuviriIcon`).
+       - **`Ready to level`**: Claimable Foundry items, ungilded Rank-30 modulars, and owned unmastered / partial Rank-40 gear.
+       - **`Craftable`**: Building, buildable, held part blueprints, and Market Credit blueprints.
+       - **`From your relics`**: Exact joint-distribution DP over owned relics (`100,000`-state cap), highest completion odds first.
+       - **`Cheapest on Warframe.Market`** & **`Unpriced tradables`**: Strict `min(fullSetPrice, sum(missingParts))` from cached `Price Snapshot`s only when every missing part is priced.
+     - Rows show concrete action copy (`Equip and level`, `Ready to craft in Foundry`, `Craft held blueprints`), subtle crafting-ingredient trap warnings (`Used in <Weapon>`), compact part pips for craftable items, and right-aligned `+XP` / Platinum cost.
+  2. **`Collection`**: Sharp-square horizontal `Inventory`-style cards / list toggle with 9 categories + **`Incomplete Sets`**, status filters (`All`, `Missing`, `In Progress`, `Mastered`), sort (`Name`, `Mastery XP`, `Owned`, `Parts`, `Platinum`), and `Vaulted` / `Unvaulted` / `Needs Helminth` / `Craftable in Foundry` filters. Classifies Rank-40 gear at `30..39` as **`Partially Mastered`** and ungilded Rank-30 modulars as **`Ungilded`**; hides Founder exclusives by default (`hide_founder_mastery_items = true`).
+  3. **`Incarnon`**: Tracks Zariman native Incarnons and 9-week Duviri Circuit Genesis Adapters (installed / adapter owned / unowned + 5 evolution pips) cross-highlighted against `WorldSlice` active Steel Path Circuit week.
+- **Inspector & Persistence:** Clicking any equipment item opens the upgraded **`ItemDetail`** inspector with per-ingredient `Owned / Blueprint / Building / Missing` states and quick links (`Warframe Wiki`, `warframe.market`). Mastery UI preferences persist across restarts.
 
 ## 4. Relics View
 

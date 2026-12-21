@@ -9,12 +9,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, backup::Backup, params};
 use sha2::{Digest, Sha256};
 use warmon_domain::{
-    AccountBinding, ArbiRun, BaroVisit, BaroVisitItem, BulkSellIntent, CurrencyBalances,
-    DailyWealthSnapshot, ImportBatch, InternalPath, InventoryHolding, MarketAlertHit,
-    MarketAlertRule, MarketSlug, MarketVariant, MasteryXpRecord, MissionRun, MissionRunItem,
-    NormalizedInventory, NotificationLogEntry, OrderIntentState, OwnedRiven, PendingRecipe,
-    PriceHistoryDay, ProfitTakerRun, SyndicateStanding, TradeDirection, TradeItemLine,
-    TradeOrderMatch, TradeRecord,
+    AccountBinding, ArbiRun, BaroVisit, BaroVisitItem, BulkSellIntent, CodexScanEntry,
+    CurrencyBalances, DailyWealthSnapshot, ImportBatch, InternalPath, IntrinsicsProgress,
+    InventoryHolding, MarketAlertHit, MarketAlertRule, MarketSlug, MarketVariant, MasteryXpRecord,
+    MissionRun, MissionRunItem, NormalizedInventory, NotificationLogEntry, OrderIntentState,
+    OwnedRiven, PendingRecipe, PersonalProfileSummary, PriceHistoryDay, ProfitTakerRun,
+    StarChartProgress, SyndicateStanding, TradeDirection, TradeItemLine, TradeOrderMatch,
+    TradeRecord,
 };
 
 use crate::StorageError;
@@ -520,6 +521,106 @@ impl UserDb {
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    // ---- Personal Profile & Codex State (`getProfileViewingData.php`) ----
+
+    pub fn save_personal_profile(
+        &self,
+        profile: &PersonalProfileSummary,
+        raw_profile_bytes: Option<&[u8]>,
+    ) -> Result<(), StorageError> {
+        let star_chart_json = serde_json::to_string(&profile.star_chart)?;
+        let intrinsics_json = serde_json::to_string(&profile.intrinsics)?;
+        let codex_scans_json = serde_json::to_string(&profile.codex_scans)?;
+        let meta_json = serde_json::to_string(&serde_json::json!({
+            "display_name": profile.display_name,
+            "mastery_rank": profile.mastery_rank,
+        }))?;
+        let raw_zstd = match raw_profile_bytes {
+            Some(bytes) if !bytes.is_empty() => {
+                Some(zstd::stream::encode_all(bytes, 3).map_err(|e| {
+                    StorageError::Schema(format!("zstd compress personal profile failed: {e}"))
+                })?)
+            }
+            _ => None,
+        };
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO profile_codex_state
+             (id, account_id, fetched_at_ms, star_chart_json, intrinsics_json, codex_scans_json, loadouts_json, raw_profile_zstd)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+               account_id = excluded.account_id,
+               fetched_at_ms = excluded.fetched_at_ms,
+               star_chart_json = excluded.star_chart_json,
+               intrinsics_json = excluded.intrinsics_json,
+               codex_scans_json = excluded.codex_scans_json,
+               loadouts_json = excluded.loadouts_json,
+               raw_profile_zstd = COALESCE(excluded.raw_profile_zstd, profile_codex_state.raw_profile_zstd)",
+            params![
+                profile.account_id,
+                profile.synced_at_ms,
+                star_chart_json,
+                intrinsics_json,
+                codex_scans_json,
+                meta_json,
+                raw_zstd,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_personal_profile(&self) -> Result<Option<PersonalProfileSummary>, StorageError> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT account_id, fetched_at_ms, star_chart_json, intrinsics_json, codex_scans_json, loadouts_json
+             FROM profile_codex_state WHERE id = 1",
+            [],
+            |r| {
+                let account_id: String = r.get(0)?;
+                let synced_at_ms: i64 = r.get(1)?;
+                let star_chart_raw: Option<String> = r.get(2)?;
+                let intrinsics_raw: Option<String> = r.get(3)?;
+                let codex_raw: Option<String> = r.get(4)?;
+                let meta_raw: Option<String> = r.get(5)?;
+                let star_chart: StarChartProgress = star_chart_raw
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default();
+                let intrinsics: IntrinsicsProgress = intrinsics_raw
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default();
+                let codex_scans: Vec<CodexScanEntry> = codex_raw
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default();
+                let meta: serde_json::Value = meta_raw
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or(serde_json::Value::Null);
+                let display_name = meta
+                    .get("display_name")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned);
+                let mastery_rank = meta
+                    .get("mastery_rank")
+                    .and_then(serde_json::Value::as_i64)
+                    .map(|v| v as i32);
+                Ok(PersonalProfileSummary {
+                    account_id,
+                    display_name,
+                    mastery_rank,
+                    star_chart,
+                    intrinsics,
+                    codex_scans,
+                    synced_at_ms,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
     }
 
     // ---- Baro Ki'Teer Visits (survives cache.db wipes!) ----

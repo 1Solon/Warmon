@@ -109,9 +109,7 @@ impl ShellRoot {
 
         let inv_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let foundry_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
-        let mastery_search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search warframes, weapons, companions…")
-        });
+        let mastery_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let relics_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search relics (e.g. Axi, Meso)…"));
         let rivens_search = cx.new(|cx| {
@@ -321,6 +319,17 @@ impl ShellRoot {
         cx.notify();
     }
 
+    pub fn clear_mastery_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.view_states.mastery.search_query.clear();
+        self.view_states
+            .mastery
+            .scroll_handle
+            .scroll_to_item(0, ScrollStrategy::Top);
+        self.mastery_search
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        cx.notify();
+    }
+
     pub fn open_item_in_market(
         &mut self,
         query: String,
@@ -376,6 +385,9 @@ impl ShellRoot {
         self.view_states.inventory.filters_open = false;
         self.view_states.inventory.sort_menu_open = false;
         self.view_states.foundry.filters_open = false;
+        self.view_states.mastery.filters_open = false;
+        self.view_states.mastery.sort_menu_open = false;
+        self.view_states.mastery.details_open = false;
         self.main_scroll.set_offset(gpui::Point::default());
         self.sync_clock_subscription(cx);
         cx.notify();
@@ -400,6 +412,9 @@ impl ShellRoot {
         self.view_states.inventory.filters_open = false;
         self.view_states.inventory.sort_menu_open = false;
         self.view_states.foundry.filters_open = false;
+        self.view_states.mastery.filters_open = false;
+        self.view_states.mastery.sort_menu_open = false;
+        self.view_states.mastery.details_open = false;
         self.inspector_scroll.set_offset(gpui::Point::default());
         self.inspector = Some(target);
         cx.notify();
@@ -547,6 +562,48 @@ impl ShellRoot {
                     .hover(|s| s.bg(theme.bg_hover().to_gpui_rgb()))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.clear_inventory_search(window, cx);
+                    }))
+                    .child(ui_icon(
+                        IconName::Trash,
+                        13.0,
+                        if has_query {
+                            theme.palette.foreground
+                        } else {
+                            theme.palette.muted
+                        },
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn render_mastery_search_box(&self, theme: &WarMonTheme, cx: &mut Context<Self>) -> AnyElement {
+        let has_query = !self.view_states.mastery.search_query.is_empty();
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .h(px(36.0))
+            .px(px(10.0))
+            .bg(theme.bg_deep().to_gpui_rgb())
+            .border_1()
+            .border_color(theme.palette.border.to_gpui_rgb())
+            .child(ui_icon(IconName::Search, 14.0, theme.palette.muted))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&self.mastery_search).appearance(false)),
+            )
+            .child(
+                div()
+                    .id("mastery-search-clear")
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .p(px(3.0))
+                    .hover(|s| s.bg(theme.bg_hover().to_gpui_rgb()))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.clear_mastery_search(window, cx);
                     }))
                     .child(ui_icon(
                         IconName::Trash,
@@ -834,6 +891,9 @@ impl ShellRoot {
                         this.view_states.inventory.filters_open = false;
                         this.view_states.inventory.sort_menu_open = false;
                         this.view_states.foundry.filters_open = false;
+                        this.view_states.mastery.filters_open = false;
+                        this.view_states.mastery.sort_menu_open = false;
+                        this.view_states.mastery.details_open = false;
                         this.main_scroll.set_offset(gpui::Point::default());
                         this.sync_clock_subscription(cx);
                         cx.notify();
@@ -849,6 +909,9 @@ impl ShellRoot {
                         this.view_states.inventory.filters_open = false;
                         this.view_states.inventory.sort_menu_open = false;
                         this.view_states.foundry.filters_open = false;
+                        this.view_states.mastery.filters_open = false;
+                        this.view_states.mastery.sort_menu_open = false;
+                        this.view_states.mastery.details_open = false;
                         this.main_scroll.set_offset(gpui::Point::default());
                         this.sync_clock_subscription(cx);
                         cx.notify();
@@ -1469,13 +1532,17 @@ impl ShellRoot {
                 )
             }
             Route::Mastery => {
-                let search_slot = Self::render_search_box(&self.mastery_search, theme);
+                let search_slot = self.render_mastery_search_box(theme, cx);
                 mastery::render_mastery_view(
                     &inv_state,
                     &catalog_state,
+                    &mkt_state,
+                    &world_state,
+                    &cfg_state,
                     &mut self.view_states.mastery,
                     search_slot,
                     content_width_px,
+                    now_sec,
                     theme,
                     &self.i18n,
                     cx,
@@ -1915,10 +1982,16 @@ impl Render for ShellRoot {
                     } else if this.view_states.inventory.filters_open
                         || this.view_states.inventory.sort_menu_open
                         || this.view_states.foundry.filters_open
+                        || this.view_states.mastery.filters_open
+                        || this.view_states.mastery.sort_menu_open
+                        || this.view_states.mastery.details_open
                     {
                         this.view_states.inventory.filters_open = false;
                         this.view_states.inventory.sort_menu_open = false;
                         this.view_states.foundry.filters_open = false;
+                        this.view_states.mastery.filters_open = false;
+                        this.view_states.mastery.sort_menu_open = false;
+                        this.view_states.mastery.details_open = false;
                         cx.notify();
                     }
                 }
@@ -2085,6 +2158,7 @@ impl Render for ShellRoot {
 
         if let Some(ref target) = self.inspector {
             let catalog_snap = cx.global::<UiStore>().catalog.read(cx).snapshot().clone();
+            let inv_snap = cx.global::<UiStore>().inventory.read(cx).snapshot().clone();
             let modal_title = inspector_modal_title(target);
             let modal = div()
                 .id("inspector-modal-dialog")
@@ -2150,7 +2224,13 @@ impl Render for ShellRoot {
                                 .overflow_y_scroll()
                                 .p(px(16.0))
                                 .pr(px(24.0))
-                                .child(render_inspector_body(target, &catalog_snap, &theme)),
+                                .child(render_inspector_body(
+                                    target,
+                                    &inv_snap,
+                                    &catalog_snap,
+                                    &theme,
+                                    cx,
+                                )),
                         )
                         .child(vertical_scrollbar(&self.inspector_scroll, &theme, true)),
                 );

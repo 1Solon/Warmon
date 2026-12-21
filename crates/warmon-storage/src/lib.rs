@@ -339,4 +339,57 @@ mod tests {
             .expect("rec3");
         assert_eq!(evicted, vec![("h2".to_owned(), "webp".to_owned())]);
     }
+
+    #[test]
+    fn personal_profile_round_trips_in_user_db() {
+        use warmon_domain::{
+            CodexScanEntry, IntrinsicsProgress, PersonalProfileSummary, ProgressPair,
+            StarChartProgress,
+        };
+        let db = UserDb::open_in_memory().expect("mem user db");
+        assert!(db.load_personal_profile().expect("empty").is_none());
+
+        let profile = PersonalProfileSummary {
+            account_id: "0123456789abcdef01234567".to_owned(),
+            display_name: Some("TennoTester".to_owned()),
+            mastery_rank: Some(29),
+            star_chart: StarChartProgress {
+                normal: ProgressPair {
+                    done: 240,
+                    total: 250,
+                },
+                junctions: ProgressPair {
+                    done: 13,
+                    total: 13,
+                },
+                steel_path: ProgressPair {
+                    done: 120,
+                    total: 250,
+                },
+                steel_path_junctions: ProgressPair { done: 9, total: 13 },
+            },
+            intrinsics: IntrinsicsProgress {
+                railjack: ProgressPair {
+                    done: 45,
+                    total: 50,
+                },
+                drifter: ProgressPair {
+                    done: 38,
+                    total: 40,
+                },
+            },
+            codex_scans: vec![CodexScanEntry {
+                internal_path: "/Lotus/Types/Enemies/Grineer/GrineerLancer".to_owned(),
+                scans: 22,
+            }],
+            synced_at_ms: 1_700_000_000_000,
+        };
+        db.save_personal_profile(&profile, Some(b"{}"))
+            .expect("save profile");
+        let loaded = db
+            .load_personal_profile()
+            .expect("load profile")
+            .expect("some profile");
+        assert_eq!(loaded, profile);
+    }
 }

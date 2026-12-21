@@ -83,12 +83,41 @@ pub fn render_relics_view(
                 .entry(h.internal_path.as_str().to_owned())
                 .or_insert(0) += h.quantity;
         }
+        // Collect needed reward names/paths from Mastery Plan pins so Relics'
+        // `Contains Needed Reward` filter automatically surfaces relics for pinned goals.
+        let mut needed_keys: Vec<String> = Vec::new();
+        if !inv.mastery_plan_pins.is_empty() {
+            for pin_path in &inv.mastery_plan_pins {
+                needed_keys.push(pin_path.clone());
+                if let Some(item) = catalog.lookup_item(pin_path) {
+                    needed_keys.push(item.name_en.clone());
+                }
+                if let Some(rec) = catalog
+                    .recipes
+                    .iter()
+                    .find(|r| r.result_path.as_str() == pin_path)
+                {
+                    needed_keys.push(rec.recipe_path.as_str().to_owned());
+                    for ing in &rec.ingredients {
+                        let owned = owned_counts
+                            .get(ing.ingredient_path.as_str())
+                            .copied()
+                            .unwrap_or(0);
+                        if owned < ing.count {
+                            needed_keys.push(ing.ingredient_path.as_str().to_owned());
+                            needed_keys
+                                .push(catalog.display_name_for(ing.ingredient_path.as_str()));
+                        }
+                    }
+                }
+            }
+        }
         let all_rows = select_relic_planner_rows(
             &catalog.relics,
             &owned_counts,
             &BTreeMap::new(),
             &BTreeMap::new(),
-            &[],
+            &needed_keys,
             view_state.quality,
             view_state.squad_size,
         );

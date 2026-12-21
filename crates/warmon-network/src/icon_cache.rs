@@ -174,6 +174,14 @@ pub const OFFICIAL_WARFRAME_UI_ICONS: &[(&str, &str)] = &[
         "world_duviri",
         "https://wiki.warframe.com/w/Special:FilePath/DuviriIcon.png",
     ),
+    (
+        "world_steel_path",
+        "https://browse.wf/Lotus/Interface/Icons/StoreIcons/Currency/SteelEssence.png",
+    ),
+    (
+        "world_railjack",
+        "https://browse.wf/Lotus/Interface/Icons/StoreIcons/PlayerShip/Ships/RailjackShipA.png",
+    ),
     // Official Warframe Foundry Category Tabs & Equipment Card Emblems
     (
         "cat_all",

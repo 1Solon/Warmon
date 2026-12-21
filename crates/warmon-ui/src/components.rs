@@ -2,8 +2,9 @@
 //! KPI cards, progress bars, countdown leaves, and unified right-hand Inspector Sheet.
 
 use gpui::{
-    AnyElement, Div, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement,
-    SharedString, Styled, StyledImage, UniformList, UniformListScrollHandle, div, img, px, svg,
+    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ObjectFit,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage, UniformList,
+    UniformListScrollHandle, div, img, px, svg,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode};
@@ -11,6 +12,7 @@ use warmon_app::{CatalogState, InventoryState};
 use warmon_domain::{CatalogItem, CatalogRelic, InternalPath};
 
 use crate::image_cache::WarMonImageCache;
+use crate::shell::ShellRoot;
 use crate::theme::{HexColor, WarMonTheme};
 
 /// Render a crisp Lucide SVG vector icon from `gpui_kit::assets::AllAssets`.
@@ -198,36 +200,51 @@ pub fn compute_mastery_summary(inv: &InventoryState, catalog: &CatalogState) -> 
     let mut total_mr_xp = 0i64;
     let mut mastered_count = 0usize;
     for rec in &inv.mastery_xp {
-        let cat = catalog
-            .lookup_item(rec.internal_path.as_str())
-            .map_or("", |i| i.category.as_str());
+        let item = catalog.lookup_item(rec.internal_path.as_str());
+        let cat = item.map_or("", |i| i.category.as_str());
+        let name = item.map_or("", |i| i.name_en.as_str());
+        let max_rank = if warmon_domain::is_rank_40_item(
+            rec.internal_path.as_str(),
+            name,
+            item.and_then(|i| i.max_rank),
+        ) {
+            40
+        } else {
+            30
+        };
         let is_6k = is_6k_mastery_item(rec.internal_path.as_str(), cat);
-        let rank = i64::from(equipment_rank_from_affinity(rec.xp, is_6k));
+        let rank = i64::from(warmon_domain::equipment_rank_from_affinity(
+            rec.xp, is_6k, max_rank,
+        ));
         let per_rank = if is_6k { 200 } else { 100 };
         total_mr_xp += rank * per_rank;
-        if rank >= 30 || rec.mastered {
+        if rank >= i64::from(max_rank) || (rec.mastered && max_rank == 30) {
             mastered_count += 1;
         }
     }
-    let rank = if total_mr_xp >= 2_250_000 {
-        30 + ((total_mr_xp - 2_250_000) / 147_500) as i32
-    } else {
-        ((total_mr_xp as f64) / 2_500.0).sqrt().floor() as i32
-    };
+    if let Some(ref prof) = inv.personal_profile {
+        total_mr_xp += prof.intrinsics.mastery_xp();
+    } else if let Some(ref intr) = inv.mastery_extras.intrinsics {
+        total_mr_xp += intr.mastery_xp();
+    }
+    let (calc_rank, _, _) = warmon_domain::mastery_rank_from_xp(total_mr_xp);
+    let rank = inv
+        .personal_profile
+        .as_ref()
+        .and_then(|p| p.mastery_rank)
+        .or(inv.mastery_extras.player_level)
+        .unwrap_or(calc_rank);
     let cur_floor = mr_xp_threshold(rank);
     let next_ceil = mr_xp_threshold(rank + 1);
+    let reconciled_xp = total_mr_xp.max(cur_floor);
     let span = (next_ceil - cur_floor).max(1);
-    let progress = ((total_mr_xp - cur_floor).max(0) as f32 / span as f32).clamp(0.0, 1.0);
-    let xp_needed = (next_ceil - total_mr_xp).max(0);
-    let label = if rank > 30 {
-        format!("LR {}", rank - 30)
-    } else {
-        format!("MR {rank}")
-    };
+    let progress = ((reconciled_xp - cur_floor).max(0) as f32 / span as f32).clamp(0.0, 1.0);
+    let xp_needed = (next_ceil - reconciled_xp).max(0);
+    let label = warmon_domain::format_mastery_rank_label(rank);
     MasterySummary {
         rank,
         label,
-        total_mr_xp,
+        total_mr_xp: reconciled_xp,
         cur_floor,
         next_ceil,
         progress,
@@ -748,8 +765,10 @@ pub fn table_row_shell(index: usize, theme: &WarMonTheme) -> Div {
 /// Render the unified detail modal body for `InspectorTarget`.
 pub fn render_inspector_body(
     target: &InspectorTarget,
+    inv: &InventoryState,
     catalog: &CatalogState,
     theme: &WarMonTheme,
+    _cx: &mut Context<ShellRoot>,
 ) -> AnyElement {
     match target {
         InspectorTarget::ItemDetail {
@@ -773,61 +792,125 @@ pub fn render_inspector_body(
                 .and_then(serde_json::Value::as_str);
             let wfm_slug = resolved
                 .and_then(|i| i.extra.get("wfm_slug"))
-                .and_then(serde_json::Value::as_str);
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned);
 
             let recipe = catalog
                 .recipes
                 .iter()
                 .find(|r| r.result_path == *internal_path || r.recipe_path == *internal_path);
 
-            let mut col = div().flex().flex_col().gap(px(12.0)).child(
+            let wiki_url = format!(
+                "https://wiki.warframe.com/w/{}",
+                title.trim().replace(' ', "_")
+            );
+            let wfm_url = wfm_slug
+                .as_deref()
+                .map(|s| format!("https://warframe.market/items/{s}"));
+
+            let mut action_row = div().flex().flex_row().flex_wrap().gap(px(8.0)).child(
                 div()
+                    .id("inspector-open-wiki")
+                    .cursor_pointer()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(12.0))
-                    .child(item_artwork(
-                        catalog,
-                        internal_path.as_str(),
-                        &category,
-                        56.0,
-                        theme,
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .flex_1()
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme.palette.foreground.to_gpui_rgb())
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .gap(px(6.0))
-                                    .child(status_pill(
-                                        category.clone(),
-                                        category_accent(&category, theme),
-                                    ))
-                                    .when(tradable, |el| {
-                                        el.child(status_pill("Tradable", theme.palette.success))
-                                    })
-                                    .when(vaulted, |el| {
-                                        el.child(status_pill(
-                                            "Vaulted",
-                                            theme.semantic.badge_vaulted,
-                                        ))
-                                    }),
-                            ),
-                    ),
+                    .gap(px(5.0))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(7.0))
+                    .bg(theme.palette.elevated.to_gpui_rgb())
+                    .border_1()
+                    .border_color(theme.hairline_border())
+                    .hover(|s| s.border_color(theme.strong_border()))
+                    .text_xs()
+                    .text_color(theme.palette.foreground.to_gpui_rgb())
+                    .on_click(move |_, _, cx| {
+                        cx.open_url(&wiki_url);
+                    })
+                    .child(ui_icon(IconName::ExternalLink, 12.0, theme.palette.accent))
+                    .child("Warframe Wiki"),
             );
+
+            if let Some(url) = wfm_url {
+                action_row = action_row.child(
+                    div()
+                        .id("inspector-open-wfm")
+                        .cursor_pointer()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(7.0))
+                        .bg(theme.palette.elevated.to_gpui_rgb())
+                        .border_1()
+                        .border_color(theme.hairline_border())
+                        .hover(|s| s.border_color(theme.strong_border()))
+                        .text_xs()
+                        .text_color(theme.palette.foreground.to_gpui_rgb())
+                        .on_click(move |_, _, cx| {
+                            cx.open_url(&url);
+                        })
+                        .child(ui_icon(IconName::Store, 12.0, theme.palette.primary))
+                        .child("warframe.market"),
+                );
+            }
+
+            let mut col = div()
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(item_artwork(
+                            catalog,
+                            internal_path.as_str(),
+                            &category,
+                            56.0,
+                            theme,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .flex_1()
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme.palette.foreground.to_gpui_rgb())
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .gap(px(6.0))
+                                        .child(status_pill(
+                                            category.clone(),
+                                            category_accent(&category, theme),
+                                        ))
+                                        .when(tradable, |el| {
+                                            el.child(status_pill("Tradable", theme.palette.success))
+                                        })
+                                        .when(vaulted, |el| {
+                                            el.child(status_pill(
+                                                "Vaulted",
+                                                theme.semantic.badge_vaulted,
+                                            ))
+                                        }),
+                                ),
+                        ),
+                )
+                .child(action_row);
 
             let mut meta_grid = div().flex().flex_row().flex_wrap().gap(px(8.0));
             if let Some(d) = ducats {
@@ -844,7 +927,7 @@ pub fn render_inspector_body(
                     theme.semantic.badge_mastered,
                 ));
             }
-            if let Some(slug) = wfm_slug {
+            if let Some(ref slug) = wfm_slug {
                 meta_grid =
                     meta_grid.child(status_pill(format!("WFM: {slug}"), theme.palette.accent));
             }
@@ -863,6 +946,17 @@ pub fn render_inspector_body(
             }
 
             if let Some(rec) = recipe {
+                let mut owned_map: std::collections::HashMap<&str, i64> =
+                    std::collections::HashMap::new();
+                for h in &inv.holdings {
+                    *owned_map.entry(h.internal_path.as_str()).or_insert(0) += h.quantity;
+                }
+                let pending_paths: std::collections::HashSet<&str> = inv
+                    .pending_recipes
+                    .iter()
+                    .map(|p| p.internal_path.as_str())
+                    .collect();
+
                 let mut rec_box = div()
                     .flex()
                     .flex_col()
@@ -898,19 +992,60 @@ pub fn render_inspector_body(
                             ),
                     );
                 for ing in &rec.ingredients {
+                    let ing_p = ing.ingredient_path.as_str();
+                    let owned_qty = owned_map.get(ing_p).copied().unwrap_or(0);
+                    let sub_rec = catalog
+                        .recipes
+                        .iter()
+                        .find(|r| r.result_path == ing.ingredient_path);
+                    let bp_qty = sub_rec
+                        .and_then(|sr| owned_map.get(sr.recipe_path.as_str()).copied())
+                        .unwrap_or(0);
+                    let building = pending_paths.contains(ing_p)
+                        || sub_rec
+                            .is_some_and(|sr| pending_paths.contains(sr.recipe_path.as_str()));
+
+                    let (badge_label, badge_color) = if owned_qty >= ing.count {
+                        ("Owned", theme.palette.success)
+                    } else if building {
+                        ("Building", theme.palette.accent)
+                    } else if bp_qty > 0 {
+                        ("Blueprint", theme.palette.warning)
+                    } else {
+                        ("Missing", theme.palette.danger)
+                    };
+
                     rec_box = rec_box.child(
                         div()
                             .flex()
                             .flex_row()
                             .justify_between()
                             .items_center()
+                            .gap(px(8.0))
                             .text_xs()
-                            .child(catalog.display_name_for(ing.ingredient_path.as_str()))
                             .child(
                                 div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.palette.accent.to_gpui_rgb())
-                                    .child(format!("×{}", format_int(ing.count))),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(catalog.display_name_for(ing_p)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div().text_color(theme.palette.muted.to_gpui_rgb()).child(
+                                            format!(
+                                                "{}/{}",
+                                                format_int(owned_qty),
+                                                format_int(ing.count)
+                                            ),
+                                        ),
+                                    )
+                                    .child(status_pill(badge_label, badge_color)),
                             ),
                     );
                 }

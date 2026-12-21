@@ -56,8 +56,21 @@ _Avoid_: profile viewing data, account stats
 **Codex**:
 The in-game encyclopedia tracking how many scans a player has completed for each enemy and object against its scan requirement.
 
+**Mastery Roadmap**:
+The automated set of prioritized recommendations for gaining Mastery Rank across three modes—Easy (8-tier gear ladder plus missing Intrinsics), From Relics (joint drop probability from owned **Relics**), and With Platinum (lowest missing-part cost from cached **Price Snapshots**).
+_Avoid_: Mastery Helper, recommendations tab
+
 **Mastery Plan**:
-The player's tracked path toward unmastered **Catalog Items**, accounting for owned blueprints, Foundry build chains, modular gilding, Helminth subsumption, and Star Chart or Intrinsic points.
+The player's persistent pinned queue of unmastered **Catalog Items** to craft and level next, aggregating combined material shortfalls across shared **Inventory Holdings** and feeding **Safe-to-Sell** and **Relics** protections.
+_Avoid_: planned list, mastery wishlist, pinned goals
+
+**Partially Mastered**:
+A Rank-40 **Catalog Item** (such as a Kuva, Tenet, or Coda weapon, Necramech, or Paracesis) leveled to Rank 30–39 that still yields remaining Mastery XP through Forma overleveling.
+_Avoid_: half-mastered, unforma'd
+
+**Ungilded**:
+A Rank-30 modular **Catalog Item** (such as a Zaw, Kitgun, Amp, K-Drive, or modular Companion) that has not yet been gilded and therefore grants no Mastery XP until gilded and re-leveled.
+_Avoid_: unpolished, base modular
 
 **Foundry Chain**:
 The recursive tree of blueprints, sub-components, and raw resources required to craft a target **Catalog Item**, evaluated against shared **Inventory Holdings**.
