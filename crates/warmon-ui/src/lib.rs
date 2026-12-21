@@ -9,6 +9,7 @@ pub mod logging;
 pub mod nav;
 pub mod overlays;
 pub mod platform_window;
+pub mod primitives;
 pub mod router;
 pub mod shell;
 pub mod store;

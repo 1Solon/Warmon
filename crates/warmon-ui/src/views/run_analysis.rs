@@ -4,12 +4,13 @@
 use gpui::{AnyElement, FontWeight, IntoElement, ParentElement, Styled, div, px};
 use gpui_kit::assets::IconName;
 use warmon_app::{CatalogState, RunsState};
-use warmon_domain::{ProfitTakerPhaseSplit, SpawnCoord, compute_pt_sum_of_best};
+use warmon_domain::{NavEntry, ProfitTakerPhaseSplit, SpawnCoord, compute_pt_sum_of_best};
 
 use crate::components::{
-    empty_state, game_icon, kpi_card, kpi_card_with_icon, section_panel, status_pill,
+    empty_state_with_icon, game_icon, kpi_card_with_icon, section_panel_with_icon, status_pill,
     table_row_shell,
 };
+use crate::nav::nav_icon;
 use crate::router::RunAnalysisTab;
 use crate::theme::WarMonTheme;
 
@@ -51,8 +52,8 @@ pub fn render_run_analysis_view(
                     theme.palette.primary,
                     theme,
                 ))
-                .child(kpi_card(
-                    IconName::Target,
+                .child(kpi_card_with_icon(
+                    nav_icon(catalog, NavEntry::RunAnalysis, 18.0, theme.palette.accent),
                     "DRONES KILLED",
                     total_drones.to_string(),
                     "Across recorded runs",
@@ -74,18 +75,15 @@ pub fn render_run_analysis_view(
                     theme,
                 ));
 
-            let mut panel = section_panel(
+            let mut panel = section_panel_with_icon(
                 theme,
-                IconName::Activity,
+                nav_icon(catalog, NavEntry::RunAnalysis, 16.0, theme.palette.primary),
                 format!("Arbitration Runs ({} recorded)", runs.arbi_runs.len()),
-                Some(status_pill(
-                    "Host-Only · 4-Run Compare · PNG Cards",
-                    theme.palette.muted,
-                )),
+                None,
             );
             if runs.arbi_runs.is_empty() {
-                panel = panel.child(empty_state(
-                    IconName::Activity,
+                panel = panel.child(empty_state_with_icon(
+                    nav_icon(catalog, NavEntry::RunAnalysis, 22.0, theme.palette.muted),
                     "No Arbitration Runs Logged",
                     "Host an Arbitration in Warframe or import an archived EE.log to analyze Vitus Luck and drone spawns.",
                     theme,
@@ -108,9 +106,14 @@ pub fn render_run_analysis_view(
                                     .flex()
                                     .flex_col()
                                     .child(
-                                        div().text_xs().font_weight(FontWeight::SEMIBOLD).child(
-                                            format!("{} ({})", run.node_id, run.mission_type),
-                                        ),
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.palette.foreground.to_gpui_rgb())
+                                            .child(format!(
+                                                "{} ({})",
+                                                run.node_id, run.mission_type
+                                            )),
                                     )
                                     .child(
                                         div()
@@ -152,8 +155,14 @@ pub fn render_run_analysis_view(
                 .flex_row()
                 .flex_wrap()
                 .gap(px(10.0))
-                .child(kpi_card(
-                    IconName::Zap,
+                .child(kpi_card_with_icon(
+                    game_icon(
+                        catalog,
+                        "world_profit_taker",
+                        IconName::Zap,
+                        18.0,
+                        theme.palette.primary,
+                    ),
                     "SUM OF BEST",
                     sob.map_or_else(
                         || "—".to_owned(),
@@ -174,8 +183,14 @@ pub fn render_run_analysis_view(
                     theme.palette.primary,
                     theme,
                 ))
-                .child(kpi_card(
-                    IconName::Activity,
+                .child(kpi_card_with_icon(
+                    game_icon(
+                        catalog,
+                        "world_vallis",
+                        IconName::Activity,
+                        18.0,
+                        theme.palette.accent,
+                    ),
                     "RECORDED PT RUNS",
                     runs.pt_runs.len().to_string(),
                     "4-phase shield/armor splits",
@@ -183,15 +198,27 @@ pub fn render_run_analysis_view(
                     theme,
                 ));
 
-            let mut list = section_panel(
+            let mut list = section_panel_with_icon(
                 theme,
-                IconName::Target,
+                game_icon(
+                    catalog,
+                    "world_profit_taker",
+                    IconName::Target,
+                    16.0,
+                    theme.palette.primary,
+                ),
                 format!("Profit-Taker Runs ({})", runs.pt_runs.len()),
                 None,
             );
             if runs.pt_runs.is_empty() {
-                list = list.child(empty_state(
-                    IconName::Target,
+                list = list.child(empty_state_with_icon(
+                    game_icon(
+                        catalog,
+                        "world_profit_taker",
+                        IconName::Target,
+                        22.0,
+                        theme.palette.muted,
+                    ),
                     "No Profit-Taker Runs Recorded",
                     "Run Profit-Taker in Orb Vallis or import an EE.log to view 4-phase splits and Sum of Best.",
                     theme,
@@ -218,6 +245,7 @@ pub fn render_run_analysis_view(
                                     .flex_1()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.palette.foreground.to_gpui_rgb())
                                     .child(format!(
                                         "{:.2}s Total · {} Phases · Flight {}",
                                         (run.total_ms as f64) / 1_000.0,

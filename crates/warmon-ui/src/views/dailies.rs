@@ -23,7 +23,8 @@ use warmon_domain::{
 };
 
 use crate::components::{
-    InspectorTarget, format_int, game_icon, item_artwork, progress_bar, ui_icon,
+    ButtonVariant, InspectorTarget, action_button, compact_action_button, empty_state_panel,
+    format_int, game_icon, icon_button, item_artwork, progress_bar, toolbar_button, ui_icon,
 };
 use crate::shell::ShellRoot;
 use crate::theme::{HexColor, WarMonTheme};
@@ -785,7 +786,6 @@ pub fn render_dailies_view(
         let mut card = div()
             .flex()
             .flex_col()
-            .rounded(px(8.0))
             .bg(theme.palette.surface.to_gpui_rgb())
             .border_1()
             .border_color(theme.hairline_border())
@@ -870,58 +870,34 @@ pub fn render_dailies_view(
     }
     if editing {
         toolbar_right = toolbar_right.child(
-            div()
-                .id("dailies-reset-defaults")
-                .cursor_pointer()
-                .px(px(10.0))
-                .py(px(5.0))
-                .rounded(px(6.0))
-                .bg(theme.palette.elevated.to_gpui_rgb())
-                .border_1()
-                .border_color(theme.hairline_border())
-                .hover(|s| s.border_color(theme.strong_border()))
-                .text_xs()
-                .text_color(theme.palette.foreground.to_gpui_rgb())
-                .on_click(cx.listener(|this, _, _, _| {
-                    this.dispatch(AppCommand::ResetDailyCustomization);
-                }))
-                .child("Reset Defaults"),
+            toolbar_button(
+                "dailies-reset-defaults",
+                "Reset Defaults",
+                None,
+                None,
+                false,
+                theme,
+            )
+            .on_click(cx.listener(|this, _, _, _| {
+                this.dispatch(AppCommand::ResetDailyCustomization);
+            })),
         );
     }
     toolbar_right = toolbar_right
         .child(div().w(px(210.0)).child(search_slot))
         .child(
-            div()
-                .id("dailies-customize-toggle")
-                .cursor_pointer()
-                .px(px(10.0))
-                .py(px(5.0))
-                .rounded(px(6.0))
-                .bg(if editing {
-                    theme.palette.primary.with_alpha(0.18)
-                } else {
-                    theme.palette.elevated.to_hsla()
-                })
-                .border_1()
-                .border_color(if editing {
-                    theme.strong_border()
-                } else {
-                    theme.hairline_border()
-                })
-                .hover(|s| s.border_color(theme.strong_border()))
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if editing {
-                    theme.palette.primary.to_gpui_rgb()
-                } else {
-                    theme.palette.foreground.to_gpui_rgb()
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.view_states.world.dailies_editing =
-                        !this.view_states.world.dailies_editing;
-                    cx.notify();
-                }))
-                .child(if editing { "Done" } else { "Customize" }),
+            toolbar_button(
+                "dailies-customize-toggle",
+                if editing { "Done" } else { "Customize" },
+                None,
+                None,
+                editing,
+                theme,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.view_states.world.dailies_editing = !this.view_states.world.dailies_editing;
+                cx.notify();
+            })),
         );
 
     let toolbar = div()
@@ -946,12 +922,14 @@ pub fn render_dailies_view(
         .flex()
         .flex_col()
         .gap(px(16.0));
+    let mut rendered_sections = 0usize;
     for g in [
         ChecklistGroup::Daily,
         ChecklistGroup::Nightwave,
         ChecklistGroup::Alerts,
     ] {
         if let Some(sec) = render_section(g, &mut needed_icons, cx) {
+            rendered_sections += 1;
             left_col = left_col.child(sec);
         }
     }
@@ -964,25 +942,36 @@ pub fn render_dailies_view(
         .gap(px(16.0));
     for g in [ChecklistGroup::Weekly, ChecklistGroup::Vendors] {
         if let Some(sec) = render_section(g, &mut needed_icons, cx) {
+            rendered_sections += 1;
             right_col = right_col.child(sec);
         }
     }
 
-    let columns = div()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_start()
-        .gap(px(20.0))
-        .child(left_col)
-        .child(right_col);
+    let body_content: AnyElement = if rendered_sections == 0 {
+        empty_state_panel(
+            IconName::Search,
+            "No Matching Tasks",
+            "Clear your search query or toggle Customize to reveal hidden tasks.",
+            theme,
+        )
+    } else {
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_start()
+            .gap(px(20.0))
+            .child(left_col)
+            .child(right_col)
+            .into_any_element()
+    };
 
     let mut root = div()
         .flex()
         .flex_col()
         .gap(px(12.0))
         .child(toolbar)
-        .child(columns);
+        .child(body_content);
 
     // Add Custom Task bar when Customize mode is active.
     if editing {
@@ -995,54 +984,41 @@ pub fn render_dailies_view(
             .items_center()
             .gap(px(8.0))
             .p(px(10.0))
-            .rounded(px(8.0))
             .bg(theme.palette.surface.to_gpui_rgb())
             .border_1()
             .border_color(theme.hairline_border())
             .child(div().w(px(240.0)).child(custom_input_slot))
             .child(
-                div()
-                    .id("dailies-draft-period")
-                    .cursor_pointer()
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(6.0))
-                    .bg(theme.bg_deep().to_gpui_rgb())
-                    .border_1()
-                    .border_color(theme.hairline_border())
-                    .hover(|s| s.border_color(theme.strong_border()))
-                    .text_xs()
-                    .text_color(theme.palette.foreground.to_gpui_rgb())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.view_states.world.dailies_draft_period = match draft_period {
-                            ChecklistUserPeriod::Daily => ChecklistUserPeriod::Weekly,
-                            ChecklistUserPeriod::Weekly => ChecklistUserPeriod::Daily,
-                        };
-                        cx.notify();
-                    }))
-                    .child(match draft_period {
+                action_button(
+                    "dailies-draft-period",
+                    match draft_period {
                         ChecklistUserPeriod::Daily => "Daily",
                         ChecklistUserPeriod::Weekly => "Weekly",
-                    }),
+                    },
+                    None,
+                    ButtonVariant::Secondary,
+                    theme,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.view_states.world.dailies_draft_period = match draft_period {
+                        ChecklistUserPeriod::Daily => ChecklistUserPeriod::Weekly,
+                        ChecklistUserPeriod::Weekly => ChecklistUserPeriod::Daily,
+                    };
+                    cx.notify();
+                })),
             )
             .child(
-                div()
-                    .id("dailies-add-custom")
-                    .when(can_add, gpui::Styled::cursor_pointer)
-                    .when(!can_add, |d| d.opacity(0.45))
-                    .px(px(12.0))
-                    .py(px(5.0))
-                    .rounded(px(6.0))
-                    .bg(theme.palette.primary.with_alpha(0.18))
-                    .border_1()
-                    .border_color(theme.strong_border())
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.palette.primary.to_gpui_rgb())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.submit_custom_daily(window, cx);
-                    }))
-                    .child("Add Task"),
+                action_button(
+                    "dailies-add-custom",
+                    "Add Task",
+                    None,
+                    ButtonVariant::Primary,
+                    theme,
+                )
+                .when(!can_add, |d| d.opacity(0.45))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.submit_custom_daily(window, cx);
+                })),
             );
         root = root.child(add_bar);
     }
@@ -1067,14 +1043,13 @@ fn render_task_row(
     let pk_toggle = t.period_key.clone();
     let next_count = if t.done { 0 } else { t.target };
 
-    // Square checkbox (glowing accent border when auto-completed).
+    // Sharp square checkbox (gold fill when auto-completed).
     let checkbox = div()
         .flex()
         .items_center()
         .justify_center()
         .flex_shrink_0()
-        .size(px(15.0))
-        .rounded(px(3.0))
+        .size(px(16.0))
         .bg(if t.done {
             if t.auto {
                 theme.palette.primary.with_alpha(0.92)
@@ -1311,29 +1286,23 @@ fn render_task_row(
                 _ => ChecklistUserPeriod::Daily,
             };
             right = right.child(
-                div()
-                    .id(format!("dailies-period-{}", t.id))
-                    .cursor_pointer()
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(5.0))
-                    .bg(theme.bg_deep().to_gpui_rgb())
-                    .border_1()
-                    .border_color(theme.hairline_border())
-                    .hover(|s| s.border_color(theme.strong_border()))
-                    .text_xs()
-                    .text_color(theme.palette.muted.to_gpui_rgb())
-                    .on_click(cx.listener(move |this, _, _, _| {
-                        this.dispatch(AppCommand::SetDailyPeriod {
-                            id: id_per.clone(),
-                            period: next_period,
-                        });
-                    }))
-                    .child(if t.period == ChecklistPeriod::Daily {
+                compact_action_button(
+                    format!("dailies-period-{}", t.id),
+                    if t.period == ChecklistPeriod::Daily {
                         "Daily"
                     } else {
                         "Weekly"
-                    }),
+                    },
+                    None,
+                    ButtonVariant::Secondary,
+                    theme,
+                )
+                .on_click(cx.listener(move |this, _, _, _| {
+                    this.dispatch(AppCommand::SetDailyPeriod {
+                        id: id_per.clone(),
+                        period: next_period,
+                    });
+                })),
             );
         }
 
@@ -1614,7 +1583,6 @@ fn render_task_drawer(
                             .gap(px(6.0))
                             .px(px(7.0))
                             .py(px(3.0))
-                            .rounded(px(6.0))
                             .bg(theme.bg_deep().to_gpui_rgb())
                             .border_1()
                             .border_color(theme.hairline_border());
@@ -1683,7 +1651,7 @@ fn render_item_icon_card(
     if card.owned {
         badges = badges.child(game_icon(
             catalog,
-            "crafted",
+            "foundry_crafted",
             IconName::Check,
             11.0,
             theme.palette.success,
@@ -1692,7 +1660,7 @@ fn render_item_icon_card(
     if card.subsumed {
         badges = badges.child(game_icon(
             catalog,
-            "helminth",
+            "foundry_helminth",
             IconName::Sparkles,
             11.0,
             theme.palette.danger,
@@ -1703,7 +1671,6 @@ fn render_item_icon_card(
         .id(id)
         .w(px(82.0))
         .p(px(6.0))
-        .rounded(px(7.0))
         .bg(theme.bg_deep().to_gpui_rgb())
         .border_1()
         .border_color(if card.owned {
@@ -1789,20 +1756,7 @@ fn square_action_btn(
     color: HexColor,
     theme: &WarMonTheme,
 ) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_shrink_0()
-        .size(px(21.0))
-        .rounded(px(5.0))
-        .bg(theme.palette.elevated.with_alpha(0.75))
-        .border_1()
-        .border_color(theme.hairline_border())
-        .hover(|s| s.border_color(theme.strong_border()))
-        .child(ui_icon(icon, 11.0, color))
+    icon_button(id, icon, 11.0, 22.0, color, true, theme)
 }
 
 fn task_matches_query(t: &TaskRowData, needle: &str, now_ms: u64) -> bool {

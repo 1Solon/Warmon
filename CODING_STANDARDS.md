@@ -1,6 +1,10 @@
 # WarMon Coding Standards
 
-Judgement-call standards for code review. Mechanical invariants (formatting, `clippy::pedantic`, `unwrap_used`, 7-crate DAG, `unsafe` boundaries, `cargo deny`) are enforced by `cargo xtask check-all`.
+Judgement-call standards for code review. Mechanical invariants (formatting, `clippy::pedantic`, `unwrap_used`, 7-crate DAG, `unsafe` boundaries, SVG tinting, theme-token discipline, `cargo deny`) are enforced by `cargo xtask check-all`.
+
+## Top-Level UI Directive (`warmon-ui`)
+
+- **Keep the UI regularised via reusable primitives**: Reject hand-rolled headers, tabs, buttons, chips, popovers, search inputs, tags, toggle rows, or ad-hoc card/empty-state chrome in views when a primitive exists in `crates/warmon-ui/src/primitives.rs` or `crates/warmon-ui/src/components.rs`. If a new UI building block is needed in more than one view, extract it into `primitives.rs` and document it in `docs/GPUI_PATTERNS.md` so the design language stays identical across the entire application.
 
 ## Orchestration & Concurrency (`warmon-app`)
 
@@ -19,7 +23,7 @@ Judgement-call standards for code review. Mechanical invariants (formatting, `cl
 
 ## UI & Iconography (`warmon-ui` / `warmon-network`)
 
-- **Official Warframe iconography & GPUI idioms**: Enforce the two-tier icon mapping in `.agents/rules/official-warframe-icons.md` (`ADR-0007`) and the visual/overlay/virtualization conventions in `docs/GPUI_PATTERNS.md` (`Inventory` visual grammar, centered modals, overlaid popovers with outside-click backdrop and zero layout shift).
+- **Official Warframe iconography & GPUI idioms**: Enforce the two-tier icon mapping in `.agents/rules/official-warframe-icons.md` (`ADR-0007`), the top-level **UI Consistency & Reusable Primitives** directive in `docs/STYLE_GUIDE.md`, and the primitive catalog / overlay / virtualization conventions in `docs/GPUI_PATTERNS.md` (sharp Orokin visual grammar, `WarMonTheme` tokens only, centered modals, overlaid popovers with outside-click backdrop and zero layout shift).
 
 ## Domain Classifiers (`warmon-domain`)
 

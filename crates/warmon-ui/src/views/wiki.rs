@@ -7,12 +7,14 @@ use gpui::{
 };
 use gpui_kit::assets::IconName;
 use warmon_app::{CatalogState, WikiSearchMode, WikiSearchResult};
+use warmon_domain::NavEntry;
 
 use crate::components::{
-    InspectorTarget, category_accent, empty_state, format_int, item_artwork, section_panel,
-    status_pill, table_row_shell,
+    InspectorTarget, category_accent, empty_state, format_int, item_artwork,
+    section_panel_with_icon, status_pill, table_row_shell,
 };
 use crate::i18n::{I18n, MsgKey};
+use crate::nav::nav_icon;
 use crate::shell::ShellRoot;
 use crate::theme::WarMonTheme;
 
@@ -42,12 +44,7 @@ pub fn render_wiki_view(
     let search_bar = div()
         .flex()
         .flex_col()
-        .gap(px(8.0))
-        .p(px(12.0))
-        .rounded(px(10.0))
-        .bg(theme.palette.surface.to_gpui_rgb())
-        .border_1()
-        .border_color(theme.hairline_border())
+        .gap(px(6.0))
         .child(search_slot)
         .child(
             div()
@@ -65,11 +62,17 @@ pub fn render_wiki_view(
                 )),
         );
 
+    let mode_label = match mode {
+        WikiSearchMode::Item => "Item",
+        WikiSearchMode::Place => "Place",
+        WikiSearchMode::Enemy => "Enemy",
+    };
+
     let mut missing_icons = Vec::new();
-    let mut results_panel = section_panel(
+    let mut results_panel = section_panel_with_icon(
         theme,
-        IconName::BookOpen,
-        format!("{} — {:?} Search", i18n.t(MsgKey::WikiTitle), mode),
+        nav_icon(catalog, NavEntry::Wiki, 16.0, theme.palette.primary),
+        format!("{} — {mode_label} Search", i18n.t(MsgKey::WikiTitle)),
         Some(status_pill("Click row to inspect", theme.palette.muted)),
     );
 

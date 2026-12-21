@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#141C2E"/>
+      <stop offset="100%" stop-color="#080C14"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#A88940"/>
+      <stop offset="100%" stop-color="#6B5524"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F2CD6C"/>
+      <stop offset="52%" stop-color="#D4A843"/>
+      <stop offset="100%" stop-color="#A87C24"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="244" height="244" rx="48" fill="url(#rim)"/>
+  <rect x="13" y="13" width="230" height="230" rx="42" fill="url(#bg)"/>
+  <g transform="translate(34, 58) scale(6.2667)" fill="url(#gold)">
+    <path d="M0.4 0.8Q5.0 2.4 6.6 7.4L10.6 21.4L7.2 21.4Q3.4 12.2 0.4 0.8Z"/>
+    <path d="M29.6 0.8Q25.0 2.4 23.4 7.4L19.4 21.4L22.8 21.4Q26.6 12.2 29.6 0.8Z"/>
+    <path d="M15.0 0.6L19.8 16.2L18.0 21.4L15.0 11.4L12.0 21.4L10.2 16.2Z"/>
+  </g>
+</svg>

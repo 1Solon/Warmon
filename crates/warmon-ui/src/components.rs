@@ -12,6 +12,13 @@ use warmon_app::{CatalogState, InventoryState};
 use warmon_domain::{CatalogItem, CatalogRelic, InternalPath};
 
 use crate::image_cache::WarMonImageCache;
+pub use crate::primitives::{
+    ButtonVariant, action_button, anchored_popover, artwork_bay, compact_action_button,
+    currency_readout, dismiss_backdrop, empty_state_panel, filter_chip, ghost_tab, header_stat,
+    header_stats_row, icon_button, popover_check_row, popover_header, popover_option_row,
+    recessed_tile, responsive_grid_columns, subtle_tag, surface_card, toggle_row, toolbar_button,
+    toolbar_row, view_header,
+};
 use crate::shell::ShellRoot;
 use crate::theme::{HexColor, WarMonTheme};
 
@@ -27,10 +34,21 @@ pub fn tinted_svg(
     size_px: f32,
     color: HexColor,
 ) -> AnyElement {
+    tinted_svg_sized(asset_path, size_px, size_px, color)
+}
+
+/// Render an embedded SVG asset with explicit width/height and `text_color`.
+pub fn tinted_svg_sized(
+    asset_path: impl Into<SharedString>,
+    width_px: f32,
+    height_px: f32,
+    color: HexColor,
+) -> AnyElement {
     svg()
         .path(asset_path)
         .flex_shrink_0()
-        .size(px(size_px))
+        .w(px(width_px))
+        .h(px(height_px))
         .text_color(color.to_gpui_rgb())
         .into_any_element()
 }
@@ -116,13 +134,14 @@ pub fn game_icon(
     ui_icon(fallback, size_px, fallback_color)
 }
 
-/// Map a Warframe relic era (`"Lith"`, `"Meso"`, `"Neo"`, `"Axi"`, `"Requiem"`) to its UI icon key.
+/// Map a Warframe relic era (`"Lith"`, `"Meso"`, `"Neo"`, `"Axi"`, `"Requiem"`, `"Omnia"`) to its UI icon key.
 pub fn relic_era_icon_key(era: &str) -> &'static str {
     match era.to_ascii_lowercase().as_str() {
         "lith" => "relic_lith",
         "meso" => "relic_meso",
         "neo" => "relic_neo",
         "requiem" => "relic_requiem",
+        "omnia" => "relic_omnia",
         _ => "relic_axi",
     }
 }
@@ -367,29 +386,14 @@ pub const fn inspector_modal_title(target: &InspectorTarget) -> &'static str {
     }
 }
 
-/// Modern soft-tinted status pill (`14%` tint fill + `32%` border + crisp foreground color).
+/// Sharp square soft-tinted status tag (`12%` tint fill + `28%` border + crisp foreground color).
 pub fn status_pill(label: impl Into<String>, color: HexColor) -> AnyElement {
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .flex_shrink_0()
-        .px(px(8.0))
-        .py(px(2.0))
-        .rounded(px(999.0))
-        .bg(color.with_alpha(0.14))
-        .border_1()
-        .border_color(color.with_alpha(0.32))
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(color.to_gpui_rgb())
-        .child(label.into())
-        .into_any_element()
+    subtle_tag(label, color, None)
 }
 
-/// Compact pill badge (tinted modern style; `_bg` kept for backwards call-site compatibility).
+/// Compact square tag badge (delegates to `subtle_tag`; `_bg` kept for backwards call-site compatibility).
 pub fn pill_badge(label: impl Into<String>, color: HexColor, _bg: HexColor) -> AnyElement {
-    status_pill(label, color)
+    subtle_tag(label, color, None)
 }
 
 /// Render a local-disk Warframe item thumbnail (or category-tinted monogram tile while hydrating).
@@ -408,7 +412,6 @@ pub fn item_artwork(
             .justify_center()
             .flex_shrink_0()
             .size(px(size_px))
-            .rounded(px(8.0))
             .bg(theme.bg_deep().to_gpui_rgb())
             .border_1()
             .border_color(theme.hairline_border())
@@ -427,7 +430,6 @@ pub fn item_artwork(
         .justify_center()
         .flex_shrink_0()
         .size(px(size_px))
-        .rounded(px(6.0))
         .bg(accent.with_alpha(0.14))
         .border_1()
         .border_color(accent.with_alpha(0.30))
@@ -438,86 +440,7 @@ pub fn item_artwork(
         .into_any_element()
 }
 
-/// WFHelper-style view header with official Warframe game icon (or Lucide fallback).
-pub fn page_header_with_icon(
-    icon_el: AnyElement,
-    title: impl Into<String>,
-    subtitle: impl Into<String>,
-    right_slot: Option<AnyElement>,
-    theme: &WarMonTheme,
-) -> Div {
-    let mut header = div()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .pb(px(10.0))
-        .border_b_1()
-        .border_color(theme.hairline_border())
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(12.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(38.0))
-                        .rounded(px(8.0))
-                        .bg(theme.palette.primary.with_alpha(0.14))
-                        .border_1()
-                        .border_color(theme.palette.primary.with_alpha(0.32))
-                        .child(icon_el),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_lg()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme.palette.foreground.to_gpui_rgb())
-                                .child(title.into()),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.palette.muted.to_gpui_rgb())
-                                .child(subtitle.into()),
-                        ),
-                ),
-        );
-    if let Some(right) = right_slot {
-        header = header.child(right);
-    }
-    header
-}
-
-/// WFHelper-style view header with icon tile, title, subtitle, and optional right action slot.
-pub fn page_header(
-    icon: IconName,
-    title: impl Into<String>,
-    subtitle: impl Into<String>,
-    right_slot: Option<AnyElement>,
-    theme: &WarMonTheme,
-) -> Div {
-    page_header_with_icon(
-        ui_icon(icon, 18.0, theme.palette.primary),
-        title,
-        subtitle,
-        right_slot,
-        theme,
-    )
-}
-
-/// High-contrast KPI metric tile accepting a custom Warframe game icon element.
+/// High-contrast sharp square KPI metric tile accepting a custom Warframe game icon element.
 pub fn kpi_card_with_icon(
     icon_el: AnyElement,
     label: impl Into<String>,
@@ -533,7 +456,6 @@ pub fn kpi_card_with_icon(
         .flex_1()
         .min_w(px(175.0))
         .p(px(14.0))
-        .rounded(px(10.0))
         .bg(theme.palette.surface.to_gpui_rgb())
         .border_1()
         .border_color(theme.hairline_border())
@@ -557,8 +479,9 @@ pub fn kpi_card_with_icon(
                         .items_center()
                         .justify_center()
                         .size(px(28.0))
-                        .rounded(px(6.0))
-                        .bg(accent.with_alpha(0.14))
+                        .bg(accent.with_alpha(0.12))
+                        .border_1()
+                        .border_color(accent.with_alpha(0.28))
                         .child(icon_el),
                 ),
         )
@@ -596,10 +519,10 @@ pub fn kpi_card(
     )
 }
 
-/// Styled section panel with crisp header bar, icon, title, and optional right-hand badge/control.
-pub fn section_panel(
+/// Styled sharp square section panel accepting a custom Warframe game/nav icon element.
+pub fn section_panel_with_icon(
     theme: &WarMonTheme,
-    icon: IconName,
+    icon_el: AnyElement,
     title: impl Into<String>,
     right_slot: Option<AnyElement>,
 ) -> Div {
@@ -611,7 +534,7 @@ pub fn section_panel(
         .gap(px(8.0))
         .px(px(14.0))
         .py(px(10.0))
-        .bg(theme.bg_deep().with_alpha(0.45))
+        .bg(theme.bg_deep().with_alpha(0.55))
         .border_b_1()
         .border_color(theme.hairline_border())
         .child(
@@ -620,7 +543,7 @@ pub fn section_panel(
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
-                .child(ui_icon(icon, 15.0, theme.palette.primary))
+                .child(icon_el)
                 .child(
                     div()
                         .text_sm()
@@ -636,7 +559,6 @@ pub fn section_panel(
     div()
         .flex()
         .flex_col()
-        .rounded(px(10.0))
         .bg(theme.palette.surface.to_gpui_rgb())
         .border_1()
         .border_color(theme.hairline_border())
@@ -644,14 +566,28 @@ pub fn section_panel(
         .child(header)
 }
 
-/// Styled section card container adhering to active `WarMonTheme`.
+/// Styled sharp square section panel with crisp header bar, Lucide chrome icon, title, and optional right slot.
+pub fn section_panel(
+    theme: &WarMonTheme,
+    icon: IconName,
+    title: impl Into<String>,
+    right_slot: Option<AnyElement>,
+) -> Div {
+    section_panel_with_icon(
+        theme,
+        ui_icon(icon, 15.0, theme.palette.primary),
+        title,
+        right_slot,
+    )
+}
+
+/// Styled sharp square section card container adhering to active `WarMonTheme`.
 pub fn section_card(theme: &WarMonTheme, title: impl Into<String>) -> Div {
     div()
         .flex()
         .flex_col()
         .gap(px(8.0))
         .p(px(14.0))
-        .rounded(px(10.0))
         .bg(theme.palette.surface.to_gpui_rgb())
         .border_1()
         .border_color(theme.hairline_border())
@@ -664,7 +600,7 @@ pub fn section_card(theme: &WarMonTheme, title: impl Into<String>) -> Div {
                 .justify_between()
                 .pb(px(6.0))
                 .border_b_1()
-                .border_color(theme.palette.border.with_alpha(0.7))
+                .border_color(theme.hairline_border())
                 .child(
                     div()
                         .text_sm()
@@ -675,7 +611,7 @@ pub fn section_card(theme: &WarMonTheme, title: impl Into<String>) -> Div {
         )
 }
 
-/// Smooth rounded horizontal progress bar (`fraction` clamped to `0.0..=1.0`).
+/// Sharp horizontal progress bar (`fraction` clamped to `0.0..=1.0`).
 pub fn progress_bar(
     fraction: f32,
     fill_color: HexColor,
@@ -686,22 +622,20 @@ pub fn progress_bar(
     div()
         .w_full()
         .h(px(height_px))
-        .rounded(px(height_px))
         .bg(track_color.to_gpui_rgb())
         .overflow_hidden()
         .child(
             div()
                 .h_full()
                 .w(gpui::relative(pct))
-                .rounded(px(height_px))
                 .bg(fill_color.to_gpui_rgb()),
         )
         .into_any_element()
 }
 
-/// Clean centered empty state card.
-pub fn empty_state(
-    icon: IconName,
+/// Clean centered sharp square empty state accepting a custom Warframe game/nav icon element.
+pub fn empty_state_with_icon(
+    icon_el: AnyElement,
     title: impl Into<String>,
     body: impl Into<String>,
     theme: &WarMonTheme,
@@ -719,12 +653,11 @@ pub fn empty_state(
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(44.0))
-                .rounded(px(12.0))
-                .bg(theme.palette.elevated.to_gpui_rgb())
+                .size(px(42.0))
+                .bg(theme.bg_deep().to_gpui_rgb())
                 .border_1()
-                .border_color(theme.palette.border.to_gpui_rgb())
-                .child(ui_icon(icon, 20.0, theme.palette.muted)),
+                .border_color(theme.hairline_border())
+                .child(icon_el),
         )
         .child(
             div()
@@ -740,6 +673,16 @@ pub fn empty_state(
                 .child(body.into()),
         )
         .into_any_element()
+}
+
+/// Clean centered sharp square empty state with a Lucide chrome icon.
+pub fn empty_state(
+    icon: IconName,
+    title: impl Into<String>,
+    body: impl Into<String>,
+    theme: &WarMonTheme,
+) -> AnyElement {
+    empty_state_with_icon(ui_icon(icon, 20.0, theme.palette.muted), title, body, theme)
 }
 
 /// Zebra-striped dense table row container with hover highlight.
@@ -809,52 +752,30 @@ pub fn render_inspector_body(
                 .map(|s| format!("https://warframe.market/items/{s}"));
 
             let mut action_row = div().flex().flex_row().flex_wrap().gap(px(8.0)).child(
-                div()
-                    .id("inspector-open-wiki")
-                    .cursor_pointer()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(5.0))
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(7.0))
-                    .bg(theme.palette.elevated.to_gpui_rgb())
-                    .border_1()
-                    .border_color(theme.hairline_border())
-                    .hover(|s| s.border_color(theme.strong_border()))
-                    .text_xs()
-                    .text_color(theme.palette.foreground.to_gpui_rgb())
-                    .on_click(move |_, _, cx| {
-                        cx.open_url(&wiki_url);
-                    })
-                    .child(ui_icon(IconName::ExternalLink, 12.0, theme.palette.accent))
-                    .child("Warframe Wiki"),
+                action_button(
+                    "inspector-open-wiki",
+                    "Warframe Wiki",
+                    Some(ui_icon(IconName::ExternalLink, 12.0, theme.palette.accent)),
+                    ButtonVariant::Secondary,
+                    theme,
+                )
+                .on_click(move |_, _, cx| {
+                    cx.open_url(&wiki_url);
+                }),
             );
 
             if let Some(url) = wfm_url {
                 action_row = action_row.child(
-                    div()
-                        .id("inspector-open-wfm")
-                        .cursor_pointer()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(7.0))
-                        .bg(theme.palette.elevated.to_gpui_rgb())
-                        .border_1()
-                        .border_color(theme.hairline_border())
-                        .hover(|s| s.border_color(theme.strong_border()))
-                        .text_xs()
-                        .text_color(theme.palette.foreground.to_gpui_rgb())
-                        .on_click(move |_, _, cx| {
-                            cx.open_url(&url);
-                        })
-                        .child(ui_icon(IconName::Store, 12.0, theme.palette.primary))
-                        .child("warframe.market"),
+                    action_button(
+                        "inspector-open-wfm",
+                        "warframe.market",
+                        Some(ui_icon(IconName::Store, 12.0, theme.palette.primary)),
+                        ButtonVariant::Primary,
+                        theme,
+                    )
+                    .on_click(move |_, _, cx| {
+                        cx.open_url(&url);
+                    }),
                 );
             }
 
@@ -937,8 +858,9 @@ pub fn render_inspector_body(
                 col = col.child(
                     div()
                         .p(px(10.0))
-                        .rounded(px(8.0))
-                        .bg(theme.palette.elevated.to_gpui_rgb())
+                        .bg(theme.bg_deep().to_gpui_rgb())
+                        .border_1()
+                        .border_color(theme.hairline_border())
                         .text_xs()
                         .text_color(theme.palette.foreground.to_gpui_rgb())
                         .child(d.to_owned()),
@@ -962,10 +884,9 @@ pub fn render_inspector_body(
                     .flex_col()
                     .gap(px(6.0))
                     .p(px(10.0))
-                    .rounded(px(8.0))
-                    .bg(theme.palette.elevated.to_gpui_rgb())
+                    .bg(theme.bg_deep().to_gpui_rgb())
                     .border_1()
-                    .border_color(theme.palette.border.to_gpui_rgb())
+                    .border_color(theme.hairline_border())
                     .child(
                         div()
                             .flex()
@@ -1074,46 +995,60 @@ pub fn render_inspector_body(
                 list = list.child(
                     div()
                         .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .p(px(8.0))
-                        .rounded(px(6.0))
-                        .bg(theme.palette.elevated.to_gpui_rgb())
-                        .border_l_2()
-                        .border_color(r_color.to_gpui_rgb())
+                        .flex_row()
+                        .items_stretch()
+                        .bg(theme.bg_deep().to_gpui_rgb())
+                        .border_1()
+                        .border_color(theme.hairline_border())
+                        .overflow_hidden()
+                        .child(div().w(px(3.0)).flex_shrink_0().bg(r_color.to_gpui_rgb()))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
-                                .flex_row()
-                                .justify_between()
-                                .items_center()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .p(px(8.0))
                                 .child(
                                     div()
+                                        .flex()
+                                        .flex_row()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.palette.foreground.to_gpui_rgb())
+                                                .child(rew.reward_name.clone()),
+                                        )
+                                        .child(status_pill(rew.rarity.clone(), r_color)),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .justify_between()
                                         .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.palette.foreground.to_gpui_rgb())
-                                        .child(rew.reward_name.clone()),
-                                )
-                                .child(status_pill(rew.rarity.clone(), r_color)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .justify_between()
-                                .text_xs()
-                                .child(
-                                    div()
-                                        .text_color(theme.palette.muted.to_gpui_rgb())
-                                        .child(format!("Intact {:.1}%", rew.chance_intact * 100.0)),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(theme.semantic.currency_ducats.to_gpui_rgb())
-                                        .child(rew.ducats.map_or_else(
-                                            || "—".to_owned(),
-                                            |d| format!("{d} Ducats"),
-                                        )),
+                                        .child(
+                                            div()
+                                                .text_color(theme.palette.muted.to_gpui_rgb())
+                                                .child(format!(
+                                                    "Intact {:.1}%",
+                                                    rew.chance_intact * 100.0
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_color(
+                                                    theme.semantic.currency_ducats.to_gpui_rgb(),
+                                                )
+                                                .child(rew.ducats.map_or_else(
+                                                    || "—".to_owned(),
+                                                    |d| format!("{d} Ducats"),
+                                                )),
+                                        ),
                                 ),
                         ),
                 );
@@ -1173,8 +1108,9 @@ pub fn render_inspector_body(
                         .flex_row()
                         .justify_between()
                         .p(px(8.0))
-                        .rounded(px(6.0))
-                        .bg(theme.palette.elevated.to_gpui_rgb())
+                        .bg(theme.bg_deep().to_gpui_rgb())
+                        .border_1()
+                        .border_color(theme.hairline_border())
                         .child(
                             div()
                                 .text_xs()
@@ -1258,5 +1194,25 @@ mod tests {
         assert_eq!(format_compact(1_250_000), "1.25M");
         assert_eq!(format_compact(42_800), "42.8K");
         assert_eq!(format_compact(950), "950");
+    }
+
+    #[test]
+    fn warframe_icon_key_helpers_cover_eras_cycles_and_polarities() {
+        assert_eq!(relic_era_icon_key("Lith"), "relic_lith");
+        assert_eq!(relic_era_icon_key("Meso"), "relic_meso");
+        assert_eq!(relic_era_icon_key("Neo"), "relic_neo");
+        assert_eq!(relic_era_icon_key("Axi"), "relic_axi");
+        assert_eq!(relic_era_icon_key("Requiem"), "relic_requiem");
+        assert_eq!(relic_era_icon_key("Omnia"), "relic_omnia");
+
+        assert_eq!(world_cycle_icon_key("Cetus"), "world_cetus");
+        assert_eq!(world_cycle_icon_key("Orb Vallis"), "world_vallis");
+        assert_eq!(world_cycle_icon_key("Cambion Drift"), "world_cambion");
+        assert_eq!(world_cycle_icon_key("Duviri"), "world_duviri");
+        assert_eq!(world_cycle_icon_key("Earth"), "world_earth");
+
+        assert_eq!(polarity_icon_key("AP_ATTACK"), Some("pol_madurai"));
+        assert_eq!(polarity_icon_key("vazarin"), Some("pol_vazarin"));
+        assert_eq!(polarity_icon_key("unknown"), None);
     }
 }

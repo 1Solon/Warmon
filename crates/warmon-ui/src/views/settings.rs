@@ -7,100 +7,48 @@ use gpui::{
 };
 use gpui_kit::assets::IconName;
 use warmon_app::{AlertsState, AppCommand, ConfigState, TelemetryState};
-use warmon_domain::ContentDensity;
+use warmon_domain::{ContentDensity, GameDataLocale, InventorySource};
 
-use crate::components::{section_panel, status_pill, ui_icon};
+use crate::components::{
+    ButtonVariant, action_button, filter_chip, section_panel, status_pill,
+    toggle_row as shared_toggle_row, ui_icon,
+};
 use crate::i18n::{I18n, MsgKey};
 use crate::router::{Route, SettingsCategory};
 use crate::shell::ShellRoot;
 use crate::theme::{WarMonTheme, meets_wcag_aa};
 
+fn format_game_locale(locale: GameDataLocale) -> String {
+    match locale {
+        GameDataLocale::Auto => "Auto".to_owned(),
+        other => other.de_code().to_ascii_uppercase(),
+    }
+}
+
+fn format_inventory_source(src: InventorySource) -> &'static str {
+    match src {
+        InventorySource::None => "Off",
+        InventorySource::LiveMemory => "Live Memory",
+        InventorySource::AlecaFrame => "AlecaFrame",
+        InventorySource::InventoryFile => "Inventory File",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn toggle_row(
     id: &'static str,
     title: &str,
     description: &str,
     enabled: bool,
+    show_bottom_border: bool,
     theme: &WarMonTheme,
     on_toggle: impl Fn(&mut ShellRoot, &mut Context<ShellRoot>) + 'static,
     cx: &mut Context<ShellRoot>,
 ) -> AnyElement {
-    div()
-        .id(id)
-        .cursor_pointer()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .px(px(14.0))
-        .py(px(11.0))
-        .border_b_1()
-        .border_color(theme.hairline_border())
-        .hover(|s| s.bg(theme.bg_hover().to_gpui_rgb()))
+    shared_toggle_row(id, title, description, enabled, show_bottom_border, theme)
         .on_click(cx.listener(move |this, _, _, cx| {
             on_toggle(this, cx);
         }))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .flex_1()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.palette.foreground.to_gpui_rgb())
-                        .child(title.to_owned()),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.palette.muted.to_gpui_rgb())
-                        .child(description.to_owned()),
-                ),
-        )
-        .child(
-            // Sleek pill switch indicator
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .w(px(38.0))
-                .h(px(20.0))
-                .px(px(2.0))
-                .rounded(px(999.0))
-                .bg(if enabled {
-                    theme.palette.primary.to_gpui_rgb()
-                } else {
-                    theme.palette.elevated.to_gpui_rgb()
-                })
-                .border_1()
-                .border_color(if enabled {
-                    theme.palette.primary.to_gpui_rgb()
-                } else {
-                    theme.palette.border.to_gpui_rgb()
-                })
-                .child(if enabled {
-                    div().w(px(14.0)).into_any_element()
-                } else {
-                    div()
-                        .size(px(14.0))
-                        .rounded(px(999.0))
-                        .bg(theme.palette.muted.to_gpui_rgb())
-                        .into_any_element()
-                })
-                .child(if enabled {
-                    div()
-                        .size(px(14.0))
-                        .rounded(px(999.0))
-                        .bg(theme.palette.background.to_gpui_rgb())
-                        .into_any_element()
-                } else {
-                    div().w(px(14.0)).into_any_element()
-                }),
-        )
         .into_any_element()
 }
 
@@ -120,7 +68,11 @@ pub fn render_settings_view(
                 IconName::Settings,
                 i18n.t(MsgKey::SettingsCatGeneral),
                 Some(status_pill(
-                    format!("Locale: {} / {:?}", cfg.config.ui_locale, cfg.config.game_data_locale),
+                    format!(
+                        "Locale: {} / {}",
+                        cfg.config.ui_locale,
+                        format_game_locale(cfg.config.game_data_locale)
+                    ),
                     theme.palette.accent,
                 )),
             )
@@ -129,6 +81,7 @@ pub fn render_settings_view(
                 "Close Window to System Tray",
                 "Keep WarMon running silently in the background when the main window is closed.",
                 cfg.config.close_to_tray,
+                true,
                 theme,
                 |this, cx| this.update_config_field(|c| c.close_to_tray = !c.close_to_tray, cx),
                 cx,
@@ -138,6 +91,7 @@ pub fn render_settings_view(
                 "Launch at Login",
                 "Automatically start WarMon when signing into your desktop session.",
                 cfg.config.launch_at_login,
+                true,
                 theme,
                 |this, cx| {
                     this.update_config_field(|c| c.launch_at_login = !c.launch_at_login, cx);
@@ -149,6 +103,7 @@ pub fn render_settings_view(
                 "Hide Claimable Foundry Items",
                 "Only show actively crafting blueprints in Foundry In-Progress list.",
                 cfg.config.hide_claimable,
+                true,
                 theme,
                 |this, cx| this.update_config_field(|c| c.hide_claimable = !c.hide_claimable, cx),
                 cx,
@@ -158,6 +113,7 @@ pub fn render_settings_view(
                 "Hide Founder Mastery Items",
                 "Exclude Excalibur Prime, Skana Prime, and Lato Prime from Mastery completion totals.",
                 cfg.config.hide_founder_mastery_items,
+                true,
                 theme,
                 |this, cx| {
                     this.update_config_field(
@@ -175,6 +131,7 @@ pub fn render_settings_view(
                     i18n.t(MsgKey::SettingsRestartRequired)
                 ),
                 cfg.config.block_dll_injection,
+                false,
                 theme,
                 |this, cx| {
                     this.update_config_field(
@@ -189,51 +146,30 @@ pub fn render_settings_view(
                 .flex()
                 .flex_row()
                 .flex_wrap()
-                .gap(px(10.0))
+                .gap(px(8.0))
                 .child(
-                    div()
-                        .id("set-refresh-catalog")
-                        .cursor_pointer()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .px(px(12.0))
-                        .py(px(7.0))
-                        .rounded(px(8.0))
-                        .bg(theme.palette.primary.with_alpha(0.18))
-                        .border_1()
-                        .border_color(theme.strong_border())
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.palette.primary.to_gpui_rgb())
-                        .on_click(cx.listener(|this, _, _, _| {
-                            this.dispatch(AppCommand::RefreshCatalog);
-                        }))
-                        .child(ui_icon(IconName::RefreshCw, 13.0, theme.palette.primary))
-                        .child("Sync Live Warframe Catalog Now"),
+                    action_button(
+                        "set-refresh-catalog",
+                        "Sync Live Warframe Catalog Now",
+                        Some(ui_icon(IconName::RefreshCw, 13.0, theme.palette.primary)),
+                        ButtonVariant::Primary,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, _| {
+                        this.dispatch(AppCommand::RefreshCatalog);
+                    })),
                 )
                 .child(
-                    div()
-                        .id("set-rerun-setup")
-                        .cursor_pointer()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .px(px(12.0))
-                        .py(px(7.0))
-                        .rounded(px(8.0))
-                        .bg(theme.bg_deep().to_gpui_rgb())
-                        .border_1()
-                        .border_color(theme.hairline_border())
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.navigate(Route::Setup, cx);
-                        }))
-                        .child(ui_icon(IconName::Compass, 13.0, theme.palette.accent))
-                        .child("Open First-Run Setup Wizard"),
+                    action_button(
+                        "set-rerun-setup",
+                        "Open First-Run Setup Wizard",
+                        Some(ui_icon(IconName::Compass, 13.0, theme.palette.foreground)),
+                        ButtonVariant::Secondary,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.navigate(Route::Setup, cx);
+                    })),
                 );
 
             div()
@@ -262,6 +198,7 @@ pub fn render_settings_view(
             "Master Notifications Enabled",
             "Enable native desktop toasts, audio chimes, and Discord webhooks.",
             cfg.config.notifications.master_enabled,
+            true,
             theme,
             |this, cx| {
                 this.update_config_field(
@@ -280,6 +217,7 @@ pub fn render_settings_view(
                 cfg.config.notifications.quiet_hours_end
             ),
             cfg.config.notifications.quiet_hours_enabled,
+            true,
             theme,
             |this, cx| {
                 this.update_config_field(
@@ -294,6 +232,7 @@ pub fn render_settings_view(
             "Respect OS Focus Assist / Do Not Disturb",
             "Suppress built-in and custom audio alerts while Windows Focus Assist is active.",
             cfg.config.notifications.respect_os_dnd_for_audio,
+            false,
             theme,
             |this, cx| {
                 this.update_config_field(
@@ -312,7 +251,7 @@ pub fn render_settings_view(
             IconName::Package,
             i18n.t(MsgKey::SettingsCatInventory),
             Some(status_pill(
-                format!("Source: {:?}", cfg.config.inventory_source),
+                format!("Source: {}", format_inventory_source(cfg.config.inventory_source)),
                 theme.palette.primary,
             )),
         )
@@ -321,6 +260,7 @@ pub fn render_settings_view(
             "Post-EOM Resident Heap Diffing",
             "Capture exact mission rewards from Warframe's resident heap after extraction with zero extra HTTP calls.",
             cfg.config.post_eom_heap_diff_enabled,
+            true,
             theme,
             |this, cx| {
                 this.update_config_field(
@@ -335,6 +275,7 @@ pub fn render_settings_view(
             "WFM Auto In-Game Presence (Opt-In)",
             "Automatically set your warframe.market status to In-Game when Warframe is running.",
             cfg.config.wfm_auto_ingame,
+            true,
             theme,
             |this, cx| {
                 this.update_config_field(|c| c.wfm_auto_ingame = !c.wfm_auto_ingame, cx);
@@ -346,6 +287,7 @@ pub fn render_settings_view(
             "WFM Trade Auto-Close (Opt-In)",
             "Automatically decrement or close matching WFM orders after a confirmed in-game trade.",
             cfg.config.wfm_auto_close_trades,
+            false,
             theme,
             |this, cx| {
                 this.update_config_field(
@@ -374,7 +316,7 @@ pub fn render_settings_view(
                     .flex_wrap()
                     .gap(px(8.0))
                     .border_b_1()
-                    .border_color(theme.palette.border.with_alpha(0.5))
+                    .border_color(theme.hairline_border())
                     .child(status_pill(
                         format!("Capture: {}", tel.overlay_health.capture_transport),
                         theme.palette.primary,
@@ -393,6 +335,7 @@ pub fn render_settings_view(
                 "Save OCR Debug ROI Crops (Auto-Purged)",
                 "Store up to 20 cropped OCR regions locally under debug/ocr/; disabling immediately purges them.",
                 cfg.config.ocr_debug_images_enabled,
+                !tel.overlay_health.warnings.is_empty(),
                 theme,
                 |this, cx| {
                     this.update_config_field(
@@ -440,14 +383,14 @@ pub fn render_settings_view(
                         .gap(px(8.0))
                         .w(px(210.0))
                         .p(px(12.0))
-                        .rounded(px(10.0))
                         .bg(p.palette.background.to_gpui_rgb())
-                        .border_2()
+                        .border_1()
                         .border_color(if active {
                             theme.palette.primary.to_gpui_rgb()
                         } else {
                             p.palette.border.to_gpui_rgb()
                         })
+                        .hover(|s| s.border_color(theme.strong_border()))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_theme_preset(preset_id, cx);
                         }))
@@ -478,29 +421,13 @@ pub fn render_settings_view(
                                 .child(
                                     div()
                                         .size(px(18.0))
-                                        .rounded(px(4.0))
                                         .bg(p.palette.surface.to_gpui_rgb())
                                         .border_1()
                                         .border_color(p.palette.border.to_gpui_rgb()),
                                 )
-                                .child(
-                                    div()
-                                        .size(px(18.0))
-                                        .rounded(px(4.0))
-                                        .bg(p.palette.primary.to_gpui_rgb()),
-                                )
-                                .child(
-                                    div()
-                                        .size(px(18.0))
-                                        .rounded(px(4.0))
-                                        .bg(p.palette.accent.to_gpui_rgb()),
-                                )
-                                .child(
-                                    div()
-                                        .size(px(18.0))
-                                        .rounded(px(4.0))
-                                        .bg(p.palette.success.to_gpui_rgb()),
-                                ),
+                                .child(div().size(px(18.0)).bg(p.palette.primary.to_gpui_rgb()))
+                                .child(div().size(px(18.0)).bg(p.palette.accent.to_gpui_rgb()))
+                                .child(div().size(px(18.0)).bg(p.palette.success.to_gpui_rgb())),
                         ),
                 );
             }
@@ -513,7 +440,7 @@ pub fn render_settings_view(
                 .px(px(14.0))
                 .py(px(10.0))
                 .border_t_1()
-                .border_color(theme.palette.border.with_alpha(0.5))
+                .border_color(theme.hairline_border())
                 .child(
                     div()
                         .text_xs()
@@ -526,33 +453,11 @@ pub fn render_settings_view(
             ] {
                 let active = cfg.config.density == d;
                 density_row = density_row.child(
-                    div()
-                        .id(format!("density-{lbl}"))
-                        .cursor_pointer()
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(6.0))
-                        .bg(if active {
-                            theme.palette.primary.with_alpha(0.18)
-                        } else {
-                            theme.bg_deep().to_hsla()
-                        })
-                        .border_1()
-                        .border_color(if active {
-                            theme.strong_border()
-                        } else {
-                            theme.hairline_border()
-                        })
-                        .text_xs()
-                        .text_color(if active {
-                            theme.palette.primary.to_gpui_rgb()
-                        } else {
-                            theme.palette.foreground.to_gpui_rgb()
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                    filter_chip(format!("density-{lbl}"), lbl, None, active, theme).on_click(
+                        cx.listener(move |this, _, _, cx| {
                             this.update_config_field(|c| c.density = d, cx);
-                        }))
-                        .child(lbl),
+                        }),
+                    ),
                 );
             }
 

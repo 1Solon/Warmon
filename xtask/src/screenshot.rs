@@ -17,6 +17,42 @@ pub struct ScreenshotOptions {
     pub route: Option<String>,
     pub launch: bool,
     pub wait_ms: u64,
+    pub crop: Option<String>,
+    pub zoom: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CropRect {
+    w: u32,
+    h: u32,
+    x: u32,
+    y: u32,
+}
+
+fn parse_crop_rect(raw: &str) -> Result<CropRect> {
+    let parts: Vec<&str> = raw.split('+').collect();
+    if parts.len() != 3 {
+        bail!("invalid --crop `{raw}`: expected WxH+X+Y (e.g. 320x64+0+0)");
+    }
+    let Some((w_str, h_str)) = parts[0].split_once(['x', 'X']) else {
+        bail!("invalid --crop `{raw}`: expected WxH+X+Y (e.g. 320x64+0+0)");
+    };
+    let w: u32 = w_str
+        .parse()
+        .with_context(|| format!("invalid crop width in `{raw}`"))?;
+    let h: u32 = h_str
+        .parse()
+        .with_context(|| format!("invalid crop height in `{raw}`"))?;
+    let x: u32 = parts[1]
+        .parse()
+        .with_context(|| format!("invalid crop x offset in `{raw}`"))?;
+    let y: u32 = parts[2]
+        .parse()
+        .with_context(|| format!("invalid crop y offset in `{raw}`"))?;
+    if w == 0 || h == 0 {
+        bail!("invalid --crop `{raw}`: width and height must be > 0");
+    }
+    Ok(CropRect { w, h, x, y })
 }
 
 #[cfg(target_os = "windows")]
@@ -99,8 +135,44 @@ try {
         Write-Error "PrintWindow failed."
         exit 6
     }
-    $bmp.Save($OutPath, [System.Drawing.Imaging.ImageFormat]::Png)
-    Write-Output "CAPTURED ${w}x${h} -> $OutPath (pid=$($proc.Id))"
+    $finalBmp = $bmp
+    $ownsFinal = $false
+    if ($env:WARMON_SCREENSHOT_CROP) {
+        $p = $env:WARMON_SCREENSHOT_CROP.Split(',')
+        $cx = [Math]::Min([int]$p[0], $w - 1)
+        $cy = [Math]::Min([int]$p[1], $h - 1)
+        $cw = [Math]::Min([int]$p[2], $w - $cx)
+        $ch = [Math]::Min([int]$p[3], $h - $cy)
+        $rectCrop = New-Object System.Drawing.Rectangle($cx, $cy, $cw, $ch)
+        $finalBmp = $bmp.Clone($rectCrop, $bmp.PixelFormat)
+        $ownsFinal = $true
+    }
+    $zoom = 1
+    if ($env:WARMON_SCREENSHOT_ZOOM) {
+        [int]::TryParse($env:WARMON_SCREENSHOT_ZOOM, [ref]$zoom) | Out-Null
+    }
+    if ($zoom -gt 1) {
+        $zw = $finalBmp.Width * $zoom
+        $zh = $finalBmp.Height * $zoom
+        $scaled = New-Object System.Drawing.Bitmap($zw, $zh)
+        $sg = [System.Drawing.Graphics]::FromImage($scaled)
+        try {
+            $sg.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::NearestNeighbor
+            $sg.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::Half
+            $sg.DrawImage($finalBmp, 0, 0, $zw, $zh)
+        } finally {
+            $sg.Dispose()
+        }
+        if ($ownsFinal) { $finalBmp.Dispose() }
+        $finalBmp = $scaled
+        $ownsFinal = $true
+    }
+    try {
+        $finalBmp.Save($OutPath, [System.Drawing.Imaging.ImageFormat]::Png)
+        Write-Output "CAPTURED $($finalBmp.Width)x$($finalBmp.Height) -> $OutPath (pid=$($proc.Id))"
+    } finally {
+        if ($ownsFinal) { $finalBmp.Dispose() }
+    }
 } finally {
     $gfx.Dispose()
     $bmp.Dispose()
@@ -121,11 +193,13 @@ impl Drop for LaunchGuard {
         if let Some(dir) = self.temp_data_dir.take() {
             #[cfg(target_os = "windows")]
             {
-                let icons_junction = dir.join("icons");
-                if icons_junction.exists() {
-                    let _ = Command::new("cmd")
-                        .args(["/C", "rmdir", &icons_junction.to_string_lossy()])
-                        .status();
+                for rel in [Path::new("cache").join("icons"), PathBuf::from("icons")] {
+                    let icons_junction = dir.join(rel);
+                    if icons_junction.exists() {
+                        let _ = Command::new("cmd")
+                            .args(["/C", "rmdir", &icons_junction.to_string_lossy()])
+                            .status();
+                    }
                 }
             }
             let _ = fs::remove_dir_all(&dir);
@@ -142,11 +216,13 @@ fn stage_isolated_data_dir(root: &Path) -> Result<PathBuf> {
     if dir.exists() {
         #[cfg(target_os = "windows")]
         {
-            let icons_junction = dir.join("icons");
-            if icons_junction.exists() {
-                let _ = Command::new("cmd")
-                    .args(["/C", "rmdir", &icons_junction.to_string_lossy()])
-                    .status();
+            for rel in [Path::new("cache").join("icons"), PathBuf::from("icons")] {
+                let icons_junction = dir.join(rel);
+                if icons_junction.exists() {
+                    let _ = Command::new("cmd")
+                        .args(["/C", "rmdir", &icons_junction.to_string_lossy()])
+                        .status();
+                }
             }
         }
         let _ = fs::remove_dir_all(&dir);
@@ -171,9 +247,11 @@ fn stage_isolated_data_dir(root: &Path) -> Result<PathBuf> {
                     let _ = fs::copy(&from, dir.join(name));
                 }
             }
-            let icons_src = src.join("icons");
+            let icons_src = src.join("cache").join("icons");
             if icons_src.is_dir() {
-                let icons_dst = dir.join("icons");
+                let cache_dst = dir.join("cache");
+                let _ = fs::create_dir_all(&cache_dst);
+                let icons_dst = cache_dst.join("icons");
                 let _ = Command::new("cmd")
                     .args([
                         "/C",
@@ -193,6 +271,10 @@ fn stage_isolated_data_dir(root: &Path) -> Result<PathBuf> {
 }
 
 pub fn run_screenshot(root: &Path, opts: &ScreenshotOptions) -> Result<()> {
+    let crop = opts.crop.as_deref().map(parse_crop_rect).transpose()?;
+    if opts.zoom == 0 || opts.zoom > 16 {
+        bail!("invalid --zoom {}: expected 1..=16", opts.zoom);
+    }
     let out_path = if opts.out.is_absolute() {
         opts.out.clone()
     } else {
@@ -244,13 +326,18 @@ pub fn run_screenshot(root: &Path, opts: &ScreenshotOptions) -> Result<()> {
         )
     };
 
-    let res = capture_window_png(&out_path, target_pid);
+    let res = capture_window_png(&out_path, target_pid, crop, opts.zoom);
     drop(guard);
     res
 }
 
 #[cfg(target_os = "windows")]
-fn capture_window_png(out_path: &Path, target_pid: Option<u32>) -> Result<()> {
+fn capture_window_png(
+    out_path: &Path,
+    target_pid: Option<u32>,
+    crop: Option<CropRect>,
+    zoom: u32,
+) -> Result<()> {
     let out_str = out_path.to_string_lossy().to_string();
     let shell = if Command::new("pwsh")
         .arg("-Version")
@@ -266,6 +353,15 @@ fn capture_window_png(out_path: &Path, target_pid: Option<u32>) -> Result<()> {
     cmd.env("WARMON_SCREENSHOT_OUT", &out_str);
     if let Some(pid) = target_pid {
         cmd.env("WARMON_SCREENSHOT_PID", pid.to_string());
+    }
+    if let Some(c) = crop {
+        cmd.env(
+            "WARMON_SCREENSHOT_CROP",
+            format!("{},{},{},{}", c.x, c.y, c.w, c.h),
+        );
+    }
+    if zoom > 1 {
+        cmd.env("WARMON_SCREENSHOT_ZOOM", zoom.to_string());
     }
     let output = cmd
         .args([
@@ -294,6 +390,41 @@ fn capture_window_png(out_path: &Path, target_pid: Option<u32>) -> Result<()> {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn capture_window_png(_out_path: &Path, _target_pid: Option<u32>) -> Result<()> {
+fn capture_window_png(
+    _out_path: &Path,
+    _target_pid: Option<u32>,
+    _crop: Option<CropRect>,
+    _zoom: u32,
+) -> Result<()> {
     bail!("`cargo xtask screenshot` is currently implemented for Windows hosts only")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_valid_and_rejects_invalid_crop_rects() {
+        assert_eq!(
+            parse_crop_rect("320x64+0+0").expect("valid crop"),
+            CropRect {
+                w: 320,
+                h: 64,
+                x: 0,
+                y: 0,
+            }
+        );
+        assert_eq!(
+            parse_crop_rect("200X40+12+8").expect("uppercase X"),
+            CropRect {
+                w: 200,
+                h: 40,
+                x: 12,
+                y: 8,
+            }
+        );
+        assert!(parse_crop_rect("0x64+0+0").is_err());
+        assert!(parse_crop_rect("320x64").is_err());
+        assert!(parse_crop_rect("bad").is_err());
+    }
 }

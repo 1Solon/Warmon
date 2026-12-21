@@ -16,22 +16,28 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{
-    Anchor, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ObjectFit, ParentElement, ScrollStrategy, StatefulInteractiveElement, Styled, StyledImage,
-    anchored, deferred, div, img, px, uniform_list,
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ObjectFit,
+    ParentElement, ScrollStrategy, StatefulInteractiveElement, Styled, StyledImage, div, img, px,
+    uniform_list,
 };
 use gpui_kit::assets::IconName;
 use warmon_app::{CatalogState, ConfigState, InventoryState};
-use warmon_domain::{CatalogItem, CatalogRecipe, FoundryStatus, evaluate_foundry_buildability};
+use warmon_domain::{
+    CatalogItem, CatalogRecipe, FoundryStatus, NavEntry, evaluate_foundry_buildability,
+};
 
 use crate::components::{
-    InspectorTarget, empty_state, format_compact, format_countdown, game_icon, item_artwork,
-    section_panel, status_pill, ui_icon, virtual_scroll_viewport,
+    ButtonVariant, InspectorTarget, anchored_popover, compact_action_button, dismiss_backdrop,
+    empty_state_panel, format_compact, format_countdown, game_icon, ghost_tab, header_stat,
+    header_stats_row, icon_button, item_artwork, popover_check_row, popover_header,
+    responsive_grid_columns, section_panel_with_icon, status_pill, subtle_tag, toolbar_button,
+    toolbar_row, ui_icon, view_header, virtual_scroll_viewport,
 };
 use crate::i18n::{I18n, MsgKey};
 use crate::image_cache::WarMonImageCache;
+use crate::nav::nav_icon;
 use crate::shell::ShellRoot;
-use crate::theme::{HexColor, WarMonTheme};
+use crate::theme::WarMonTheme;
 use crate::views::{AlecaFoundryEntry, FoundryCategory, FoundryComponentSlot, FoundryViewState};
 
 const FOUNDRY_CATEGORIES: [(FoundryCategory, &str, &str, IconName); 8] = [
@@ -401,96 +407,58 @@ pub fn render_foundry_view(
         + usize::from(view_state.favorites_only)
         + usize::from(view_state.hide_vaulted);
 
-    // 1. Compact AlecaFrame Foundry Header (Title + Crafting Pill)
+    // 1. Header Row: `Foundry` left, calm inline stats + `Crafting Now` toggle right.
     let crafting_only = view_state.crafting_only;
-    let header_row = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
+    let header_right = header_stats_row()
+        .child(header_stat(
+            None,
+            "Craftable",
+            view_state.cache.ready_bp_count.to_string(),
+            if view_state.cache.ready_bp_count > 0 {
+                theme.palette.primary
+            } else {
+                theme.palette.foreground
+            },
+            theme,
+        ))
+        .child(header_stat(
+            None,
+            "Claimable",
+            claimable_count.to_string(),
+            if claimable_count > 0 {
+                theme.palette.success
+            } else {
+                theme.palette.foreground
+            },
+            theme,
+        ))
         .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .text_xl()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme.palette.foreground.to_gpui_rgb())
-                        .child("Foundry"),
-                )
-                .child(if view_state.cache.ready_bp_count > 0 {
-                    status_pill(
-                        format!("{} Craftable", view_state.cache.ready_bp_count),
-                        theme.palette.success,
-                    )
-                } else {
-                    div().into_any_element()
-                }),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(if claimable_count > 0 {
-                    status_pill(
-                        format!("{claimable_count} Claimable"),
-                        theme.palette.success,
-                    )
-                } else {
-                    div().into_any_element()
-                })
-                .child(
-                    div()
-                        .id("af-foundry-crafting-pill")
-                        .cursor_pointer()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(7.0))
-                        .bg(if crafting_only {
-                            theme.palette.accent.with_alpha(0.22)
-                        } else {
-                            HexColor(0x001B_2130).to_hsla()
-                        })
-                        .border_1()
-                        .border_color(if crafting_only {
-                            theme.palette.accent.with_alpha(0.65)
-                        } else {
-                            HexColor(0x002D_364D).to_hsla()
-                        })
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if crafting_only {
-                            theme.palette.accent.to_gpui_rgb()
-                        } else {
-                            theme.palette.foreground.to_gpui_rgb()
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.view_states.foundry.crafting_only =
-                                !this.view_states.foundry.crafting_only;
-                            cx.notify();
-                        }))
-                        .child(game_icon(
-                            catalog,
-                            "foundry_crafted",
-                            IconName::Clock,
-                            14.0,
-                            theme.palette.accent,
-                        ))
-                        .child(format!("Crafting Now ({active_crafts})")),
-                ),
+            toolbar_button(
+                "af-foundry-crafting-pill",
+                format!("Crafting Now ({active_crafts})"),
+                Some(game_icon(
+                    catalog,
+                    "foundry_crafted",
+                    IconName::Clock,
+                    14.0,
+                    if crafting_only {
+                        theme.palette.primary
+                    } else {
+                        theme.palette.muted
+                    },
+                )),
+                None,
+                crafting_only,
+                theme,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.view_states.foundry.crafting_only = !this.view_states.foundry.crafting_only;
+                cx.notify();
+            })),
         );
+    let header_row = view_header("Foundry", Some(header_right.into_any_element()), theme);
 
-    // 2. Exact AlecaFrame 8-Category Pill Bar + Search + Filters Button
+    // 2. Primary Toolbar: 8 Category Ghost Tabs + Search + Filters Popover
     let mut cat_tabs = div()
         .flex()
         .flex_row()
@@ -500,251 +468,100 @@ pub fn render_foundry_view(
     for (cat, label, ui_key, fallback_icon) in FOUNDRY_CATEGORIES {
         let active = view_state.category == cat;
         cat_tabs = cat_tabs.child(
-            div()
-                .id(format!("af-foundry-cat-{label}"))
-                .cursor_pointer()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .px(px(10.0))
-                .py(px(6.0))
-                .rounded(px(7.0))
-                .bg(if active {
-                    HexColor(0x0034_3B5C).to_hsla()
-                } else {
-                    HexColor(0x0000_0000).with_alpha(0.0)
-                })
-                .border_1()
-                .border_color(if active {
-                    HexColor(0x0056_6299).to_hsla()
-                } else {
-                    HexColor(0x0000_0000).with_alpha(0.0)
-                })
-                .hover(|s| {
+            ghost_tab(
+                format!("af-foundry-cat-{label}"),
+                label,
+                Some(game_icon(
+                    catalog,
+                    ui_key,
+                    fallback_icon,
+                    16.0,
                     if active {
-                        s
+                        theme.palette.primary
                     } else {
-                        s.bg(HexColor(0x001D_2436).to_gpui_rgb())
-                    }
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.view_states.foundry.category = cat;
-                    this.view_states
-                        .foundry
-                        .scroll_handle
-                        .scroll_to_item(0, ScrollStrategy::Top);
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .opacity(if active { 1.0 } else { 0.72 })
-                        .child(game_icon(
-                            catalog,
-                            ui_key,
-                            fallback_icon,
-                            15.0,
-                            if active {
-                                HexColor(0x00C4_CCF8)
-                            } else {
-                                theme.palette.muted
-                            },
-                        )),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(if active {
-                            FontWeight::BOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if active {
-                            HexColor(0x00FF_FFFF).to_gpui_rgb()
-                        } else {
-                            theme.palette.foreground.to_gpui_rgb()
-                        })
-                        .child(label),
-                ),
+                        theme.palette.muted
+                    },
+                )),
+                active,
+                theme,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.view_states.foundry.category = cat;
+                this.view_states
+                    .foundry
+                    .scroll_handle
+                    .scroll_to_item(0, ScrollStrategy::Top);
+                cx.notify();
+            })),
         );
     }
 
     let filters_open = view_state.filters_open;
-    let filters_btn = div()
-        .id("af-foundry-filters-btn")
-        .cursor_pointer()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .px(px(12.0))
-        .py(px(6.0))
-        .rounded(px(7.0))
-        .bg(if filters_open || active_filter_count > 0 {
-            HexColor(0x0034_3B5C).to_hsla()
+    let filters_btn = toolbar_button(
+        "af-foundry-filters-btn",
+        if active_filter_count > 0 {
+            format!("Filters ({active_filter_count})")
         } else {
-            HexColor(0x0018_1E2C).to_hsla()
-        })
-        .border_1()
-        .border_color(if filters_open || active_filter_count > 0 {
-            HexColor(0x0056_6299).to_hsla()
-        } else {
-            HexColor(0x002B_3448).to_hsla()
-        })
-        .hover(|s| s.bg(HexColor(0x0025_2D42).to_gpui_rgb()))
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.view_states.foundry.filters_open = !this.view_states.foundry.filters_open;
-            cx.notify();
-        }))
-        .child(ui_icon(IconName::Layers, 13.0, theme.palette.foreground))
-        .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.palette.foreground.to_gpui_rgb())
-                .child(if active_filter_count > 0 {
-                    format!("Filters ({active_filter_count})")
-                } else {
-                    "Filters".to_owned()
-                }),
-        );
-
-    let filter_row = |id: &'static str, label: &'static str, active: bool| {
-        div()
-            .id(id)
-            .cursor_pointer()
-            .w_full()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(10.0))
-            .px(px(10.0))
-            .py(px(7.0))
-            .bg(if active {
-                HexColor(0x0034_3B5C).to_hsla()
-            } else {
-                theme.palette.surface.to_hsla()
-            })
-            .hover(|s| s.bg(theme.bg_hover().to_gpui_rgb()))
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(if active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(if active {
-                        HexColor(0x00FF_FFFF).to_gpui_rgb()
-                    } else {
-                        theme.palette.muted.to_gpui_rgb()
-                    })
-                    .child(label),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(16.0))
-                    .bg(if active {
-                        theme.palette.primary.with_alpha(0.22)
-                    } else {
-                        theme.bg_deep().to_hsla()
-                    })
-                    .border_1()
-                    .border_color(if active {
-                        theme.palette.primary.to_hsla()
-                    } else {
-                        theme.palette.border.to_hsla()
-                    })
-                    .children(
-                        active.then(|| ui_icon(IconName::Check, 11.0, theme.palette.primary)),
-                    ),
-            )
-    };
+            "Filters".to_owned()
+        },
+        Some(ui_icon(IconName::Funnel, 13.0, theme.palette.foreground)),
+        None,
+        filters_open || active_filter_count > 0,
+        theme,
+    )
+    .on_click(cx.listener(|this, _, _, cx| {
+        this.view_states.foundry.filters_open = !this.view_states.foundry.filters_open;
+        cx.notify();
+    }));
 
     let mut filters_anchor = div().relative().child(filters_btn);
     if filters_open {
-        let mut header = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .px(px(10.0))
-            .py(px(8.0))
-            .bg(theme.bg_deep().to_gpui_rgb())
-            .border_b_1()
-            .border_color(theme.palette.border.to_gpui_rgb())
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(theme.palette.foreground.to_gpui_rgb())
-                    .child("Foundry Filters"),
-            );
-        if active_filter_count > 0 {
-            header = header.child(
-                div()
-                    .id("af-f-clear")
-                    .cursor_pointer()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.0))
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .border_1()
-                    .border_color(theme.palette.danger.with_alpha(0.45))
-                    .text_xs()
-                    .text_color(theme.palette.danger.to_gpui_rgb())
-                    .hover(|s| s.bg(theme.palette.danger.with_alpha(0.12)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.view_states.foundry.ready_only = false;
-                        this.view_states.foundry.hide_mastered = false;
-                        this.view_states.foundry.owned_only = false;
-                        this.view_states.foundry.hide_owned = false;
-                        this.view_states.foundry.favorites_only = false;
-                        this.view_states.foundry.hide_vaulted = false;
-                        cx.notify();
-                    }))
-                    .child(ui_icon(IconName::X, 11.0, theme.palette.danger))
-                    .child("Reset"),
-            );
-        }
+        let reset_slot = (active_filter_count > 0).then(|| {
+            compact_action_button(
+                "af-f-clear",
+                "Reset",
+                Some(ui_icon(IconName::X, 11.0, theme.palette.danger)),
+                ButtonVariant::Danger,
+                theme,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.view_states.foundry.ready_only = false;
+                this.view_states.foundry.hide_mastered = false;
+                this.view_states.foundry.owned_only = false;
+                this.view_states.foundry.hide_owned = false;
+                this.view_states.foundry.favorites_only = false;
+                this.view_states.foundry.hide_vaulted = false;
+                cx.notify();
+            }))
+            .into_any_element()
+        });
 
-        let popover = div()
-            .id("af-foundry-filters-popover")
-            .w(px(240.0))
-            .flex()
-            .flex_col()
-            .bg(theme.palette.surface.to_gpui_rgb())
-            .border_1()
-            .border_color(theme.strong_border())
-            .shadow_lg()
-            .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(header)
+        let popover_body = div()
+            .child(popover_header("Foundry Filters", reset_slot, theme))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .py(px(4.0))
                     .child(
-                        filter_row("af-f-ready", "Ready to Build", view_state.ready_only).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.view_states.foundry.ready_only =
-                                    !this.view_states.foundry.ready_only;
-                                cx.notify();
-                            }),
-                        ),
+                        popover_check_row(
+                            "af-f-ready",
+                            "Ready to Build",
+                            view_state.ready_only,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.view_states.foundry.ready_only =
+                                !this.view_states.foundry.ready_only;
+                            cx.notify();
+                        })),
                     )
                     .child(
-                        filter_row(
+                        popover_check_row(
                             "af-f-hide-mastered",
                             "Hide Mastered",
                             view_state.hide_mastered,
+                            theme,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.view_states.foundry.hide_mastered =
@@ -753,83 +570,95 @@ pub fn render_foundry_view(
                         })),
                     )
                     .child(
-                        filter_row("af-f-owned", "Owned Only", view_state.owned_only).on_click(
-                            cx.listener(|this, _, _, cx| {
+                        popover_check_row("af-f-owned", "Owned Only", view_state.owned_only, theme)
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 this.view_states.foundry.owned_only =
                                     !this.view_states.foundry.owned_only;
                                 if this.view_states.foundry.owned_only {
                                     this.view_states.foundry.hide_owned = false;
                                 }
                                 cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(
-                        filter_row("af-f-hide-owned", "Hide Owned", view_state.hide_owned)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.view_states.foundry.hide_owned =
-                                    !this.view_states.foundry.hide_owned;
-                                if this.view_states.foundry.hide_owned {
-                                    this.view_states.foundry.owned_only = false;
-                                }
-                                cx.notify();
                             })),
                     )
                     .child(
-                        filter_row("af-f-favs", "Favorites Only", view_state.favorites_only)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.view_states.foundry.favorites_only =
-                                    !this.view_states.foundry.favorites_only;
-                                cx.notify();
-                            })),
+                        popover_check_row(
+                            "af-f-hide-owned",
+                            "Hide Owned",
+                            view_state.hide_owned,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.view_states.foundry.hide_owned =
+                                !this.view_states.foundry.hide_owned;
+                            if this.view_states.foundry.hide_owned {
+                                this.view_states.foundry.owned_only = false;
+                            }
+                            cx.notify();
+                        })),
                     )
                     .child(
-                        filter_row("af-f-vaulted", "Hide Vaulted", view_state.hide_vaulted)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.view_states.foundry.hide_vaulted =
-                                    !this.view_states.foundry.hide_vaulted;
-                                cx.notify();
-                            })),
+                        popover_check_row(
+                            "af-f-favs",
+                            "Favorites Only",
+                            view_state.favorites_only,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.view_states.foundry.favorites_only =
+                                !this.view_states.foundry.favorites_only;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        popover_check_row(
+                            "af-f-vaulted",
+                            "Hide Vaulted",
+                            view_state.hide_vaulted,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.view_states.foundry.hide_vaulted =
+                                !this.view_states.foundry.hide_vaulted;
+                            cx.notify();
+                        })),
                     ),
             );
 
-        filters_anchor = filters_anchor.child(
-            div().absolute().top_full().right_0().mt(px(4.0)).child(
-                deferred(
-                    anchored()
-                        .anchor(Anchor::TopRight)
-                        .snap_to_window_with_margin(px(12.0))
-                        .child(popover),
-                )
-                .priority(20),
-            ),
-        );
+        filters_anchor = filters_anchor.child(anchored_popover(
+            "af-foundry-filters-popover",
+            240.0,
+            popover_body,
+            theme,
+        ));
     }
 
-    let toolbar = div()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap(px(10.0))
-        .pb(px(8.0))
-        .border_b_1()
-        .border_color(HexColor(0x0025_2E42).to_gpui_rgb())
-        .child(cat_tabs)
-        .child(
+    let toolbar = toolbar_row(
+        cat_tabs.into_any_element(),
+        Some(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
-                .child(div().w(px(210.0)).child(search_slot))
-                .child(filters_anchor),
-        );
+                .justify_end()
+                .gap(px(6.0))
+                .flex_1()
+                .min_w(px(240.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(140.0))
+                        .max_w(px(260.0))
+                        .child(search_slot),
+                )
+                .child(filters_anchor)
+                .into_any_element(),
+        ),
+        theme,
+    );
 
     let mut missing_icons = Vec::new();
 
-    // Optional live Crafting Now panel when toggled via `Crafting Now (17)` pill
+    // Optional live Crafting Now panel when toggled via `Crafting Now` button
     let crafting_drawer: Option<AnyElement> = if crafting_only && !inv.pending_recipes.is_empty() {
         let hide_claimable = cfg.config.hide_claimable;
         let mut grid = div().flex().flex_row().flex_wrap().gap(px(8.0)).p(px(12.0));
@@ -867,14 +696,14 @@ pub fn render_foundry_view(
                     .gap(px(10.0))
                     .w(px(262.0))
                     .p(px(9.0))
-                    .rounded(px(8.0))
-                    .bg(HexColor(0x0014_1926).to_gpui_rgb())
+                    .bg(theme.bg_deep().to_gpui_rgb())
                     .border_1()
                     .border_color(if ready {
                         theme.palette.success.with_alpha(0.50)
                     } else {
-                        HexColor(0x002B_364E).to_hsla()
+                        theme.hairline_border()
                     })
+                    .hover(|s| s.border_color(theme.strong_border()))
                     .overflow_hidden()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_inspector(
@@ -919,9 +748,9 @@ pub fn render_foundry_view(
             );
         }
         Some(
-            section_panel(
+            section_panel_with_icon(
                 theme,
-                IconName::Clock,
+                nav_icon(catalog, NavEntry::Foundry, 16.0, theme.palette.primary),
                 format!("Active Foundry Builds ({})", inv.pending_recipes.len()),
                 None,
             )
@@ -987,17 +816,14 @@ pub fn render_foundry_view(
 
     // 4. Virtualized Foundry Card Grid (loads/unloads rows strictly on scroll!)
     let body_el: AnyElement = if filtered_indices.is_empty() {
-        section_panel(theme, IconName::Hammer, "Foundry (0 matching)", None)
-            .child(empty_state(
-                IconName::Hammer,
-                "No Matching Equipment",
-                "Switch category tabs or adjust your search/filter toggles.",
-                theme,
-            ))
-            .into_any_element()
+        empty_state_panel(
+            IconName::Hammer,
+            "No Matching Equipment",
+            "Switch category tabs or adjust your search/filter toggles.",
+            theme,
+        )
     } else {
-        let cols = ((content_width_px / 292.0).floor() as u16)
-            .clamp(1, 5)
+        let cols = responsive_grid_columns(content_width_px, 292.0, 5)
             .min(filtered_indices.len().max(1) as u16);
         let cols_usize = usize::from(cols.max(1));
         let row_count = filtered_indices.len().div_ceil(cols_usize);
@@ -1020,9 +846,10 @@ pub fn render_foundry_view(
                     if start >= end {
                         continue;
                     }
-                    let mut grid_row = div().w_full().grid().grid_cols(cols).gap(px(12.0));
-                    for (col_offset, &entry_idx) in filtered_indices[start..end].iter().enumerate()
-                    {
+                    let slice = &filtered_indices[start..end];
+                    let row_cols = slice.len() as u16;
+                    let mut grid_row = div().w_full().grid().grid_cols(row_cols).gap(px(10.0));
+                    for (col_offset, &entry_idx) in slice.iter().enumerate() {
                         let Some(entry) = this.view_states.foundry.cache.entries.get(entry_idx)
                         else {
                             continue;
@@ -1047,7 +874,7 @@ pub fn render_foundry_view(
                     rendered_rows.push(
                         div()
                             .w_full()
-                            .pb(px(12.0))
+                            .pb(px(10.0))
                             .child(grid_row)
                             .into_any_element(),
                     );
@@ -1059,7 +886,7 @@ pub fn render_foundry_view(
                 rendered_rows
             }),
         );
-        virtual_scroll_viewport(list, &scroll_handle, &sb_theme, false).into_any_element()
+        virtual_scroll_viewport(list, &scroll_handle, &sb_theme, true).into_any_element()
     };
 
     let mut root = div()
@@ -1086,19 +913,14 @@ pub fn render_foundry_view(
 
     if filters_open {
         root = root.child(
-            div()
-                .id("af-foundry-overlay-backdrop")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.view_states.foundry.filters_open = false;
-                        cx.notify();
-                    }),
-                ),
+            dismiss_backdrop("af-foundry-overlay-backdrop").on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.view_states.foundry.filters_open = false;
+                    cx.notify();
+                }),
+            ),
         );
     }
 
@@ -1124,28 +946,22 @@ fn render_foundry_card(
     let inspect_path = entry.internal_path.clone();
     let inspect_item = catalog.lookup_item(path_str).cloned();
 
-    // Exact AlecaFrame card colors: Mastered = warm olive-bronze + gold border;
-    // Unmastered = deep navy-slate + cool slate border!
-    let card_bg = if entry.mastered {
-        HexColor(0x0026_241E)
-    } else {
-        HexColor(0x001B_2130)
-    };
+    // Theme-aware Orokin card tokens: mastered gets gold-accented border, unmastered uses quiet hairline.
     let card_border = if entry.mastered {
-        HexColor(0x008A_753E)
+        theme.palette.primary.with_alpha(0.42)
     } else {
-        HexColor(0x002D_364D)
+        theme.hairline_border()
     };
     let card_hover_border = if entry.mastered {
-        HexColor(0x00B8_9B52)
+        theme.palette.primary.to_hsla()
     } else {
-        HexColor(0x004B_5B80)
+        theme.strong_border()
     };
 
-    // Left portrait (clean transparent PNG, no cramped box) + Forma badge overlay
+    // Left recessed portrait bay + Forma badge overlay
     let portrait_img: AnyElement = if let Some(local_path) = catalog.local_icon_for(path_str) {
         img(local_path.clone())
-            .size(px(88.0))
+            .size(px(82.0))
             .object_fit(ObjectFit::Contain)
             .into_any_element()
     } else {
@@ -1153,11 +969,10 @@ fn render_foundry_card(
             .flex()
             .items_center()
             .justify_center()
-            .size(px(58.0))
-            .rounded(px(10.0))
-            .bg(HexColor(0x0010_1522).to_gpui_rgb())
+            .size(px(54.0))
+            .bg(theme.palette.primary.with_alpha(0.12))
             .border_1()
-            .border_color(card_border.with_alpha(0.5))
+            .border_color(theme.palette.primary.with_alpha(0.28))
             .text_sm()
             .font_weight(FontWeight::BOLD)
             .text_color(theme.palette.primary.to_gpui_rgb())
@@ -1171,24 +986,28 @@ fn render_foundry_card(
         .items_center()
         .justify_center()
         .flex_shrink_0()
-        .w(px(94.0))
-        .h(px(94.0))
+        .w(px(90.0))
+        .h(px(90.0))
+        .bg(theme.bg_deep().to_gpui_rgb())
+        .border_1()
+        .border_color(theme.hairline_border())
+        .overflow_hidden()
         .child(portrait_img)
         .child(if entry.forma_count > 0 {
             div()
                 .absolute()
-                .bottom(px(2.0))
-                .left(px(2.0))
+                .bottom(px(0.0))
+                .left(px(0.0))
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(3.0))
                 .px(px(5.0))
-                .py(px(2.0))
-                .rounded(px(5.0))
-                .bg(HexColor(0x000A_0D14).with_alpha(0.88))
-                .border_1()
-                .border_color(theme.palette.primary.with_alpha(0.45))
+                .py(px(1.0))
+                .bg(theme.palette.background.with_alpha(0.90))
+                .border_t_1()
+                .border_r_1()
+                .border_color(theme.palette.primary.with_alpha(0.40))
                 .child(game_icon(
                     catalog,
                     "forma",
@@ -1208,7 +1027,7 @@ fn render_foundry_card(
             div().into_any_element()
         });
 
-    // Right Component Blueprint Slots Grid (2 rows of 3 rounded-8 tiles — signature AlecaFrame!)
+    // Right Component Blueprint Slots Grid (2 rows of 3 sharp square tiles)
     let mut row_top = div()
         .flex()
         .flex_row()
@@ -1232,13 +1051,13 @@ fn render_foundry_card(
 
         let (tile_bg, tile_border) = if is_crafting {
             (
-                theme.palette.accent.with_alpha(0.20),
-                theme.palette.accent.with_alpha(0.75),
+                theme.palette.accent.with_alpha(0.18),
+                theme.palette.accent.with_alpha(0.65),
             )
         } else if is_owned {
             (
-                HexColor(0x0022_C55E).with_alpha(0.18),
-                HexColor(0x0034_D399).with_alpha(0.48),
+                theme.palette.success.with_alpha(0.16),
+                theme.palette.success.with_alpha(0.48),
             )
         } else if has_bp {
             (
@@ -1246,10 +1065,7 @@ fn render_foundry_card(
                 theme.palette.primary.with_alpha(0.55),
             )
         } else {
-            (
-                HexColor(0x000D_121E).with_alpha(0.65),
-                HexColor(0x00FF_FFFF).with_alpha(0.08),
-            )
+            (theme.bg_deep().to_hsla(), theme.hairline_border())
         };
 
         let icon_opacity = if is_owned || is_crafting || has_bp {
@@ -1259,27 +1075,25 @@ fn render_foundry_card(
         };
 
         let slot_art: AnyElement = if slot.is_main_bp {
-            // Official Warframe Blueprint schematic icon (`Blueprint.png`)!
             if let Some(bp_path) = catalog.ui_icon_for("foundry_blueprint") {
                 div()
                     .flex()
                     .items_center()
                     .justify_center()
                     .size(px(30.0))
-                    .rounded(px(999.0))
                     .overflow_hidden()
                     .border_1()
                     .border_color(if is_owned {
-                        HexColor(0x004A_D4A8).with_alpha(0.60)
+                        theme.palette.success.with_alpha(0.55)
                     } else if is_crafting {
-                        theme.palette.accent.with_alpha(0.70)
+                        theme.palette.accent.with_alpha(0.65)
                     } else {
-                        HexColor(0x003A_5668).with_alpha(0.45)
+                        theme.hairline_border()
                     })
                     .opacity(if is_owned || is_crafting { 1.0 } else { 0.48 })
                     .child(
                         img(bp_path.clone())
-                            .size(px(32.0))
+                            .size(px(30.0))
                             .object_fit(ObjectFit::Cover),
                     )
                     .into_any_element()
@@ -1308,55 +1122,50 @@ fn render_foundry_card(
                 .into_any_element()
         };
 
-        // Official Warframe Void Relic badge at bottom-left when player owns a Relic
-        // that drops this missing Prime part!
         let relic_pip: AnyElement = if slot.has_owned_relic && !is_owned {
             div()
                 .absolute()
-                .bottom(px(1.0))
-                .left(px(1.0))
+                .bottom(px(0.0))
+                .left(px(0.0))
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(16.0))
-                .rounded(px(999.0))
-                .bg(HexColor(0x001E_190D).to_gpui_rgb())
-                .border_1()
-                .border_color(HexColor(0x00F5_C542).to_gpui_rgb())
+                .size(px(15.0))
+                .bg(theme.bg_deep().to_gpui_rgb())
+                .border_t_1()
+                .border_r_1()
+                .border_color(theme.palette.primary.to_gpui_rgb())
                 .child(game_icon(
                     catalog,
                     "foundry_relic_gold",
                     IconName::Flame,
-                    11.0,
-                    HexColor(0x00F5_C542),
+                    10.0,
+                    theme.palette.primary,
                 ))
                 .into_any_element()
         } else {
             div().into_any_element()
         };
 
-        // Quantity or crafting badge in bottom-right corner
         let corner_qty: AnyElement = if is_owned {
             div()
                 .absolute()
-                .bottom(px(1.0))
-                .right(px(2.0))
+                .bottom(px(0.0))
+                .right(px(0.0))
                 .px(px(3.0))
-                .rounded(px(3.0))
-                .bg(HexColor(0x0007_0A12).with_alpha(0.90))
+                .bg(theme.palette.background.with_alpha(0.90))
                 .text_xs()
                 .font_weight(FontWeight::BOLD)
-                .text_color(HexColor(0x00FF_FFFF).to_gpui_rgb())
+                .text_color(theme.palette.foreground.to_gpui_rgb())
                 .child(format_compact(slot.owned))
                 .into_any_element()
         } else if has_bp {
             div()
                 .absolute()
-                .bottom(px(1.0))
-                .right(px(2.0))
+                .bottom(px(0.0))
+                .right(px(0.0))
                 .px(px(3.0))
-                .rounded(px(3.0))
-                .bg(HexColor(0x0007_0A12).with_alpha(0.90))
+                .bg(theme.palette.background.with_alpha(0.90))
                 .text_xs()
                 .font_weight(FontWeight::BOLD)
                 .text_color(theme.palette.primary.to_gpui_rgb())
@@ -1366,14 +1175,12 @@ fn render_foundry_card(
             div().into_any_element()
         };
 
-        // Top-left status pip (gold pip for BP owned / cyan clock for crafting)
         let top_pip: AnyElement = if is_crafting {
             div()
                 .absolute()
                 .top(px(2.0))
                 .left(px(2.0))
-                .size(px(7.0))
-                .rounded(px(999.0))
+                .size(px(6.0))
                 .bg(theme.palette.accent.to_gpui_rgb())
                 .into_any_element()
         } else if has_bp && !is_owned {
@@ -1381,8 +1188,7 @@ fn render_foundry_card(
                 .absolute()
                 .top(px(2.0))
                 .left(px(2.0))
-                .size(px(7.0))
-                .rounded(px(999.0))
+                .size(px(6.0))
                 .bg(theme.palette.primary.to_gpui_rgb())
                 .into_any_element()
         } else {
@@ -1395,7 +1201,6 @@ fn render_foundry_card(
             .items_center()
             .justify_center()
             .size(px(42.0))
-            .rounded(px(8.0))
             .bg(tile_bg)
             .border_1()
             .border_color(tile_border)
@@ -1419,16 +1224,7 @@ fn render_foundry_card(
             .items_center()
             .justify_end()
             .pr(px(4.0))
-            .child(
-                div()
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .rounded(px(6.0))
-                    .bg(HexColor(0x000D_121E).with_alpha(0.55))
-                    .text_xs()
-                    .text_color(theme.palette.muted.to_gpui_rgb())
-                    .child("Direct / Quest"),
-            )
+            .child(subtle_tag("Direct / Quest", theme.palette.muted, None))
             .into_any_element()
     } else {
         div()
@@ -1497,12 +1293,18 @@ fn render_foundry_card(
             .flex_row()
             .items_center()
             .gap(px(4.0))
-            .child(ui_icon(IconName::CircleCheck, 13.0, theme.palette.success))
+            .child(game_icon(
+                catalog,
+                "foundry_crafted",
+                IconName::CircleCheck,
+                13.0,
+                theme.palette.success,
+            ))
             .child(
                 div()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(HexColor(0x00E8_ECEF).to_gpui_rgb())
+                    .text_color(theme.palette.foreground.to_gpui_rgb())
                     .child("Owned"),
             )
             .into_any_element()
@@ -1515,7 +1317,13 @@ fn render_foundry_card(
             .flex_row()
             .items_center()
             .gap(px(4.0))
-            .child(ui_icon(IconName::Sparkles, 13.0, theme.palette.success))
+            .child(game_icon(
+                catalog,
+                "foundry_blueprint",
+                IconName::Sparkles,
+                14.0,
+                theme.palette.success,
+            ))
             .child(
                 div()
                     .text_xs()
@@ -1529,69 +1337,70 @@ fn render_foundry_card(
     };
 
     let footer = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .px(px(12.0))
+        .py(px(7.0))
+        .bg(theme.bg_deep().with_alpha(0.55))
+        .border_t_1()
+        .border_color(theme.hairline_border())
+        .child(
+            div()
+                .w(px(28.0))
+                .flex()
+                .items_center()
+                .child(if entry.mastered {
+                    game_icon(
+                        catalog,
+                        "foundry_mastered",
+                        IconName::Award,
+                        18.0,
+                        theme.palette.primary,
+                    )
+                } else {
+                    div().into_any_element()
+                }),
+        )
+        .child(
+            div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .justify_between()
-                .px(px(12.0))
-                .py(px(7.0))
-                .bg(HexColor(0x000A_0D14).with_alpha(0.36))
-                .border_t_1()
-                .border_color(HexColor(0x00FF_FFFF).with_alpha(0.06))
-                // Left slot: Official Warframe Mastered Laurel Wreath (`IconMastered(xWhite).png` tinted gold)!
-                .child(div().w(px(28.0)).flex().items_center().child(
-                    if entry.mastered {
-                        game_icon(
-                            catalog,
-                            "foundry_mastered",
-                            IconName::Award,
-                            18.0,
-                            HexColor(0x00E5_C76B),
-                        )
-                    } else {
-                        div().into_any_element()
-                    },
-                ))
-                // Center slot: Official Warframe Prime Vault (`IconVault(xWhite).png`) & Helminth (`IconHelminth(xWhite).png`)!
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(if entry.vaulted {
-                            game_icon(
-                                catalog,
-                                "foundry_vault",
-                                IconName::Package,
-                                16.0,
-                                HexColor(0x00D8_DFEC),
-                            )
-                        } else if entry.resurgence {
-                            game_icon(
-                                catalog,
-                                "foundry_resurgence",
-                                IconName::Package,
-                                16.0,
-                                HexColor(0x00E5_C76B),
-                            )
-                        } else {
-                            div().into_any_element()
-                        })
-                        .child(if entry.helminth_subsumed {
-                            game_icon(
-                                catalog,
-                                "foundry_helminth",
-                                IconName::Flame,
-                                16.0,
-                                HexColor(0x00E1_5A64),
-                            )
-                        } else {
-                            div().into_any_element()
-                        }),
-                )
-                // Right slot: Owned / Ready / Live Timer
-                .child(right_footer);
+                .gap(px(8.0))
+                .child(if entry.vaulted {
+                    game_icon(
+                        catalog,
+                        "foundry_vault",
+                        IconName::Package,
+                        16.0,
+                        theme.semantic.badge_vaulted,
+                    )
+                } else if entry.resurgence {
+                    game_icon(
+                        catalog,
+                        "foundry_resurgence",
+                        IconName::Package,
+                        16.0,
+                        theme.palette.primary,
+                    )
+                } else {
+                    div().into_any_element()
+                })
+                .child(if entry.helminth_subsumed {
+                    game_icon(
+                        catalog,
+                        "foundry_helminth",
+                        IconName::Flame,
+                        16.0,
+                        theme.palette.danger,
+                    )
+                } else {
+                    div().into_any_element()
+                }),
+        )
+        .child(right_footer);
 
     div()
         .id(format!("af-card-{idx}"))
@@ -1602,106 +1411,98 @@ fn render_foundry_card(
         .w_full()
         .h(px(178.0))
         .min_w_0()
-        .rounded(px(10.0))
-                    .bg(card_bg.to_gpui_rgb())
-                    .border_1()
-                    .border_color(card_border.to_gpui_rgb())
-                    .hover(move |s| s.border_color(card_hover_border.to_gpui_rgb()))
-                    .overflow_hidden()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_inspector(
-                            InspectorTarget::ItemDetail {
-                                internal_path: inspect_path.clone(),
-                                item: inspect_item.clone(),
-                            },
-                            cx,
-                        );
-                    }))
-                    // Card Header: Favorite Star + Item Name + Relic/Drops icon
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .px(px(11.0))
-                            .pt(px(9.0))
-                            .pb(px(3.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .min_w_0()
-                                    .flex_1()
-                                    .child(
-                                        div()
-                                            .id(format!("af-fav-{idx}"))
-                                            .cursor_pointer()
-                                            .flex_shrink_0()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                if !this.view_states.foundry.favorites.remove(&fav_key)
-                                                {
-                                                    this.view_states
-                                                        .foundry
-                                                        .favorites
-                                                        .insert(fav_key.clone());
-                                                }
-                                                cx.notify();
-                                            }))
-                                            .child(ui_icon(
-                                                if is_fav {
-                                                    IconName::StarFill
-                                                } else {
-                                                    IconName::Star
-                                                },
-                                                13.0,
-                                                if is_fav {
-                                                    theme.palette.primary
-                                                } else {
-                                                    theme.palette.muted
-                                                },
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .text_sm()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(HexColor(0x00F2_F4F8).to_gpui_rgb())
-                                            .child(entry.name.clone()),
-                                    ),
+        .bg(theme.palette.surface.to_gpui_rgb())
+        .border_1()
+        .border_color(card_border)
+        .hover(move |s| {
+            s.bg(theme.palette.elevated.to_gpui_rgb())
+                .border_color(card_hover_border)
+        })
+        .overflow_hidden()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.open_inspector(
+                InspectorTarget::ItemDetail {
+                    internal_path: inspect_path.clone(),
+                    item: inspect_item.clone(),
+                },
+                cx,
+            );
+        }))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .px(px(10.0))
+                .pt(px(8.0))
+                .pb(px(3.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            icon_button(
+                                format!("af-fav-{idx}"),
+                                if is_fav {
+                                    IconName::StarFill
+                                } else {
+                                    IconName::Star
+                                },
+                                13.0,
+                                22.0,
+                                if is_fav {
+                                    theme.palette.primary
+                                } else {
+                                    theme.palette.muted
+                                },
+                                false,
+                                theme,
                             )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .opacity(0.70)
-                                    .child(game_icon(
-                                        catalog,
-                                        "foundry_relic",
-                                        IconName::Sparkles,
-                                        15.0,
-                                        theme.palette.muted,
-                                    )),
-                            ),
-                    )
-                    // Card Middle: Portrait left + 2×3 Component Slots right
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .px(px(10.0))
-                            .py(px(6.0))
-                            .child(portrait_box)
-                            .child(right_slots),
-                    )
-                    // Card Footer
-                    .child(footer)
-                    .into_any_element()
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if !this.view_states.foundry.favorites.remove(&fav_key) {
+                                        this.view_states.foundry.favorites.insert(fav_key.clone());
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme.palette.foreground.to_gpui_rgb())
+                                .child(entry.name.clone()),
+                        ),
+                )
+                .child(div().flex_shrink_0().opacity(0.70).child(game_icon(
+                    catalog,
+                    "foundry_relic",
+                    IconName::Sparkles,
+                    15.0,
+                    theme.palette.muted,
+                ))),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(10.0))
+                .py(px(6.0))
+                .child(portrait_box)
+                .child(right_slots),
+        )
+        .child(footer)
+        .into_any_element()
 }

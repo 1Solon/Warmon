@@ -4,17 +4,18 @@
 use std::collections::BTreeMap;
 
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, px,
+    AnyElement, Context, FontWeight, IntoElement, ParentElement, StatefulInteractiveElement,
+    Styled, div, px,
 };
 use gpui_kit::assets::IconName;
 use warmon_app::{CatalogState, InventoryState, MarketState};
-use warmon_domain::compute_fifo_pnl;
+use warmon_domain::{NavEntry, compute_fifo_pnl};
 
 use crate::components::{
-    empty_state, format_int, game_icon, kpi_card, kpi_card_with_icon, page_header_with_icon,
-    section_panel, status_pill, table_row_shell,
+    empty_state_with_icon, filter_chip, format_int, game_icon, kpi_card_with_icon,
+    section_panel_with_icon, status_pill, table_row_shell, view_header,
 };
+use crate::nav::nav_icon;
 use crate::shell::ShellRoot;
 use crate::theme::WarMonTheme;
 
@@ -51,67 +52,37 @@ pub fn render_market_analysis_view(
     let pnl = compute_fifo_pnl(&market.trades, &BTreeMap::new(), 0, i64::MAX);
     let worth = estimate_worth_today(inv);
 
-    let mut presets = div().flex().flex_row().gap(px(6.0));
+    let mut presets = div().flex().flex_row().gap(px(4.0));
     for r in ["7D", "30D", "90D", "YoY", "All"] {
         let active = active_range == r;
         presets = presets.child(
-            div()
-                .id(format!("mkt-range-{r}"))
-                .cursor_pointer()
-                .px(px(10.0))
-                .py(px(5.0))
-                .rounded(px(6.0))
-                .bg(if active {
-                    theme.palette.primary.with_alpha(0.18)
-                } else {
-                    theme.bg_deep().to_hsla()
-                })
-                .border_1()
-                .border_color(if active {
-                    theme.strong_border()
-                } else {
-                    theme.hairline_border()
-                })
-                .text_xs()
-                .font_weight(if active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(if active {
-                    theme.palette.primary.to_gpui_rgb()
-                } else {
-                    theme.palette.foreground.to_gpui_rgb()
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
+            filter_chip(format!("mkt-range-{r}"), r, None, active, theme).on_click(cx.listener(
+                move |this, _, _, cx| {
                     this.view_states.market_analysis_range = r;
                     cx.notify();
-                }))
-                .child(r),
+                },
+            )),
         );
     }
 
-    let header = page_header_with_icon(
-        game_icon(
-            catalog,
-            "nav_market_analysis",
-            IconName::TrendingUp,
-            22.0,
-            theme.palette.primary,
-        ),
-        "Market Analysis",
-        "FIFO matched flip profit, farmed trade revenue, dual-lens valuation, and full trade ledger",
-        Some(presets.into_any_element()),
-        theme,
-    );
+    let header = view_header("Market Analysis", Some(presets.into_any_element()), theme);
 
     let kpis = div()
         .flex()
         .flex_row()
         .flex_wrap()
         .gap(px(10.0))
-        .child(kpi_card(
-            IconName::TrendingUp,
+        .child(kpi_card_with_icon(
+            nav_icon(
+                catalog,
+                NavEntry::MarketAnalysis,
+                18.0,
+                if pnl.matched_profit_plat >= 0.0 {
+                    theme.palette.success
+                } else {
+                    theme.palette.danger
+                },
+            ),
             "MATCHED FLIP PROFIT",
             format!("{:+.0}p", pnl.matched_profit_plat),
             format!(
@@ -140,16 +111,22 @@ pub fn render_market_analysis_view(
             theme.semantic.currency_plat,
             theme,
         ))
-        .child(kpi_card(
-            IconName::Sparkles,
+        .child(kpi_card_with_icon(
+            game_icon(
+                catalog,
+                "platinum",
+                IconName::Sparkles,
+                18.0,
+                theme.palette.accent,
+            ),
             "WORTH TODAY (INSTANT)",
             format!("{}p", format_int(worth.instant_sell_plat)),
             "Buy-order instant liquidity lens",
             theme.palette.accent,
             theme,
         ))
-        .child(kpi_card(
-            IconName::Store,
+        .child(kpi_card_with_icon(
+            nav_icon(catalog, NavEntry::Market, 18.0, theme.palette.primary),
             "WORTH TODAY (LISTING)",
             format!("{}p", format_int(worth.listing_value_plat)),
             "Min-sell listing lens",
@@ -157,9 +134,14 @@ pub fn render_market_analysis_view(
             theme,
         ));
 
-    let mut ledger = section_panel(
+    let mut ledger = section_panel_with_icon(
         theme,
-        IconName::ChartColumn,
+        nav_icon(
+            catalog,
+            NavEntry::MarketAnalysis,
+            16.0,
+            theme.palette.primary,
+        ),
         format!(
             "Trade Ledger ({} records · Range: {active_range})",
             market.trades.len()
@@ -175,8 +157,8 @@ pub fn render_market_analysis_view(
     );
 
     if market.trades.is_empty() {
-        ledger = ledger.child(empty_state(
-            IconName::TrendingUp,
+        ledger = ledger.child(empty_state_with_icon(
+            nav_icon(catalog, NavEntry::MarketAnalysis, 22.0, theme.palette.muted),
             "No Trades Recorded Yet",
             "Live trades from EE.log and staged GDPR/AlecaFrame imports appear here automatically.",
             theme,

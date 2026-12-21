@@ -70,9 +70,8 @@ pub fn nav_look(entry: NavEntry) -> NavLook {
         ),
         NavEntry::Syndicates => (
             MsgKey::NavSyndicates,
-            NavIcon::Game {
-                key: "nav_syndicates",
-                fallback: IconName::Shield,
+            NavIcon::Bundled {
+                asset_path: "nav/syndicates.png",
             },
         ),
         NavEntry::Market => (
@@ -113,9 +112,8 @@ pub fn nav_look(entry: NavEntry) -> NavLook {
         ),
         NavEntry::Missions => (
             MsgKey::NavMissions,
-            NavIcon::Game {
-                key: "nav_missions",
-                fallback: IconName::Crosshair,
+            NavIcon::Bundled {
+                asset_path: "nav/missions.png",
             },
         ),
         NavEntry::Settings => (
@@ -173,17 +171,7 @@ mod tests {
                 bundled += 1;
             }
         }
-        assert_eq!(bundled, 13);
-    }
-
-    #[test]
-    fn runtime_cached_entries_keep_game_icons() {
-        for entry in [NavEntry::Syndicates, NavEntry::Missions] {
-            assert!(
-                matches!(nav_look(entry).icon, NavIcon::Game { .. }),
-                "{entry:?} should use a runtime-cached game icon"
-            );
-        }
+        assert_eq!(bundled, NavEntry::ALL.len());
     }
 
     /// GPUI shrinks images without smoothing, so a 512px icon drawn at 24px drops thin lines.

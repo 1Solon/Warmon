@@ -8903,6 +8903,7 @@ dependencies = [
  "async-channel",
  "clap",
  "dirs 6.0.0",
+ "embed-resource",
  "gpui",
  "gpui-kit",
  "gpui_platform",
