@@ -18,14 +18,14 @@ pub mod syndicates;
 pub mod wiki;
 pub mod world;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use std::sync::Arc;
 
-use gpui::UniformListScrollHandle;
+use gpui::{ScrollHandle, UniformListScrollHandle};
 use warmon_domain::{
-    ChecklistUserPeriod, FoundryStatus, InternalPath, RelicPlannerRow, RelicQuality,
+    ChecklistUserPeriod, FoundryStatus, InternalPath, MasteryCategory, MasteryProjection,
+    RelicPlannerRow, RelicQuality,
 };
-
-use crate::components::MasterySummary;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum InventoryCategoryTab {
@@ -195,36 +195,104 @@ impl FoundryViewState {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct MasteryCache {
-    pub key: (usize, usize),
-    pub summary: Option<MasterySummary>,
-    pub cat_totals: HashMap<&'static str, (usize, usize)>,
-    pub entries: Vec<(InternalPath, String, String, i64, bool, bool)>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CollectionCategoryTab {
+    #[default]
+    All,
+    Category(MasteryCategory),
+    IncompleteSets,
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct MasteryCache {
+    /// `(inv_ptr, items_ptr, recipes_ptr, relics_ptr, prices_ptr, circuit_len, hide_founder, squad_size)`
+    pub key: (usize, usize, usize, usize, usize, usize, bool, usize),
+    pub projection: Arc<MasteryProjection>,
+}
+
+#[derive(Debug, Clone)]
 pub struct MasteryViewState {
-    /// `0` = Collection, `1` = Roadmap, `2` = Planned, `3` = Codex, `4` = Incarnon.
+    pub prefs_hydrated: bool,
+    /// `0` = Roadmap (default), `1` = Collection, `2` = Planned, `3` = Codex, `4` = Incarnon.
     pub active_tab: usize,
+    /// `0` = Easy, `1` = From Relics, `2` = With Platinum.
+    pub roadmap_mode: usize,
+    /// `0` = Recommended, `1` = Most XP, `2` = Lowest Price.
+    pub roadmap_sort: usize,
+    pub roadmap_category: Option<MasteryCategory>,
+    /// `1..=4` squad size for From Relics DP probability.
+    pub squad_size: usize,
+    pub hide_mr_locked: bool,
+    pub breakdown_expanded: bool,
+    pub archon_expanded: bool,
     pub grid_mode: bool,
-    pub category_filter: Option<&'static str>,
-    pub unmastered_only: bool,
+    pub collection_category: CollectionCategoryTab,
+    /// `0` = All, `1` = Missing, `2` = In Progress, `3` = Mastered.
+    pub collection_status: usize,
+    /// `0` = Name, `1` = Mastery XP, `2` = Owned, `3` = Parts Owned, `4` = Platinum.
+    pub collection_sort: usize,
+    /// `None` = Any, `Some(true)` = Vaulted, `Some(false)` = Active.
+    pub filter_vaulted: Option<bool>,
+    /// `None` = Any, `Some(true)` = Subsumed, `Some(false)` = Needs Helminth.
+    pub filter_helminth: Option<bool>,
+    /// `None` = Any, `Some(0)` = Ready, `Some(1)` = Crafting, `Some(2)` = Claimable.
+    pub filter_foundry: Option<usize>,
+    /// `0` = All, `1` = Unlocked, `2` = Adapter Owned, `3` = Missing.
+    pub incarnon_filter: usize,
+    pub filters_open: bool,
+    pub sort_menu_open: bool,
+    pub details_open: bool,
     pub search_query: String,
     pub scroll_handle: UniformListScrollHandle,
+    pub panel_scroll_handle: ScrollHandle,
     pub cache: MasteryCache,
+}
+
+impl Default for MasteryViewState {
+    fn default() -> Self {
+        Self::initial()
+    }
 }
 
 impl MasteryViewState {
     pub fn initial() -> Self {
         Self {
+            prefs_hydrated: false,
             active_tab: 0,
+            roadmap_mode: 0,
+            roadmap_sort: 0,
+            roadmap_category: None,
+            squad_size: 1,
+            hide_mr_locked: false,
+            breakdown_expanded: true,
+            archon_expanded: false,
             grid_mode: true,
-            category_filter: None,
-            unmastered_only: false,
+            collection_category: CollectionCategoryTab::All,
+            collection_status: 0,
+            collection_sort: 0,
+            filter_vaulted: None,
+            filter_helminth: None,
+            filter_foundry: None,
+            incarnon_filter: 0,
+            filters_open: false,
+            sort_menu_open: false,
+            details_open: false,
             search_query: String::new(),
             scroll_handle: UniformListScrollHandle::new(),
+            panel_scroll_handle: ScrollHandle::new(),
             cache: MasteryCache::default(),
+        }
+    }
+
+    pub fn to_prefs(&self) -> warmon_domain::MasteryUiPrefs {
+        warmon_domain::MasteryUiPrefs {
+            active_tab: self.active_tab,
+            roadmap_mode: self.roadmap_mode,
+            squad_size: self.squad_size.clamp(1, 4),
+            grid_mode: self.grid_mode,
+            breakdown_expanded: self.breakdown_expanded,
+            archon_expanded: self.archon_expanded,
+            hide_mr_locked: self.hide_mr_locked,
         }
     }
 }

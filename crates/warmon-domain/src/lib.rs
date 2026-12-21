@@ -10,6 +10,7 @@ pub mod import_export;
 pub mod inventory;
 pub mod inventory_codec;
 pub mod market;
+pub mod mastery;
 pub mod notifications;
 pub mod overlay;
 pub mod privacy;
@@ -61,6 +62,22 @@ pub use market::{
     BulkSellIntent, DailyWealthSnapshot, MarketAlertHit, MarketAlertRule, MyMarketOrder,
     MyRivenContract, OrderIntentState, PresenceHold, PriceHistoryDay, PriceSnapshot,
     TradeDirection, TradeItemLine, TradeOrderMatch, TradeRecord, WfmOrderSummary, WfmStatus,
+};
+pub use mastery::{
+    ArchonShardColor, ArchonShardSlot, ArchonShardStock, ArchonShardSummary,
+    CIRCUIT_INCARNON_ROTATION, CodexEntryView, CodexScanEntry, CombinedMaterialRow,
+    ComponentOwnershipState, IncarnonEntryView, IncarnonInventoryState, IncarnonKind,
+    IncarnonStatus, IncompleteSetEntry, IntrinsicsProgress, InventoryMasteryExtras,
+    MasteryCategory, MasteryCategoryCount, MasteryComponentEntry, MasteryItemEntry,
+    MasteryOverviewSummary, MasteryPlanProjection, MasteryProjection, MasteryProjectionInput,
+    MasteryRoadmapProjection, MasteryStatus, MasteryUiPrefs, NATIVE_INCARNON_WEAPONS,
+    PersonalProfileSummary, PlannedMasteryItem, ProgressPair, RoadmapAccessKind, RoadmapEntry,
+    StarChartProgress, classify_mastery_category, codex_faction_for_path, codex_required_scans,
+    compute_mastery_projection, equipment_rank_from_affinity, extract_inventory_mastery_extras,
+    format_mastery_rank_label, incarnon_weapon_family, is_6k_mastery_item, is_founder_item,
+    is_modular_gildable, is_rank_40_item, is_subsumable_warframe, mastery_rank_from_xp,
+    mastery_xp_for_rank, match_circuit_incarnon_week, parse_intrinsics_from_player_skills,
+    parse_personal_profile_json, parse_star_chart_from_missions, warframe_family_key,
 };
 pub use notifications::{
     AUDIO_COOLDOWN_MS, BURST_BATCH_THRESHOLD, BURST_WINDOW_MS, IncomingNotification,

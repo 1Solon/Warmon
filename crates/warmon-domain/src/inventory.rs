@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::InternalPath;
+use crate::{InternalPath, InventoryMasteryExtras};
 
 /// Mutually exclusive inventory acquisition source (defaults to `None` per ADR-0002).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -115,6 +115,8 @@ pub struct NormalizedInventory {
     pub syndicates: Vec<SyndicateStanding>,
     pub mastery_xp: Vec<MasteryXpRecord>,
     pub currencies: CurrencyBalances,
+    #[serde(default)]
+    pub mastery_extras: InventoryMasteryExtras,
 }
 
 /// Decode UTC milliseconds from a 24-hex Mongo ObjectId (`first_8_hex * 1000`).

@@ -187,6 +187,17 @@ fn normalize_inventory_value(val: &Value) -> NormalizedInventory {
         ("LongGuns", "Primary"),
         ("Pistols", "Secondary"),
         ("Melee", "Melee"),
+        ("SpaceSuits", "Archwing"),
+        ("SpaceGuns", "Archgun"),
+        ("SpaceMelee", "Archmelee"),
+        ("Sentinels", "Companion"),
+        ("SentinelWeapons", "Companion"),
+        ("KubrowPets", "Companion"),
+        ("MoaPets", "Companion"),
+        ("MechSuits", "Necramech"),
+        ("Hoverboards", "KDrive"),
+        ("OperatorAmps", "Amp"),
+        ("CrewShipHarnesses", "Plexus"),
         ("Upgrades", "Mod"),
         ("Arcanes", "Arcane"),
     ] {
@@ -347,6 +358,8 @@ fn normalize_inventory_value(val: &Value) -> NormalizedInventory {
                 .collect()
         });
 
+    let mastery_extras = crate::extract_inventory_mastery_extras(val);
+
     // Mastery XP (Warframes/Companions/Archwings/Mechs require 900k affinity for Rank 30; weapons 450k).
     let mastery_xp = val
         .get("XPInfo")
@@ -362,12 +375,16 @@ fn normalize_inventory_value(val: &Value) -> NormalizedInventory {
                     } else {
                         450_000
                     };
+                    let helminth_subsumed = mastery_extras
+                        .helminth_subsumed_paths
+                        .contains(path.as_str());
+                    let gilded = mastery_extras.gilded_paths.contains(path.as_str());
                     Some(MasteryXpRecord {
                         internal_path: path,
                         xp,
                         mastered: xp >= req,
-                        helminth_subsumed: false,
-                        gilded: false,
+                        helminth_subsumed,
+                        gilded,
                     })
                 })
                 .collect()
@@ -400,6 +417,7 @@ fn normalize_inventory_value(val: &Value) -> NormalizedInventory {
         syndicates,
         mastery_xp,
         currencies,
+        mastery_extras,
     }
 }
 

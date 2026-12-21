@@ -17,18 +17,21 @@ use thiserror::Error;
 use tokio::sync::{mpsc, oneshot, watch};
 use warmon_domain::{
     AccountBinding, AppConfig, ArbiRun, BulkSellIntent, ChecklistUserPeriod, DailiesTrackerState,
-    GameEventKind, InventorySource, MarketAlertRule, MissionEndKind, MissionRun, MyMarketOrder,
-    MyRivenContract, NormalizedInventory, NotificationLogEntry, OverlayConfig, OverlayEffect,
-    OverlayInput, OverlayOrchestrator, OverlayRole, OverlaySnapshot, PresenceHold, PrivacyScrubber,
-    ProfitTakerRun, SeedBundle, TelemetryInput, TelemetryReducer, TradeOrderMatch, TradeRecord,
-    TriggerAction, VendorWeaponOffering, WorkspacesConfig, WorldStateSnapshot,
-    compute_baro_item_history, decode_inventory_payload, diff_inventory_snapshots,
-    evaluate_auto_dailies, match_trade_to_orders, offline_world_state, reconcile_in_flight_intents,
+    GameEventKind, InventorySource, MarketAlertRule, MarketSlug, MarketVariant, MasteryUiPrefs,
+    MissionEndKind, MissionRun, MyMarketOrder, MyRivenContract, NormalizedInventory,
+    NotificationLogEntry, OverlayConfig, OverlayEffect, OverlayInput, OverlayOrchestrator,
+    OverlayRole, OverlaySnapshot, PresenceHold, PrivacyScrubber, ProfitTakerRun, SeedBundle,
+    TelemetryInput, TelemetryReducer, TradeOrderMatch, TradeRecord, TriggerAction,
+    VendorWeaponOffering, WorkspacesConfig, WorldStateSnapshot, compute_baro_item_history,
+    decode_inventory_payload, diff_inventory_snapshots, evaluate_auto_dailies,
+    match_trade_to_orders, offline_world_state, parse_personal_profile_json,
+    reconcile_in_flight_intents,
 };
 use warmon_network::{
     CatalogSyncClient, Clock, ICON_CACHE_MAX_BYTES, IconFetcher, NetworkHealth,
-    OFFICIAL_WARFRAME_UI_ICONS, SystemClock, WarframeApiClient, WorldStateClient,
-    compact_oversized_cached_icons, parse_wiki_baro_trades, parse_wiki_vendor_weapons,
+    OFFICIAL_WARFRAME_UI_ICONS, RequestPriority, SystemClock, WarframeApiClient, WfmClient,
+    WorldStateClient, compact_oversized_cached_icons, parse_wiki_baro_trades,
+    parse_wiki_vendor_weapons,
 };
 use warmon_platform::ipc::{IpcCommand, IpcServerGuard, SingleInstanceAcquisition};
 use warmon_platform::{
@@ -215,6 +218,15 @@ pub enum AppCommand {
     EnsureIcons(Vec<String>),
     SetQuickSnoozeMinutes(Option<u64>),
     SetWorldPollingActive(bool),
+    RefreshProfile,
+    ToggleMasteryPlanPin {
+        internal_path: String,
+        keep_if_mastered: bool,
+    },
+    UnpinMasteryPlanItems(Vec<String>),
+    RestoreMasteryPlanPins(Vec<String>),
+    SaveMasteryUiPrefs(MasteryUiPrefs),
+    HydrateMasteryPrices(Vec<String>),
     Shutdown,
 }
 
@@ -402,8 +414,35 @@ impl AppHandle {
             );
         }
 
+        let mastery_plan_pins: BTreeSet<String> = user_db
+            .list_pins("mastery_plan")?
+            .into_iter()
+            .map(|(k, _, _)| k)
+            .collect();
+        let mastery_plan_keep_mastered: BTreeSet<String> = user_db
+            .list_pins("mastery_plan_keep_mastered")?
+            .into_iter()
+            .map(|(k, _, _)| k)
+            .collect();
+        let mastery_prefs: MasteryUiPrefs = user_db
+            .list_pins("mastery_ui_prefs")
+            .ok()
+            .and_then(|rows| rows.into_iter().next())
+            .and_then(|(_, payload, _)| payload)
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+        let initial_personal_profile = user_db.load_personal_profile().ok().flatten();
+        let initial_mastery_extras = initial_baseline
+            .as_ref()
+            .map_or_default(|b| b.mastery_extras.clone());
+        let initial_account_binding = user_db.get_account_binding()?;
+        let should_auto_refresh_profile = initial_account_binding.is_some()
+            && initial_personal_profile
+                .as_ref()
+                .is_none_or(|p| (now_ms as i64).saturating_sub(p.synced_at_ms) > 6 * 3_600_000);
+
         let initial_inventory = Arc::new(InventoryState {
-            account_binding: user_db.get_account_binding()?,
+            account_binding: initial_account_binding,
             last_sync_ms: None,
             holdings: user_db.load_holdings()?,
             rivens: user_db.load_rivens()?,
@@ -411,6 +450,13 @@ impl AppHandle {
             syndicates: user_db.load_syndicates()?,
             mastery_xp: user_db.load_mastery_xp()?,
             currencies: user_db.load_currencies()?,
+            mastery_extras: initial_mastery_extras,
+            personal_profile: initial_personal_profile,
+            profile_refreshing: false,
+            profile_last_error: None,
+            mastery_plan_pins,
+            mastery_plan_keep_mastered,
+            mastery_prefs,
         });
 
         let initial_price_snapshots = cache_db
@@ -600,7 +646,8 @@ impl AppHandle {
         }
         let catalog_client = CatalogSyncClient::with_defaults().ok();
         let icon_fetcher = IconFetcher::with_defaults().ok();
-        let wf_api_client = WarframeApiClient::with_defaults().ok();
+        let wf_api_client = WarframeApiClient::with_defaults().ok().map(Arc::new);
+        let wfm_client = WfmClient::with_defaults().ok().map(Arc::new);
         let process_tracker: Arc<dyn GameProcessTracker> = default_process_tracker();
         let memory_reader: Arc<dyn GameMemoryReader> = default_memory_reader();
         let catalog_sync_up_to_date = cache_db
@@ -631,6 +678,9 @@ impl AppHandle {
             runtime.spawn(async move {
                 let _ = cmd_tx_boot.send(AppCommand::RefreshWorldState);
                 let _ = cmd_tx_boot.send(AppCommand::SyncInventoryNow);
+                if should_auto_refresh_profile {
+                    let _ = cmd_tx_boot.send(AppCommand::RefreshProfile);
+                }
                 if needs_live_catalog_hydration {
                     let _ = cmd_tx_boot.send(AppCommand::RefreshCatalog);
                 }
@@ -1218,7 +1268,7 @@ impl AppHandle {
                                 &user_db,
                                 &process_tracker,
                                 &memory_reader,
-                                wf_api_client.as_ref(),
+                                wf_api_client.as_deref(),
                                 &mut cached_auth,
                                 &mut latest_baseline,
                                 &mut latest_raw_inv,
@@ -1242,7 +1292,7 @@ impl AppHandle {
                             &user_db,
                             &process_tracker,
                             &memory_reader,
-                            wf_api_client.as_ref(),
+                            wf_api_client.as_deref(),
                             &mut cached_auth,
                             &mut latest_baseline,
                             &mut latest_raw_inv,
@@ -1333,7 +1383,7 @@ impl AppHandle {
                                 &user_db,
                                 &process_tracker,
                                 &memory_reader,
-                                wf_api_client.as_ref(),
+                                wf_api_client.as_deref(),
                                 &mut cached_auth,
                                 &mut latest_baseline,
                                 &mut latest_raw_inv,
@@ -1373,7 +1423,7 @@ impl AppHandle {
                                 &user_db,
                                 &process_tracker,
                                 &memory_reader,
-                                wf_api_client.as_ref(),
+                                wf_api_client.as_deref(),
                                 &mut cached_auth,
                                 &mut latest_baseline,
                                 &mut latest_raw_inv,
@@ -1547,6 +1597,7 @@ impl AppHandle {
                                     );
                                     let count = normalized.holdings.len();
                                     let _ = user_db.replace_normalized_inventory(&normalized);
+                                    let prev_inv = (**inv_tx.borrow()).clone();
                                     let next_inv = Arc::new(InventoryState {
                                         account_binding: user_db
                                             .get_account_binding()
@@ -1559,6 +1610,8 @@ impl AppHandle {
                                         syndicates: normalized.syndicates.clone(),
                                         mastery_xp: normalized.mastery_xp.clone(),
                                         currencies: normalized.currencies.clone(),
+                                        mastery_extras: normalized.mastery_extras.clone(),
+                                        ..prev_inv
                                     });
                                     let sync_at = normalized.sync_at_ms;
                                     latest_baseline = Some(normalized);
@@ -1823,6 +1876,218 @@ impl AppHandle {
                             |m| format!("Quick Snooze ({m}m)"),
                         );
                         let _ = alerts_tx.send(Arc::new(next));
+                    }
+                    AppCommand::RefreshProfile => {
+                        let acct = inv_tx
+                            .borrow()
+                            .account_binding
+                            .as_ref()
+                            .map(|b| b.account_id.clone());
+                        let Some(account_id) = acct else {
+                            inv_tx.send_modify(|arc| {
+                                let mut next = (**arc).clone();
+                                next.profile_refreshing = false;
+                                next.profile_last_error = Some(
+                                    "No account ID bound yet — sync or import inventory first."
+                                        .to_owned(),
+                                );
+                                *arc = Arc::new(next);
+                            });
+                            continue;
+                        };
+                        let Some(api) = wf_api_client.clone() else {
+                            continue;
+                        };
+                        if inv_tx.borrow().profile_refreshing {
+                            continue;
+                        }
+                        inv_tx.send_modify(|arc| {
+                            let mut next = (**arc).clone();
+                            next.profile_refreshing = true;
+                            next.profile_last_error = None;
+                            *arc = Arc::new(next);
+                        });
+                        let inv_tx_p = inv_tx.clone();
+                        let user_db_p = Arc::clone(&user_db);
+                        let clock_p = Arc::clone(&clock);
+                        tokio::spawn(async move {
+                            let now = clock_p.now_ms() as i64;
+                            match api.fetch_profile_viewing_data(&account_id).await {
+                                Ok(raw) => match parse_personal_profile_json(&account_id, &raw, now) {
+                                    Ok(summary) => {
+                                        let _ = user_db_p.save_personal_profile(&summary, Some(&raw));
+                                        inv_tx_p.send_modify(|arc| {
+                                            let mut next = (**arc).clone();
+                                            next.personal_profile = Some(summary.clone());
+                                            next.profile_refreshing = false;
+                                            next.profile_last_error = None;
+                                            *arc = Arc::new(next);
+                                        });
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(%err, "failed to parse Personal Profile");
+                                        inv_tx_p.send_modify(|arc| {
+                                            let mut next = (**arc).clone();
+                                            next.profile_refreshing = false;
+                                            next.profile_last_error = Some(err.to_string());
+                                            *arc = Arc::new(next);
+                                        });
+                                    }
+                                },
+                                Err(err) => {
+                                    tracing::warn!(%err, "failed to fetch Personal Profile");
+                                    inv_tx_p.send_modify(|arc| {
+                                        let mut next = (**arc).clone();
+                                        next.profile_refreshing = false;
+                                        next.profile_last_error = Some(err.to_string());
+                                        *arc = Arc::new(next);
+                                    });
+                                }
+                            }
+                        });
+                    }
+                    AppCommand::ToggleMasteryPlanPin {
+                        internal_path,
+                        keep_if_mastered,
+                    } => {
+                        let now = clock.now_ms() as i64;
+                        let mut next = (**inv_tx.borrow()).clone();
+                        if next.mastery_plan_pins.contains(&internal_path) {
+                            next.mastery_plan_pins.remove(&internal_path);
+                            next.mastery_plan_keep_mastered.remove(&internal_path);
+                            let _ = user_db.delete_pin("mastery_plan", &internal_path);
+                            let _ =
+                                user_db.delete_pin("mastery_plan_keep_mastered", &internal_path);
+                        } else {
+                            let _ = user_db.upsert_pin("mastery_plan", &internal_path, None, now);
+                            next.mastery_plan_pins.insert(internal_path.clone());
+                            if keep_if_mastered {
+                                let _ = user_db.upsert_pin(
+                                    "mastery_plan_keep_mastered",
+                                    &internal_path,
+                                    None,
+                                    now,
+                                );
+                                next.mastery_plan_keep_mastered.insert(internal_path);
+                            }
+                        }
+                        let _ = inv_tx.send(Arc::new(next));
+                    }
+                    AppCommand::UnpinMasteryPlanItems(paths) => {
+                        if !paths.is_empty() {
+                            let mut next = (**inv_tx.borrow()).clone();
+                            for p in paths {
+                                next.mastery_plan_pins.remove(&p);
+                                let _ = user_db.delete_pin("mastery_plan", &p);
+                            }
+                            let _ = inv_tx.send(Arc::new(next));
+                        }
+                    }
+                    AppCommand::RestoreMasteryPlanPins(paths) => {
+                        if !paths.is_empty() {
+                            let now = clock.now_ms() as i64;
+                            let mut next = (**inv_tx.borrow()).clone();
+                            for p in paths {
+                                let _ = user_db.upsert_pin("mastery_plan", &p, None, now);
+                                let _ =
+                                    user_db.upsert_pin("mastery_plan_keep_mastered", &p, None, now);
+                                next.mastery_plan_pins.insert(p.clone());
+                                next.mastery_plan_keep_mastered.insert(p);
+                            }
+                            let _ = inv_tx.send(Arc::new(next));
+                        }
+                    }
+                    AppCommand::SaveMasteryUiPrefs(prefs) => {
+                        if let Ok(json) = serde_json::to_string(&prefs) {
+                            let _ = user_db.upsert_pin(
+                                "mastery_ui_prefs",
+                                "default",
+                                Some(&json),
+                                clock.now_ms() as i64,
+                            );
+                        }
+                        inv_tx.send_modify(|arc| {
+                            let mut next = (**arc).clone();
+                            next.mastery_prefs = prefs.clone();
+                            *arc = Arc::new(next);
+                        });
+                    }
+                    AppCommand::HydrateMasteryPrices(slugs) => {
+                        let Some(client) = wfm_client.clone() else {
+                            continue;
+                        };
+                        if mkt_tx.borrow().hydrating_prices {
+                            continue;
+                        }
+                        let mut unique: Vec<String> = Vec::new();
+                        let mut seen = HashSet::new();
+                        for s in slugs {
+                            if !s.is_empty() && seen.insert(s.clone()) {
+                                unique.push(s);
+                                if unique.len() >= 60 {
+                                    break;
+                                }
+                            }
+                        }
+                        if unique.is_empty() {
+                            continue;
+                        }
+                        let total = unique.len();
+                        mkt_tx.send_modify(|arc| {
+                            let mut next = (**arc).clone();
+                            next.hydrating_prices = true;
+                            next.hydrating_prices_done = 0;
+                            next.hydrating_prices_total = total;
+                            *arc = Arc::new(next);
+                        });
+                        let market_tx_h = mkt_tx.clone();
+                        let cache_db_h = Arc::clone(&cache_db);
+                        tokio::spawn(async move {
+                            for (idx, slug_raw) in unique.into_iter().enumerate() {
+                                if let Ok(slug) = MarketSlug::new(&slug_raw) {
+                                    let variant = MarketVariant::new(slug, None, None);
+                                    match client
+                                        .fetch_top_orders(
+                                            &variant,
+                                            RequestPriority::P2BackgroundTrickle,
+                                        )
+                                        .await
+                                    {
+                                        Ok(snap) => {
+                                            let _ = cache_db_h.upsert_price_snapshot(&snap);
+                                            market_tx_h.send_modify(|arc| {
+                                                let mut next = (**arc).clone();
+                                                let mut map = (*next.price_snapshots).clone();
+                                                map.insert(
+                                                    (
+                                                        snap.variant.market_slug.as_str().to_owned(),
+                                                        snap.variant.mod_rank,
+                                                        snap.variant.subtype.clone(),
+                                                    ),
+                                                    snap,
+                                                );
+                                                next.price_snapshots = Arc::new(map);
+                                                next.hydrating_prices_done = idx + 1;
+                                                *arc = Arc::new(next);
+                                            });
+                                        }
+                                        Err(err) => {
+                                            tracing::debug!(slug = %slug_raw, %err, "mastery price hydration skipped");
+                                            market_tx_h.send_modify(|arc| {
+                                                let mut next = (**arc).clone();
+                                                next.hydrating_prices_done = idx + 1;
+                                                *arc = Arc::new(next);
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            market_tx_h.send_modify(|arc| {
+                                let mut next = (**arc).clone();
+                                next.hydrating_prices = false;
+                                *arc = Arc::new(next);
+                            });
+                        });
                     }
                     AppCommand::Shutdown => {
                         let _ = user_db.checkpoint_truncate();
@@ -2166,6 +2431,7 @@ async fn perform_inventory_sync(
             let holdings_count = normalized.holdings.len();
             let plat = normalized.currencies.platinum;
             let _ = user_db.replace_normalized_inventory(&normalized);
+            let prev_inv = (**inv_tx.borrow()).clone();
             let next_inv = Arc::new(InventoryState {
                 account_binding: user_db.get_account_binding().ok().flatten(),
                 last_sync_ms: Some(now_ms),
@@ -2175,6 +2441,8 @@ async fn perform_inventory_sync(
                 syndicates: normalized.syndicates.clone(),
                 mastery_xp: normalized.mastery_xp.clone(),
                 currencies: normalized.currencies.clone(),
+                mastery_extras: normalized.mastery_extras.clone(),
+                ..prev_inv
             });
             let sync_at = normalized.sync_at_ms;
             *latest_baseline = Some(normalized);
@@ -2333,6 +2601,7 @@ fn apply_post_eom_inventory(
     );
     let _ = user_db.replace_normalized_inventory(&next_inv);
 
+    let prev_inv = (**inv_tx.borrow()).clone();
     let inv_state = Arc::new(InventoryState {
         account_binding: user_db.get_account_binding().ok().flatten(),
         last_sync_ms: Some(now_ms),
@@ -2342,6 +2611,8 @@ fn apply_post_eom_inventory(
         syndicates: next_inv.syndicates.clone(),
         mastery_xp: next_inv.mastery_xp.clone(),
         currencies: next_inv.currencies.clone(),
+        mastery_extras: next_inv.mastery_extras.clone(),
+        ..prev_inv
     });
     let _ = inv_tx.send(inv_state);
 

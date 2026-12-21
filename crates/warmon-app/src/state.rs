@@ -9,11 +9,11 @@ use serde::{Deserialize, Serialize};
 use warmon_domain::{
     AccountBinding, AppConfig, ArbiRun, ArbiScheduleEntry, AutoDailiesSnapshot,
     BaroItemHistoryStats, CatalogItem, CatalogRecipe, CatalogRelic, CurrencyBalances,
-    DailiesTrackerState, DailyWealthSnapshot, InventoryHolding, MarketAlertHit, MarketAlertRule,
-    MasteryXpRecord, MissionRun, MyMarketOrder, MyRivenContract, NotificationLogEntry,
-    OverlayConfig, OverlaySnapshot, OwnedRiven, PendingRecipe, PresenceHold, PriceSnapshot,
-    ProfitTakerRun, SyndicateStanding, TradeRecord, TriggerAction, WorkspacesConfig,
-    WorldStateSnapshot,
+    DailiesTrackerState, DailyWealthSnapshot, InventoryHolding, InventoryMasteryExtras,
+    MarketAlertHit, MarketAlertRule, MasteryUiPrefs, MasteryXpRecord, MissionRun, MyMarketOrder,
+    MyRivenContract, NotificationLogEntry, OverlayConfig, OverlaySnapshot, OwnedRiven,
+    PendingRecipe, PersonalProfileSummary, PresenceHold, PriceSnapshot, ProfitTakerRun,
+    SyndicateStanding, TradeRecord, TriggerAction, WorkspacesConfig, WorldStateSnapshot,
 };
 use warmon_network::NetworkHealth;
 use warmon_storage::{CatalogSearchHit, DropSearchHit};
@@ -29,6 +29,13 @@ pub struct InventoryState {
     pub syndicates: Vec<SyndicateStanding>,
     pub mastery_xp: Vec<MasteryXpRecord>,
     pub currencies: CurrencyBalances,
+    pub mastery_extras: InventoryMasteryExtras,
+    pub personal_profile: Option<PersonalProfileSummary>,
+    pub profile_refreshing: bool,
+    pub profile_last_error: Option<String>,
+    pub mastery_plan_pins: BTreeSet<String>,
+    pub mastery_plan_keep_mastered: BTreeSet<String>,
+    pub mastery_prefs: MasteryUiPrefs,
 }
 
 /// Slice 2: `warframe.market` session, presence, active orders, trades, daily wealth.
@@ -43,6 +50,9 @@ pub struct MarketState {
     pub daily_wealth: Vec<DailyWealthSnapshot>,
     pub incomplete_bulk_intents: usize,
     pub price_snapshots: Arc<HashMap<(String, i32, String), PriceSnapshot>>,
+    pub hydrating_prices: bool,
+    pub hydrating_prices_done: usize,
+    pub hydrating_prices_total: usize,
 }
 
 impl MarketState {
