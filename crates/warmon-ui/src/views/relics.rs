@@ -13,13 +13,15 @@ use gpui::{
 };
 use gpui_kit::assets::IconName;
 use warmon_app::{CatalogState, InventoryState};
-use warmon_domain::{RelicQuality, select_relic_planner_rows};
+use warmon_domain::{NavEntry, RelicQuality, select_relic_planner_rows};
 
 use crate::components::{
-    InspectorTarget, empty_state, format_int, game_icon, kpi_card_with_icon, page_header_with_icon,
-    relic_era_icon_key, section_panel, status_pill, table_row_shell, ui_icon,
-    virtual_scroll_viewport,
+    InspectorTarget, currency_readout, empty_state_panel, filter_chip, format_int, game_icon,
+    ghost_tab, header_stat, header_stats_row, icon_button, relic_era_icon_key,
+    responsive_grid_columns, section_panel_with_icon, status_pill, subtle_tag, table_row_shell,
+    toolbar_row, view_header, virtual_scroll_viewport,
 };
+use crate::nav::nav_icon;
 use crate::shell::ShellRoot;
 use crate::theme::{HexColor, WarMonTheme};
 use crate::views::RelicsViewState;
@@ -176,182 +178,169 @@ pub fn render_relics_view(
         })
         .collect();
 
-    let header = page_header_with_icon(
-        game_icon(
-            catalog,
-            "nav_relics",
-            IconName::Sparkles,
-            22.0,
-            theme.palette.primary,
+    let quality_label = match view_state.quality {
+        RelicQuality::Intact => "Intact",
+        RelicQuality::Exceptional => "Exceptional",
+        RelicQuality::Flawless => "Flawless",
+        RelicQuality::Radiant => "Radiant",
+    };
+
+    let header = view_header(
+        "Relics",
+        Some(
+            header_stats_row()
+                .child(header_stat(
+                    Some(game_icon(
+                        catalog,
+                        "relic_axi",
+                        IconName::Sparkles,
+                        28.0,
+                        theme.palette.primary,
+                    )),
+                    "Owned",
+                    format_int(total_owned_relics),
+                    theme.palette.foreground,
+                    theme,
+                ))
+                .child(header_stat(
+                    None,
+                    "Unique Types",
+                    format_int(owned_types as i64),
+                    theme.palette.foreground,
+                    theme,
+                ))
+                .child(header_stat(
+                    None,
+                    "Simulation",
+                    format!("{quality_label} · {}p", view_state.squad_size),
+                    theme.palette.primary,
+                    theme,
+                ))
+                .into_any_element(),
         ),
-        "Relic Planner & Ducatonator",
-        "1–4 player order-statistic Expected Value, refinement simulator, and drop table inspector",
-        Some(status_pill(
-            format!(
-                "{:?} · {}p Squad · {} matching",
-                view_state.quality,
-                view_state.squad_size,
-                format_int(filtered_indices.len() as i64)
-            ),
-            theme.palette.primary,
-        )),
         theme,
     );
 
-    let kpis = div()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .gap(px(10.0))
-        .child(kpi_card_with_icon(
-            game_icon(
-                catalog,
-                "relic_axi",
-                IconName::Sparkles,
-                18.0,
-                theme.palette.primary,
-            ),
-            "OWNED RELICS",
-            format_int(total_owned_relics),
-            format!("{owned_types} unique catalog relics"),
-            theme.palette.primary,
-            theme,
-        ))
-        .child(kpi_card_with_icon(
-            game_icon(
-                catalog,
-                "relic_neo",
-                IconName::Layers,
-                18.0,
-                theme.palette.accent,
-            ),
-            "CATALOG RELICS",
-            format_int(catalog.relics.len() as i64),
-            "WFCD drop-verified vaulted flags",
-            theme.palette.accent,
-            theme,
-        ))
-        .child(kpi_card_with_icon(
-            game_icon(
-                catalog,
-                "ducats",
-                IconName::Coins,
-                18.0,
-                theme.semantic.currency_ducats,
-            ),
-            "SIMULATION MODE",
-            format!("{:?} ({}p)", view_state.quality, view_state.squad_size),
-            "Order-statistic EV calculation",
-            theme.semantic.currency_ducats,
-            theme,
-        ));
-
-    // Controls Strip: Era + Quality + Squad Size + Search + Grid/List + Owned/Vaulted
-    let mut controls = div()
-        .flex()
-        .flex_col()
-        .gap(px(9.0))
-        .p(px(11.0))
-        .rounded(px(10.0))
-        .bg(theme.palette.surface.to_gpui_rgb())
-        .border_1()
-        .border_color(theme.hairline_border());
-
-    let mut row1 = div()
+    // Primary Toolbar: Era ghost tabs + Search + Grid/List switch
+    let mut era_tabs = div()
         .flex()
         .flex_row()
         .flex_wrap()
         .items_center()
-        .justify_between()
-        .gap(px(8.0));
-    let mut era_chips = div().flex().flex_row().flex_wrap().gap(px(5.0));
+        .gap(px(4.0));
     for era in RELIC_ERAS {
         let active = view_state.era_filter == era;
         let lbl = era.unwrap_or("All Eras");
-        era_chips = era_chips.child(
-            div()
-                .id(format!("relic-era-{lbl}"))
-                .cursor_pointer()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(5.0))
-                .px(px(9.0))
-                .py(px(5.0))
-                .rounded(px(7.0))
-                .bg(if active {
-                    theme.palette.primary.with_alpha(0.18)
-                } else {
-                    theme.bg_deep().to_hsla()
-                })
-                .border_1()
-                .border_color(if active {
-                    theme.strong_border()
-                } else {
-                    theme.hairline_border()
-                })
-                .text_xs()
-                .font_weight(if active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(if active {
-                    theme.palette.primary.to_gpui_rgb()
-                } else {
-                    theme.palette.foreground.to_gpui_rgb()
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
+        let icon_opt = era.map(|era_name| {
+            game_icon(
+                catalog,
+                relic_era_icon_key(era_name),
+                IconName::Sparkles,
+                16.0,
+                era_color(era_name, theme),
+            )
+        });
+        era_tabs = era_tabs.child(
+            ghost_tab(format!("relic-era-{lbl}"), lbl, icon_opt, active, theme).on_click(
+                cx.listener(move |this, _, _, cx| {
                     this.view_states.relics.era_filter = era;
                     cx.notify();
-                }))
-                .child(if let Some(era_name) = era {
-                    game_icon(
-                        catalog,
-                        relic_era_icon_key(era_name),
-                        IconName::Sparkles,
-                        14.0,
-                        era_color(era_name, theme),
-                    )
-                } else {
-                    div().into_any_element()
-                })
-                .child(lbl),
+                }),
+            ),
         );
     }
 
-    let mut qual_chips = div().flex().flex_row().flex_wrap().gap(px(5.0));
+    let grid_mode = view_state.grid_mode;
+    let view_switch = div()
+        .flex()
+        .flex_row()
+        .flex_shrink_0()
+        .border_1()
+        .border_color(theme.palette.border.to_gpui_rgb())
+        .child(
+            icon_button(
+                "relic-view-grid",
+                IconName::LayoutGrid,
+                14.0,
+                34.0,
+                if grid_mode {
+                    theme.palette.primary
+                } else {
+                    theme.palette.muted
+                },
+                false,
+                theme,
+            )
+            .bg(if grid_mode {
+                theme.palette.primary.with_alpha(0.16)
+            } else {
+                theme.bg_deep().to_hsla()
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.view_states.relics.grid_mode = true;
+                cx.notify();
+            })),
+        )
+        .child(
+            icon_button(
+                "relic-view-list",
+                IconName::LayoutList,
+                14.0,
+                34.0,
+                if grid_mode {
+                    theme.palette.muted
+                } else {
+                    theme.palette.primary
+                },
+                false,
+                theme,
+            )
+            .bg(if grid_mode {
+                theme.bg_deep().to_hsla()
+            } else {
+                theme.palette.primary.with_alpha(0.16)
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.view_states.relics.grid_mode = false;
+                cx.notify();
+            })),
+        );
+
+    let primary_toolbar = toolbar_row(
+        era_tabs.into_any_element(),
+        Some(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(6.0))
+                .flex_1()
+                .min_w(px(240.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(140.0))
+                        .max_w(px(280.0))
+                        .child(search_slot),
+                )
+                .child(view_switch)
+                .into_any_element(),
+        ),
+        theme,
+    );
+
+    // Secondary Simulation & Filter Strip: Refinement Quality + Squad Size + Owned/Vaulted toggles
+    let mut qual_chips = div().flex().flex_row().flex_wrap().gap(px(4.0));
     for (qual, lbl) in RELIC_QUALITIES {
         let active = view_state.quality == qual;
         qual_chips = qual_chips.child(
-            div()
-                .id(format!("relic-qual-{lbl}"))
-                .cursor_pointer()
-                .px(px(9.0))
-                .py(px(5.0))
-                .rounded(px(7.0))
-                .bg(if active {
-                    theme.palette.accent.with_alpha(0.18)
-                } else {
-                    theme.bg_deep().to_hsla()
-                })
-                .border_1()
-                .border_color(if active {
-                    theme.palette.accent.with_alpha(0.55)
-                } else {
-                    theme.hairline_border()
-                })
-                .text_xs()
-                .text_color(if active {
-                    theme.palette.accent.to_gpui_rgb()
-                } else {
-                    theme.palette.foreground.to_gpui_rgb()
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
+            filter_chip(format!("relic-qual-{lbl}"), lbl, None, active, theme).on_click(
+                cx.listener(move |this, _, _, cx| {
                     this.view_states.relics.quality = qual;
                     cx.notify();
-                }))
-                .child(lbl),
+                }),
+            ),
         );
     }
 
@@ -359,201 +348,81 @@ pub fn render_relics_view(
     for sz in 1u8..=4 {
         let active = view_state.squad_size == sz;
         squad_chips = squad_chips.child(
-            div()
-                .id(format!("relic-squad-{sz}"))
-                .cursor_pointer()
-                .px(px(8.0))
-                .py(px(5.0))
-                .rounded(px(7.0))
-                .bg(if active {
-                    theme.palette.success.with_alpha(0.18)
-                } else {
-                    theme.bg_deep().to_hsla()
-                })
-                .border_1()
-                .border_color(if active {
-                    theme.palette.success.with_alpha(0.55)
-                } else {
-                    theme.hairline_border()
-                })
-                .text_xs()
-                .font_weight(if active {
-                    FontWeight::BOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(if active {
-                    theme.palette.success.to_gpui_rgb()
-                } else {
-                    theme.palette.foreground.to_gpui_rgb()
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.view_states.relics.squad_size = sz;
-                    cx.notify();
-                }))
-                .child(format!("{sz}p")),
+            filter_chip(
+                format!("relic-squad-{sz}"),
+                format!("{sz}p"),
+                None,
+                active,
+                theme,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.view_states.relics.squad_size = sz;
+                cx.notify();
+            })),
         );
     }
-    row1 = row1.child(era_chips).child(qual_chips).child(squad_chips);
-
-    let grid_mode = view_state.grid_mode;
-    let view_switch = div()
-        .flex()
-        .flex_row()
-        .rounded(px(7.0))
-        .bg(theme.bg_deep().to_gpui_rgb())
-        .border_1()
-        .border_color(theme.hairline_border())
-        .overflow_hidden()
-        .child(
-            div()
-                .id("relic-view-grid")
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_center()
-                .px(px(9.0))
-                .py(px(6.0))
-                .bg(if grid_mode {
-                    theme.palette.primary.with_alpha(0.20)
-                } else {
-                    theme.bg_deep().to_hsla()
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.view_states.relics.grid_mode = true;
-                    cx.notify();
-                }))
-                .child(ui_icon(
-                    IconName::LayoutGrid,
-                    14.0,
-                    if grid_mode {
-                        theme.palette.primary
-                    } else {
-                        theme.palette.muted
-                    },
-                )),
-        )
-        .child(
-            div()
-                .id("relic-view-list")
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_center()
-                .px(px(9.0))
-                .py(px(6.0))
-                .bg(if grid_mode {
-                    theme.bg_deep().to_hsla()
-                } else {
-                    theme.palette.primary.with_alpha(0.20)
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.view_states.relics.grid_mode = false;
-                    cx.notify();
-                }))
-                .child(ui_icon(
-                    IconName::LayoutList,
-                    14.0,
-                    if grid_mode {
-                        theme.palette.muted
-                    } else {
-                        theme.palette.primary
-                    },
-                )),
-        );
 
     let owned_only = view_state.owned_only;
     let hide_vaulted = view_state.hide_vaulted;
-    let row2 = div()
+    let filter_strip = div()
+        .w_full()
         .flex()
         .flex_row()
         .flex_wrap()
         .items_center()
+        .justify_between()
         .gap(px(8.0))
-        .child(div().flex_1().min_w(px(220.0)).child(search_slot))
-        .child(view_switch)
         .child(
             div()
-                .id("relic-owned-only")
-                .cursor_pointer()
-                .px(px(10.0))
-                .py(px(6.0))
-                .rounded(px(7.0))
-                .bg(if owned_only {
-                    theme.palette.primary.with_alpha(0.18)
-                } else {
-                    theme.bg_deep().to_hsla()
-                })
-                .border_1()
-                .border_color(if owned_only {
-                    theme.strong_border()
-                } else {
-                    theme.hairline_border()
-                })
-                .text_xs()
-                .font_weight(if owned_only {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(if owned_only {
-                    theme.palette.primary.to_gpui_rgb()
-                } else {
-                    theme.palette.foreground.to_gpui_rgb()
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.view_states.relics.owned_only = !this.view_states.relics.owned_only;
-                    cx.notify();
-                }))
-                .child("Owned Only"),
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(10.0))
+                .child(qual_chips)
+                .child(squad_chips),
         )
         .child(
             div()
-                .id("relic-hide-vaulted")
-                .cursor_pointer()
-                .px(px(10.0))
-                .py(px(6.0))
-                .rounded(px(7.0))
-                .bg(if hide_vaulted {
-                    theme.palette.warning.with_alpha(0.18)
-                } else {
-                    theme.bg_deep().to_hsla()
-                })
-                .border_1()
-                .border_color(if hide_vaulted {
-                    theme.palette.warning.with_alpha(0.55)
-                } else {
-                    theme.hairline_border()
-                })
-                .text_xs()
-                .text_color(if hide_vaulted {
-                    theme.palette.warning.to_gpui_rgb()
-                } else {
-                    theme.palette.foreground.to_gpui_rgb()
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.view_states.relics.hide_vaulted = !this.view_states.relics.hide_vaulted;
-                    cx.notify();
-                }))
-                .child("Hide Vaulted"),
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    filter_chip("relic-owned-only", "Owned Only", None, owned_only, theme)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.view_states.relics.owned_only =
+                                !this.view_states.relics.owned_only;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    filter_chip(
+                        "relic-hide-vaulted",
+                        "Hide Vaulted",
+                        None,
+                        hide_vaulted,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.view_states.relics.hide_vaulted =
+                            !this.view_states.relics.hide_vaulted;
+                        cx.notify();
+                    })),
+                ),
         );
-
-    controls = controls.child(row1).child(row2);
 
     let total_filtered = filtered_indices.len();
     let body_el: AnyElement = if filtered_indices.is_empty() {
-        section_panel(theme, IconName::Sparkles, "Relics (0 matching)", None)
-            .child(empty_state(
-                IconName::Sparkles,
-                "No Matching Relics",
-                "Try turning off Owned Only or clearing your search filter.",
-                theme,
-            ))
-            .into_any_element()
+        empty_state_panel(
+            IconName::Sparkles,
+            "No Matching Relics",
+            "Try turning off Owned Only or clearing your search filter.",
+            theme,
+        )
     } else if grid_mode {
-        let cols = ((content_width_px / 276.0).floor() as u16)
-            .clamp(1, 5)
-            .min(total_filtered.max(1) as u16);
+        let cols =
+            responsive_grid_columns(content_width_px, 276.0, 5).min(total_filtered.max(1) as u16);
         let cols_usize = usize::from(cols.max(1));
         let row_count = total_filtered.div_ceil(cols_usize);
         let filtered_indices = Arc::new(filtered_indices);
@@ -574,9 +443,10 @@ pub fn render_relics_view(
                     if start >= end {
                         continue;
                     }
-                    let mut grid_row = div().w_full().grid().grid_cols(cols).gap(px(10.0));
-                    for (col_offset, &entry_idx) in filtered_indices[start..end].iter().enumerate()
-                    {
+                    let slice = &filtered_indices[start..end];
+                    let row_cols = slice.len() as u16;
+                    let mut grid_row = div().w_full().grid().grid_cols(row_cols).gap(px(8.0));
+                    for (col_offset, &entry_idx) in slice.iter().enumerate() {
                         let Some(row) = this.view_states.relics.cache.rows.get(entry_idx) else {
                             continue;
                         };
@@ -612,7 +482,6 @@ pub fn render_relics_view(
                             .w_full()
                             .h(px(164.0))
                             .min_w_0()
-                            .rounded(px(10.0))
                             .bg(theme.palette.surface.to_gpui_rgb())
                             .border_1()
                             .border_color(theme.hairline_border())
@@ -661,7 +530,6 @@ pub fn render_relics_view(
                                                     .justify_center()
                                                     .flex_shrink_0()
                                                     .size(px(36.0))
-                                                    .rounded(px(8.0))
                                                     .bg(theme.palette.surface.to_gpui_rgb())
                                                     .border_1()
                                                     .border_color(e_col.with_alpha(0.35))
@@ -677,6 +545,7 @@ pub fn render_relics_view(
                                                 div()
                                                     .flex()
                                                     .flex_col()
+                                                    .items_start()
                                                     .gap(px(2.0))
                                                     .min_w_0()
                                                     .child(
@@ -693,14 +562,23 @@ pub fn render_relics_view(
                                                             .child(row.relic_name.clone()),
                                                     )
                                                     .child(if row.resurgence_varzia {
-                                                        status_pill("Varzia", theme.palette.accent)
+                                                        subtle_tag(
+                                                            "Varzia",
+                                                            theme.palette.accent,
+                                                            None,
+                                                        )
                                                     } else if row.vaulted {
-                                                        status_pill(
+                                                        subtle_tag(
                                                             "Vaulted",
                                                             theme.semantic.badge_vaulted,
+                                                            None,
                                                         )
                                                     } else {
-                                                        status_pill("Active", theme.palette.success)
+                                                        subtle_tag(
+                                                            "Active",
+                                                            theme.palette.success,
+                                                            None,
+                                                        )
                                                     }),
                                             ),
                                     )
@@ -709,7 +587,6 @@ pub fn render_relics_view(
                                             .flex_shrink_0()
                                             .px(px(7.0))
                                             .py(px(3.0))
-                                            .rounded(px(6.0))
                                             .bg(theme.palette.surface.to_gpui_rgb())
                                             .border_1()
                                             .border_color(if row.owned_count > 0 {
@@ -745,8 +622,7 @@ pub fn render_relics_view(
                                             .child(
                                                 div()
                                                     .flex_shrink_0()
-                                                    .size(px(7.0))
-                                                    .rounded(px(999.0))
+                                                    .size(px(6.0))
                                                     .bg(theme.semantic.rarity_rare.to_gpui_rgb()),
                                             )
                                             .child(
@@ -785,55 +661,24 @@ pub fn render_relics_view(
                                     .bg(theme.bg_deep().with_alpha(0.55))
                                     .border_t_1()
                                     .border_color(theme.hairline_border())
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(4.0))
-                                            .child(game_icon(
-                                                &catalog,
-                                                "platinum",
-                                                IconName::Coins,
-                                                13.0,
-                                                theme.semantic.currency_plat,
-                                            ))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(
-                                                        theme.semantic.currency_plat.to_gpui_rgb(),
-                                                    )
-                                                    .child(format!("{:.1}p EV", row.expected_plat)),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(4.0))
-                                            .child(game_icon(
-                                                &catalog,
-                                                "ducats",
-                                                IconName::Sparkles,
-                                                13.0,
-                                                theme.semantic.currency_ducats,
-                                            ))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(
-                                                        theme
-                                                            .semantic
-                                                            .currency_ducats
-                                                            .to_gpui_rgb(),
-                                                    )
-                                                    .child(ducats_display),
-                                            ),
-                                    ),
+                                    .child(currency_readout(
+                                        &catalog,
+                                        "platinum",
+                                        IconName::Coins,
+                                        format!("{:.1}p EV", row.expected_plat),
+                                        theme.semantic.currency_plat,
+                                        theme.semantic.currency_plat,
+                                        13.0,
+                                    ))
+                                    .child(currency_readout(
+                                        &catalog,
+                                        "ducats",
+                                        IconName::Sparkles,
+                                        ducats_display,
+                                        theme.semantic.currency_ducats,
+                                        theme.semantic.currency_ducats,
+                                        13.0,
+                                    )),
                             );
 
                         grid_row = grid_row.child(card);
@@ -841,7 +686,7 @@ pub fn render_relics_view(
                     rendered_rows.push(
                         div()
                             .w_full()
-                            .pb(px(10.0))
+                            .pb(px(8.0))
                             .child(grid_row)
                             .into_any_element(),
                     );
@@ -850,16 +695,16 @@ pub fn render_relics_view(
                 rendered_rows
             }),
         );
-        virtual_scroll_viewport(list, &scroll_handle, &sb_theme, false).into_any_element()
+        virtual_scroll_viewport(list, &scroll_handle, &sb_theme, true).into_any_element()
     } else {
         let filtered_indices = Arc::new(filtered_indices);
         let catalog = Arc::clone(catalog);
         let theme_list = theme.clone();
         let scroll_handle = view_state.scroll_handle.clone();
 
-        section_panel(
+        section_panel_with_icon(
             theme,
-            IconName::Sparkles,
+            nav_icon(&catalog, NavEntry::Relics, 16.0, theme.palette.primary),
             format!("Relics ({total_filtered} matching)"),
             Some(status_pill(
                 "Click any relic to inspect drops",
@@ -1012,7 +857,7 @@ pub fn render_relics_view(
             ),
             &scroll_handle,
             theme,
-            false,
+            true,
         ))
         .into_any_element()
     };
@@ -1023,10 +868,10 @@ pub fn render_relics_view(
         .min_h_0()
         .flex()
         .flex_col()
-        .gap(px(12.0))
+        .gap(px(10.0))
         .child(header)
-        .child(kpis)
-        .child(controls)
+        .child(primary_toolbar)
+        .child(filter_strip)
         .child(body_el)
         .into_any_element()
 }

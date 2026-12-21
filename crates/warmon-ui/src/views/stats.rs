@@ -7,12 +7,14 @@ use gpui::{
 };
 use gpui_kit::assets::IconName;
 use warmon_app::{CatalogState, InventoryState, MarketState, RunsState};
-use warmon_domain::effective_daily_trades;
+use warmon_domain::{NavEntry, effective_daily_trades};
 
 use crate::components::{
-    compute_mastery_summary, empty_state, format_compact, format_int, game_icon, item_artwork,
-    kpi_card, kpi_card_with_icon, progress_bar, section_panel, status_pill, table_row_shell,
+    compute_mastery_summary, empty_state_with_icon, format_compact, format_int, game_icon,
+    item_artwork, kpi_card_with_icon, progress_bar, section_panel_with_icon, status_pill,
+    table_row_shell,
 };
+use crate::nav::nav_icon;
 use crate::router::StatsTab;
 use crate::theme::WarMonTheme;
 
@@ -71,8 +73,13 @@ pub fn render_stats_view(
                     theme.semantic.currency_credits,
                     theme,
                 ))
-                .child(kpi_card(
-                    IconName::TrendingUp,
+                .child(kpi_card_with_icon(
+                    nav_icon(
+                        catalog,
+                        NavEntry::MarketAnalysis,
+                        18.0,
+                        theme.palette.accent,
+                    ),
                     "DAILY TRADES USED",
                     eff_trades.to_string(),
                     "Anti-double-count max(logged, snapshot)",
@@ -95,15 +102,15 @@ pub fn render_stats_view(
                 ));
             root = root.child(kpis);
 
-            let mut history = section_panel(
+            let mut history = section_panel_with_icon(
                 theme,
-                IconName::ChartColumn,
+                nav_icon(catalog, NavEntry::Stats, 16.0, theme.palette.primary),
                 "Gap-Honest Dual-Series Wealth History",
                 Some(status_pill("Missing days stay gapped", theme.palette.muted)),
             );
             if market.daily_wealth.is_empty() {
-                history = history.child(empty_state(
-                    IconName::ChartColumn,
+                history = history.child(empty_state_with_icon(
+                    nav_icon(catalog, NavEntry::Stats, 22.0, theme.palette.muted),
                     "No Daily Wealth Snapshots Yet",
                     "Daily snapshots accrue automatically as you sync inventory or import AlecaFrame history.",
                     theme,
@@ -177,8 +184,8 @@ pub fn render_stats_view(
                 .flex_row()
                 .flex_wrap()
                 .gap(px(10.0))
-                .child(kpi_card(
-                    IconName::Award,
+                .child(kpi_card_with_icon(
+                    nav_icon(catalog, NavEntry::Mastery, 18.0, theme.palette.primary),
                     "MASTERY RANK",
                     mastery.label,
                     format!(
@@ -189,8 +196,8 @@ pub fn render_stats_view(
                     theme.palette.primary,
                     theme,
                 ))
-                .child(kpi_card(
-                    IconName::Crosshair,
+                .child(kpi_card_with_icon(
+                    nav_icon(catalog, NavEntry::Missions, 18.0, theme.palette.accent),
                     "MISSIONS RECORDED",
                     runs.mission_runs.len().to_string(),
                     format!(
@@ -201,8 +208,8 @@ pub fn render_stats_view(
                     theme.palette.accent,
                     theme,
                 ))
-                .child(kpi_card(
-                    IconName::Store,
+                .child(kpi_card_with_icon(
+                    nav_icon(catalog, NavEntry::Market, 18.0, theme.palette.success),
                     "TRADES LOGGED",
                     market.trades.len().to_string(),
                     format!("{} holdings owned", inv.holdings.len()),
@@ -211,15 +218,15 @@ pub fn render_stats_view(
                 ));
             root = root.child(kpis);
 
-            let mut loadout = section_panel(
+            let mut loadout = section_panel_with_icon(
                 theme,
-                IconName::Shield,
+                nav_icon(catalog, NavEntry::Inventory, 16.0, theme.palette.primary),
                 format!("Active Loadout Showcase ({} equipped)", equipped.len()),
                 None,
             );
             if equipped.is_empty() {
-                loadout = loadout.child(empty_state(
-                    IconName::Shield,
+                loadout = loadout.child(empty_state_with_icon(
+                    nav_icon(catalog, NavEntry::Inventory, 22.0, theme.palette.muted),
                     "No Equipped Loadout Items Detected",
                     "Sync your live inventory while logged into Warframe to populate your active loadout.",
                     theme,
@@ -242,7 +249,6 @@ pub fn render_stats_view(
                             .gap(px(10.0))
                             .w(px(236.0))
                             .p(px(10.0))
-                            .rounded(px(9.0))
                             .bg(theme.bg_deep().to_gpui_rgb())
                             .border_1()
                             .border_color(theme.hairline_border())

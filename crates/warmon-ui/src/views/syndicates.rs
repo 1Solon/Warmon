@@ -8,12 +8,13 @@ use gpui::{
 };
 use gpui_kit::assets::IconName;
 use warmon_app::{CatalogState, InventoryState};
-use warmon_domain::{SyndicateGoalInput, daily_syndicate_cap, plan_syndicate_goals};
+use warmon_domain::{NavEntry, SyndicateGoalInput, daily_syndicate_cap, plan_syndicate_goals};
 
 use crate::components::{
-    compute_mastery_summary, format_int, game_icon, kpi_card, kpi_card_with_icon,
-    page_header_with_icon, progress_bar, section_panel, status_pill,
+    compute_mastery_summary, format_int, game_icon, header_stat, header_stats_row,
+    kpi_card_with_icon, progress_bar, section_panel_with_icon, status_pill, view_header,
 };
+use crate::nav::nav_icon;
 use crate::theme::WarMonTheme;
 
 const NORMAL_RELAYS: &[(&str, &str)] = &[
@@ -79,7 +80,6 @@ fn render_syndicate_card(label: &str, rank: i32, standing: i64, theme: &WarMonTh
         .flex_col()
         .gap(px(6.0))
         .p(px(10.0))
-        .rounded(px(8.0))
         .bg(theme.bg_deep().to_gpui_rgb())
         .border_1()
         .border_color(theme.hairline_border())
@@ -162,20 +162,26 @@ pub fn render_syndicates_view(
 
     let plan = plan_syndicate_goals(&goals, est_mr, false);
 
-    let header = page_header_with_icon(
-        game_icon(
-            catalog,
-            "nav_syndicates",
-            IconName::Shield,
-            22.0,
-            theme.palette.primary,
-        ),
+    let header = view_header(
         "Syndicates",
-        "Relay, Open World, and Hub syndicate standing, rank progress, and Days-to-Goal estimates",
-        Some(status_pill(
-            format!("Daily Cap: {} (MR {est_mr})", format_int(daily_cap)),
-            theme.palette.primary,
-        )),
+        Some(
+            header_stats_row()
+                .child(header_stat(
+                    None,
+                    "Daily Cap",
+                    format_int(daily_cap),
+                    theme.palette.primary,
+                    theme,
+                ))
+                .child(header_stat(
+                    None,
+                    "Max Rank (R5)",
+                    max_rank_count.to_string(),
+                    theme.palette.foreground,
+                    theme,
+                ))
+                .into_any_element(),
+        ),
         theme,
     );
 
@@ -198,16 +204,28 @@ pub fn render_syndicates_view(
             theme.palette.primary,
             theme,
         ))
-        .child(kpi_card(
-            IconName::CircleCheck,
+        .child(kpi_card_with_icon(
+            game_icon(
+                catalog,
+                "foundry_mastered",
+                IconName::CircleCheck,
+                18.0,
+                theme.palette.success,
+            ),
             "MAX RANK (R5)",
             max_rank_count.to_string(),
             format!("of {} tracked syndicates", inv.syndicates.len()),
             theme.palette.success,
             theme,
         ))
-        .child(kpi_card(
-            IconName::Clock,
+        .child(kpi_card_with_icon(
+            game_icon(
+                catalog,
+                "syndicate_standing",
+                IconName::Clock,
+                18.0,
+                theme.palette.accent,
+            ),
             "ACTIVE GOALS",
             goals.len().to_string(),
             format!("{} conflict warning(s)", plan.conflict_warnings.len()),
@@ -216,14 +234,23 @@ pub fn render_syndicates_view(
         ));
 
     let mut goal_body = div().flex().flex_row().flex_wrap().gap(px(8.0)).p(px(14.0));
-    for (pool, days) in &plan.days_by_pool {
-        goal_body = goal_body.child(status_pill(
-            format!("{pool}: ~{days} days to Rank 5"),
-            theme.palette.accent,
-        ));
-    }
-    for warn in plan.conflict_warnings.iter().take(4) {
-        goal_body = goal_body.child(status_pill(warn.clone(), theme.palette.warning));
+    if plan.days_by_pool.is_empty() && plan.conflict_warnings.is_empty() {
+        goal_body = goal_body.child(
+            div()
+                .text_xs()
+                .text_color(theme.palette.muted.to_gpui_rgb())
+                .child("All tracked Relay syndicates are already at Rank 5."),
+        );
+    } else {
+        for (pool, days) in &plan.days_by_pool {
+            goal_body = goal_body.child(status_pill(
+                format!("{pool}: ~{days} days to Rank 5"),
+                theme.palette.accent,
+            ));
+        }
+        for warn in plan.conflict_warnings.iter().take(4) {
+            goal_body = goal_body.child(status_pill(warn.clone(), theme.palette.warning));
+        }
     }
 
     div()
@@ -233,9 +260,15 @@ pub fn render_syndicates_view(
         .child(header)
         .child(kpis)
         .child(
-            section_panel(
+            section_panel_with_icon(
                 theme,
-                IconName::Target,
+                game_icon(
+                    catalog,
+                    "syndicate_standing",
+                    IconName::Target,
+                    16.0,
+                    theme.palette.primary,
+                ),
                 "Days-to-Goal & Conflict Planner",
                 None,
             )
@@ -248,9 +281,9 @@ pub fn render_syndicates_view(
                 .flex_wrap()
                 .gap(px(14.0))
                 .child(
-                    section_panel(
+                    section_panel_with_icon(
                         theme,
-                        IconName::Shield,
+                        nav_icon(catalog, NavEntry::Syndicates, 16.0, theme.palette.primary),
                         "Relay Syndicates (Shared Pool)",
                         None,
                     )
@@ -259,10 +292,15 @@ pub fn render_syndicates_view(
                     .child(relay_body),
                 )
                 .child(
-                    section_panel(theme, IconName::Globe, "Open World & Hub Syndicates", None)
-                        .flex_1()
-                        .min_w(px(340.0))
-                        .child(open_world_body),
+                    section_panel_with_icon(
+                        theme,
+                        nav_icon(catalog, NavEntry::World, 16.0, theme.palette.primary),
+                        "Open World & Hub Syndicates",
+                        None,
+                    )
+                    .flex_1()
+                    .min_w(px(340.0))
+                    .child(open_world_body),
                 ),
         )
         .into_any_element()

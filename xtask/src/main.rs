@@ -62,6 +62,12 @@ enum XtaskCommand {
         /// Milliseconds to wait after `--launch` before capturing.
         #[arg(long, default_value_t = 2500)]
         wait_ms: u64,
+        /// Optional crop region in pixels (`WxH+X+Y`, e.g. `320x64+0+0`) for close-up inspection.
+        #[arg(long, value_name = "WxH+X+Y")]
+        crop: Option<String>,
+        /// Optional integer nearest-neighbor zoom factor (e.g. `4` for 4× pixel inspection).
+        #[arg(long, default_value_t = 1)]
+        zoom: u32,
     },
     /// Watch `crates/` and automatically rebuild + relaunch WarMon on file changes (`cargo dev`).
     Dev {
@@ -121,6 +127,8 @@ fn main() -> Result<()> {
             route,
             launch,
             wait_ms,
+            crop,
+            zoom,
         } => screenshot::run_screenshot(
             &root,
             &screenshot::ScreenshotOptions {
@@ -128,6 +136,8 @@ fn main() -> Result<()> {
                 route,
                 launch,
                 wait_ms,
+                crop,
+                zoom,
             },
         ),
         XtaskCommand::Dev {

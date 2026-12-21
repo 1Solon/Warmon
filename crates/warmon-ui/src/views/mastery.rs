@@ -14,25 +14,30 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    Anchor, AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ObjectFit, ParentElement, ScrollStrategy, Stateful, StatefulInteractiveElement, Styled,
-    StyledImage, anchored, deferred, div, img, px, uniform_list,
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ObjectFit,
+    ParentElement, ScrollStrategy, StatefulInteractiveElement, Styled, StyledImage, div, img, px,
+    uniform_list,
 };
 use gpui_kit::assets::IconName;
 use warmon_app::{AppCommand, CatalogState, ConfigState, InventoryState, MarketState, WorldState};
 use warmon_domain::{
     ArchonShardColor, ComponentOwnershipState, FoundryStatus, IncarnonKind, IncarnonStatus,
     InventorySource, MasteryCategory, MasteryItemEntry, MasteryProjection, MasteryProjectionInput,
-    MasteryRoadmapTier, MasteryStatus, RoadmapAccessKind, RoadmapEntry, compute_mastery_projection,
-    format_mastery_rank_label,
+    MasteryRoadmapTier, MasteryStatus, NavEntry, RoadmapAccessKind, RoadmapEntry,
+    compute_mastery_projection, format_mastery_rank_label,
 };
 
 use crate::components::{
-    InspectorTarget, category_accent, empty_state, format_compact, format_int, game_icon,
-    progress_bar, ui_icon, vertical_scrollbar, virtual_scroll_viewport,
+    ButtonVariant, InspectorTarget, action_button, anchored_popover,
+    artwork_bay as base_artwork_bay, category_accent, compact_action_button, dismiss_backdrop,
+    empty_state, format_compact, format_int, game_icon, ghost_tab, header_stat, header_stats_row,
+    popover_check_row, popover_header, popover_option_row, progress_bar, responsive_grid_columns,
+    subtle_tag, toolbar_button, toolbar_row, ui_icon, vertical_scrollbar, view_header,
+    virtual_scroll_viewport,
 };
 use crate::i18n::{I18n, MsgKey};
 use crate::image_cache::WarMonImageCache;
+use crate::nav::nav_icon;
 use crate::router::{Route, SettingsCategory};
 use crate::shell::ShellRoot;
 use crate::theme::{HexColor, WarMonTheme};
@@ -64,84 +69,7 @@ fn format_age_short(synced_at_ms: i64, now_sec: u64) -> String {
     }
 }
 
-/// Restrained inline tag matching `Inventory`'s `subtle_tag` styling.
-fn subtle_tag(label: String, color: HexColor) -> Div {
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(4.0))
-        .flex_shrink_0()
-        .px(px(6.0))
-        .py(px(1.0))
-        .bg(color.with_alpha(0.10))
-        .border_1()
-        .border_color(color.with_alpha(0.24))
-        .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(color.to_gpui_rgb())
-                .child(label),
-        )
-}
-
-/// Quiet, borderless ghost button (used for secondary inline controls).
-fn ghost_tab(active: bool, theme: &WarMonTheme) -> Div {
-    let active_bg = theme.palette.primary.with_alpha(0.16);
-    let active_border = theme.strong_border();
-    div()
-        .cursor_pointer()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(7.0))
-        .h(px(36.0))
-        .px(px(12.0))
-        .bg(if active {
-            active_bg
-        } else {
-            theme.palette.background.with_alpha(0.0)
-        })
-        .border_1()
-        .border_color(if active {
-            active_border
-        } else {
-            theme.palette.background.with_alpha(0.0)
-        })
-        .hover(move |s| {
-            if active {
-                s
-            } else {
-                s.bg(theme.bg_hover().to_gpui_rgb())
-            }
-        })
-}
-
-/// Subtle square control button matching `Inventory`'s `Filters` / `Sort` buttons.
-fn toolbar_btn(active: bool, theme: &WarMonTheme) -> Div {
-    let active_bg = theme.palette.primary.with_alpha(0.16);
-    let active_border = theme.strong_border();
-    let subtle_border = theme.palette.border.to_hsla();
-    div()
-        .cursor_pointer()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .h(px(36.0))
-        .px(px(12.0))
-        .bg(if active {
-            active_bg
-        } else {
-            theme.bg_deep().to_hsla()
-        })
-        .border_1()
-        .border_color(if active { active_border } else { subtle_border })
-        .hover(|s| s.bg(theme.bg_hover().to_gpui_rgb()))
-}
-
-/// Recessed left artwork bay matching `Inventory` cards (`bg_deep` + right hairline).
+/// Recessed left artwork bay backed by `components::artwork_bay`.
 fn artwork_bay(
     catalog: &Arc<CatalogState>,
     path: &str,
@@ -173,35 +101,7 @@ fn artwork_bay(
             .into_any_element()
     };
 
-    div()
-        .relative()
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_shrink_0()
-        .w(px(bay_width))
-        .h_full()
-        .bg(theme.bg_deep().to_gpui_rgb())
-        .border_r_1()
-        .border_color(theme.hairline_border())
-        .overflow_hidden()
-        .child(art_el)
-        .when_some(badge, |el, b| {
-            el.child(
-                div()
-                    .absolute()
-                    .bottom(px(0.0))
-                    .right(px(0.0))
-                    .px(px(5.0))
-                    .py(px(1.0))
-                    .bg(theme.palette.background.with_alpha(0.88))
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.palette.foreground.to_gpui_rgb())
-                    .child(b),
-            )
-        })
-        .into_any_element()
+    base_artwork_bay(art_el, bay_width, badge, theme).into_any_element()
 }
 
 /// Quiet compact part-ownership indicator (small pips, muted tones — no neon squares).
@@ -239,68 +139,6 @@ fn render_part_pips(
         )
         .child(dots)
         .into_any_element()
-}
-
-/// Popover checkbox row matching `Inventory`'s `filter_toggle_row`.
-fn popover_check_row(
-    id: &'static str,
-    label: String,
-    active: bool,
-    theme: &WarMonTheme,
-) -> Stateful<Div> {
-    let active_bg = theme.palette.primary.with_alpha(0.16);
-    let subtle_border = theme.palette.border.to_hsla();
-    div()
-        .id(id)
-        .cursor_pointer()
-        .w_full()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(10.0))
-        .px(px(10.0))
-        .py(px(7.0))
-        .bg(if active {
-            active_bg
-        } else {
-            theme.palette.surface.to_hsla()
-        })
-        .hover(|s| s.bg(theme.bg_hover().to_gpui_rgb()))
-        .child(
-            div()
-                .text_xs()
-                .font_weight(if active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(if active {
-                    theme.palette.foreground.to_gpui_rgb()
-                } else {
-                    theme.palette.muted.to_gpui_rgb()
-                })
-                .child(label),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(16.0))
-                .bg(if active {
-                    theme.palette.primary.with_alpha(0.22)
-                } else {
-                    theme.bg_deep().to_hsla()
-                })
-                .border_1()
-                .border_color(if active {
-                    theme.palette.primary.to_hsla()
-                } else {
-                    subtle_border
-                })
-                .children(active.then(|| ui_icon(IconName::Check, 11.0, theme.palette.primary))),
-        )
 }
 
 fn action_verb_for_roadmap(entry: &RoadmapEntry) -> String {
@@ -441,8 +279,16 @@ pub fn render_mastery_view(
     let header_row = render_header(inv, &proj, view_state, now_sec, theme, i18n, cx);
 
     // 2. Unified Single Primary Toolbar Row (Ghost Tabs + Search + Filters + Tier/Sort)
-    let primary_toolbar =
-        render_primary_toolbar(&proj, market, view_state, search_slot, theme, i18n, cx);
+    let primary_toolbar = render_primary_toolbar(
+        &proj,
+        catalog,
+        market,
+        view_state,
+        search_slot,
+        theme,
+        i18n,
+        cx,
+    );
 
     // 3. Active Tab Content
     let body_el: AnyElement = match view_state.active_tab {
@@ -456,7 +302,15 @@ pub fn render_mastery_view(
             i18n,
             cx,
         ),
-        _ => render_incarnon_body(&proj, catalog, world, view_state, theme, cx),
+        _ => render_incarnon_body(
+            &proj,
+            catalog,
+            world,
+            view_state,
+            content_width_px,
+            theme,
+            cx,
+        ),
     };
 
     let mut root = div()
@@ -467,29 +321,22 @@ pub fn render_mastery_view(
         .overflow_hidden()
         .flex()
         .flex_col()
-        .gap(px(12.0))
+        .gap(px(10.0))
         .child(header_row)
         .child(primary_toolbar)
         .child(body_el);
 
     if view_state.details_open || view_state.filters_open || view_state.sort_menu_open {
-        root = root.child(
-            div()
-                .id("mastery-overlay-backdrop")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.view_states.mastery.details_open = false;
-                        this.view_states.mastery.filters_open = false;
-                        this.view_states.mastery.sort_menu_open = false;
-                        cx.notify();
-                    }),
-                ),
-        );
+        root = root.child(dismiss_backdrop("mastery-overlay-backdrop").on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.view_states.mastery.details_open = false;
+                this.view_states.mastery.filters_open = false;
+                this.view_states.mastery.sort_menu_open = false;
+                cx.notify();
+            }),
+        ));
     }
 
     (root.into_any_element(), Vec::new())
@@ -558,59 +405,39 @@ fn render_header(
                 ))),
         );
 
-    let mastered_stat = div()
-        .flex()
-        .flex_col()
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.palette.muted.to_gpui_rgb())
-                .child("Mastered"),
-        )
-        .child(
-            div()
-                .text_lg()
-                .font_weight(FontWeight::BOLD)
-                .text_color(theme.palette.foreground.to_gpui_rgb())
-                .child(format!("{} / {}", s.mastered_count, s.total_count)),
-        );
+    let mastered_stat = header_stat(
+        None,
+        "Mastered",
+        format!("{} / {}", s.mastered_count, s.total_count),
+        theme.palette.foreground,
+        theme,
+    );
 
-    let ready_stat = div()
-        .flex()
-        .flex_col()
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.palette.muted.to_gpui_rgb())
-                .child("Ready XP"),
-        )
-        .child(
-            div()
-                .text_lg()
-                .font_weight(FontWeight::BOLD)
-                .text_color(theme.palette.primary.to_gpui_rgb())
-                .child(format!("+{}", format_compact(rm.easy_xp))),
-        );
+    let ready_stat = header_stat(
+        None,
+        "Ready XP",
+        format!("+{}", format_compact(rm.easy_xp)),
+        theme.palette.primary,
+        theme,
+    );
 
     // On-demand Account breakdown popover (Star Chart, Intrinsics, Helminth, Archon Shards, Profile Sync).
-    let details_btn = toolbar_btn(view_state.details_open, theme)
-        .id("mastery-details-btn")
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.view_states.mastery.details_open = !this.view_states.mastery.details_open;
-            if this.view_states.mastery.details_open {
-                this.view_states.mastery.filters_open = false;
-                this.view_states.mastery.sort_menu_open = false;
-            }
-            cx.notify();
-        }))
-        .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.palette.foreground.to_gpui_rgb())
-                .child("Account"),
-        )
-        .child(ui_icon(IconName::ChevronDown, 13.0, theme.palette.muted));
+    let details_btn = toolbar_button(
+        "mastery-details-btn",
+        "Account",
+        None,
+        Some(ui_icon(IconName::ChevronDown, 13.0, theme.palette.muted)),
+        view_state.details_open,
+        theme,
+    )
+    .on_click(cx.listener(|this, _, _, cx| {
+        this.view_states.mastery.details_open = !this.view_states.mastery.details_open;
+        if this.view_states.mastery.details_open {
+            this.view_states.mastery.filters_open = false;
+            this.view_states.mastery.sort_menu_open = false;
+        }
+        cx.notify();
+    }));
 
     let mut details_anchor = div().relative().child(details_btn);
     if view_state.details_open {
@@ -648,62 +475,29 @@ fn render_header(
                 )
         };
 
+        let refresh_profile_btn = compact_action_button(
+            "mastery-popover-refresh-profile",
+            if inv.profile_refreshing {
+                "Syncing..."
+            } else {
+                "Sync Profile"
+            },
+            Some(ui_icon(IconName::RefreshCw, 11.0, theme.palette.primary)),
+            ButtonVariant::Secondary,
+            theme,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.dispatch(AppCommand::RefreshProfile);
+            cx.notify();
+        }))
+        .into_any_element();
+
         let mut popover = div()
-            .id("mastery-details-popover")
-            .w(px(300.0))
-            .flex()
-            .flex_col()
-            .bg(theme.palette.surface.to_gpui_rgb())
-            .border_1()
-            .border_color(theme.strong_border())
-            .shadow_lg()
-            .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .bg(theme.bg_deep().to_gpui_rgb())
-                    .border_b_1()
-                    .border_color(subtle_border)
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme.palette.foreground.to_gpui_rgb())
-                            .child("Account Progress"),
-                    )
-                    .child(
-                        div()
-                            .id("mastery-popover-refresh-profile")
-                            .cursor_pointer()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(5.0))
-                            .px(px(7.0))
-                            .py(px(3.0))
-                            .border_1()
-                            .border_color(subtle_border)
-                            .text_xs()
-                            .text_color(theme.palette.foreground.to_gpui_rgb())
-                            .hover(|st| st.bg(theme.bg_hover().to_gpui_rgb()))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.dispatch(AppCommand::RefreshProfile);
-                                cx.notify();
-                            }))
-                            .child(ui_icon(IconName::RefreshCw, 11.0, theme.palette.primary))
-                            .child(if inv.profile_refreshing {
-                                "Syncing..."
-                            } else {
-                                "Sync Profile"
-                            }),
-                    ),
-            )
+            .child(popover_header(
+                "Account Progress",
+                Some(refresh_profile_btn),
+                theme,
+            ))
             .child(
                 div()
                     .flex()
@@ -815,47 +609,27 @@ fn render_header(
                 .child(sync_status),
         );
 
-        details_anchor = details_anchor.child(
-            div().absolute().top_full().right_0().mt(px(4.0)).child(
-                deferred(
-                    anchored()
-                        .anchor(Anchor::TopRight)
-                        .snap_to_window_with_margin(px(12.0))
-                        .child(popover),
-                )
-                .priority(20),
-            ),
-        );
+        details_anchor = details_anchor.child(anchored_popover(
+            "mastery-details-popover",
+            300.0,
+            popover,
+            theme,
+        ));
     }
 
-    div()
-        .w_full()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .child(
-            div()
-                .text_2xl()
-                .font_weight(FontWeight::BOLD)
-                .text_color(theme.palette.foreground.to_gpui_rgb())
-                .child(i18n.t(MsgKey::MasteryTitle).to_owned()),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(22.0))
+    view_header(
+        i18n.t(MsgKey::MasteryTitle),
+        Some(
+            header_stats_row()
                 .child(mr_stat)
                 .child(mastered_stat)
                 .child(ready_stat)
-                .child(details_anchor),
-        )
-        .into_any_element()
+                .child(details_anchor)
+                .into_any_element(),
+        ),
+        theme,
+    )
+    .into_any_element()
 }
 
 // ============================================================================
@@ -865,6 +639,7 @@ fn render_header(
 #[allow(clippy::too_many_arguments)]
 fn render_primary_toolbar(
     proj: &Arc<MasteryProjection>,
+    catalog: &CatalogState,
     market: &Arc<MarketState>,
     view_state: &MasteryViewState,
     search_slot: AnyElement,
@@ -874,13 +649,49 @@ fn render_primary_toolbar(
 ) -> AnyElement {
     let subtle_border = theme.palette.border.to_hsla();
 
-    let tabs: [(usize, String, IconName); 3] = [
-        (0, "Next Up".to_owned(), IconName::Award),
-        (1, "Collection".to_owned(), IconName::LayoutGrid),
+    let tabs: [(usize, String, AnyElement); 3] = [
+        (
+            0,
+            "Next Up".to_owned(),
+            nav_icon(
+                catalog,
+                NavEntry::Mastery,
+                16.0,
+                if view_state.active_tab == 0 {
+                    theme.palette.primary
+                } else {
+                    theme.palette.muted
+                },
+            ),
+        ),
+        (
+            1,
+            "Collection".to_owned(),
+            nav_icon(
+                catalog,
+                NavEntry::Inventory,
+                16.0,
+                if view_state.active_tab == 1 {
+                    theme.palette.primary
+                } else {
+                    theme.palette.muted
+                },
+            ),
+        ),
         (
             2,
             i18n.t(MsgKey::MasteryTabIncarnon).to_owned(),
-            IconName::Sparkles,
+            game_icon(
+                catalog,
+                "world_incarnon",
+                IconName::Sparkles,
+                16.0,
+                if view_state.active_tab == 2 {
+                    theme.palette.primary
+                } else {
+                    theme.palette.muted
+                },
+            ),
         ),
     ];
 
@@ -890,46 +701,27 @@ fn render_primary_toolbar(
         .flex_wrap()
         .items_center()
         .gap(px(4.0));
-    for (idx, label, icon) in tabs {
+    for (idx, label, icon_el) in tabs {
         let active = view_state.active_tab == idx;
         tab_strip = tab_strip.child(
-            ghost_tab(active, theme)
-                .id(format!("mastery-tab-{idx}"))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.view_states.mastery.active_tab = idx;
-                    this.view_states.mastery.filters_open = false;
-                    this.view_states.mastery.sort_menu_open = false;
-                    this.view_states
-                        .mastery
-                        .scroll_handle
-                        .scroll_to_item(0, ScrollStrategy::Top);
-                    dispatch_save_prefs(this);
-                    cx.notify();
-                }))
-                .child(ui_icon(
-                    icon,
-                    15.0,
-                    if active {
-                        theme.palette.primary
-                    } else {
-                        theme.palette.muted
-                    },
-                ))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(if active {
-                            FontWeight::BOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if active {
-                            theme.palette.foreground.to_gpui_rgb()
-                        } else {
-                            theme.palette.muted.to_gpui_rgb()
-                        })
-                        .child(label),
-                ),
+            ghost_tab(
+                format!("mastery-tab-{idx}"),
+                label,
+                Some(icon_el),
+                active,
+                theme,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.view_states.mastery.active_tab = idx;
+                this.view_states.mastery.filters_open = false;
+                this.view_states.mastery.sort_menu_open = false;
+                this.view_states
+                    .mastery
+                    .scroll_handle
+                    .scroll_to_item(0, ScrollStrategy::Top);
+                dispatch_save_prefs(this);
+                cx.notify();
+            })),
         );
     }
 
@@ -944,28 +736,26 @@ fn render_primary_toolbar(
         _ => 0,
     };
 
-    let filters_btn = toolbar_btn(view_state.filters_open || active_filter_count > 0, theme)
-        .id("mastery-filters-btn")
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.view_states.mastery.filters_open = !this.view_states.mastery.filters_open;
-            if this.view_states.mastery.filters_open {
-                this.view_states.mastery.sort_menu_open = false;
-                this.view_states.mastery.details_open = false;
-            }
-            cx.notify();
-        }))
-        .child(ui_icon(IconName::Funnel, 13.0, theme.palette.foreground))
-        .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.palette.foreground.to_gpui_rgb())
-                .child(if active_filter_count > 0 {
-                    format!("Filters ({active_filter_count})")
-                } else {
-                    "Filters".to_owned()
-                }),
-        );
+    let filters_btn = toolbar_button(
+        "mastery-filters-btn",
+        if active_filter_count > 0 {
+            format!("Filters ({active_filter_count})")
+        } else {
+            "Filters".to_owned()
+        },
+        Some(ui_icon(IconName::Funnel, 13.0, theme.palette.foreground)),
+        None,
+        view_state.filters_open || active_filter_count > 0,
+        theme,
+    )
+    .on_click(cx.listener(|this, _, _, cx| {
+        this.view_states.mastery.filters_open = !this.view_states.mastery.filters_open;
+        if this.view_states.mastery.filters_open {
+            this.view_states.mastery.sort_menu_open = false;
+            this.view_states.mastery.details_open = false;
+        }
+        cx.notify();
+    }));
 
     let mut filters_anchor = div().relative().child(filters_btn);
     if view_state.filters_open {
@@ -976,7 +766,7 @@ fn render_primary_toolbar(
                 pop_body = pop_body.child(
                     popover_check_row(
                         "m-f-hide-mr",
-                        "Hide MR-locked".to_owned(),
+                        "Hide MR-locked",
                         view_state.hide_mr_locked,
                         theme,
                     )
@@ -1019,6 +809,13 @@ fn render_primary_toolbar(
                                 theme.palette.primary.with_alpha(0.20)
                             } else {
                                 theme.bg_deep().to_hsla()
+                            })
+                            .hover(|s| {
+                                if active {
+                                    s
+                                } else {
+                                    s.bg(theme.bg_hover().to_gpui_rgb())
+                                }
                             })
                             .text_xs()
                             .font_weight(if active {
@@ -1087,7 +884,7 @@ fn render_primary_toolbar(
                     .child(
                         popover_check_row(
                             "m-c-vaulted",
-                            "Vaulted only".to_owned(),
+                            "Vaulted only",
                             view_state.filter_vaulted == Some(true),
                             theme,
                         )
@@ -1104,7 +901,7 @@ fn render_primary_toolbar(
                     .child(
                         popover_check_row(
                             "m-c-unvaulted",
-                            "Unvaulted only".to_owned(),
+                            "Unvaulted only",
                             view_state.filter_vaulted == Some(false),
                             theme,
                         )
@@ -1121,7 +918,7 @@ fn render_primary_toolbar(
                     .child(
                         popover_check_row(
                             "m-c-helminth-needed",
-                            "Needs Helminth".to_owned(),
+                            "Needs Helminth",
                             view_state.filter_helminth == Some(false),
                             theme,
                         )
@@ -1138,7 +935,7 @@ fn render_primary_toolbar(
                     .child(
                         popover_check_row(
                             "m-c-foundry-ready",
-                            "Craftable in Foundry".to_owned(),
+                            "Craftable in Foundry",
                             view_state.filter_foundry == Some(0),
                             theme,
                         )
@@ -1155,7 +952,7 @@ fn render_primary_toolbar(
                     .child(
                         popover_check_row(
                             "m-c-grid-mode",
-                            "Card grid layout".to_owned(),
+                            "Card grid layout",
                             view_state.grid_mode,
                             theme,
                         )
@@ -1179,49 +976,44 @@ fn render_primary_toolbar(
             }
         }
 
-        let popover = div()
-            .id("mastery-filters-popover")
-            .w(px(250.0))
-            .flex()
-            .flex_col()
-            .bg(theme.palette.surface.to_gpui_rgb())
-            .border_1()
-            .border_color(theme.strong_border())
-            .shadow_lg()
-            .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .bg(theme.bg_deep().to_gpui_rgb())
-                    .border_b_1()
-                    .border_color(subtle_border)
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme.palette.foreground.to_gpui_rgb())
-                            .child("Filters"),
-                    ),
+        let active_tab = view_state.active_tab;
+        let reset_slot = (active_filter_count > 0).then(|| {
+            compact_action_button(
+                "mastery-f-clear",
+                "Reset",
+                Some(ui_icon(IconName::X, 11.0, theme.palette.danger)),
+                ButtonVariant::Danger,
+                theme,
             )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                match active_tab {
+                    0 => {
+                        this.view_states.mastery.hide_mr_locked = false;
+                        this.view_states.mastery.squad_size = 1;
+                        dispatch_save_prefs(this);
+                    }
+                    1 => {
+                        this.view_states.mastery.filter_vaulted = None;
+                        this.view_states.mastery.filter_helminth = None;
+                        this.view_states.mastery.filter_foundry = None;
+                    }
+                    _ => {}
+                }
+                cx.notify();
+            }))
+            .into_any_element()
+        });
+
+        let popover = div()
+            .child(popover_header("Filters", reset_slot, theme))
             .child(pop_body);
 
-        filters_anchor = filters_anchor.child(
-            div().absolute().top_full().right_0().mt(px(4.0)).child(
-                deferred(
-                    anchored()
-                        .anchor(Anchor::TopRight)
-                        .snap_to_window_with_margin(px(12.0))
-                        .child(popover),
-                )
-                .priority(20),
-            ),
-        );
+        filters_anchor = filters_anchor.child(anchored_popover(
+            "mastery-filters-popover",
+            250.0,
+            popover,
+            theme,
+        ));
     }
 
     // Rightmost dropdown (`Tier` on Next Up, `Sort` on Collection, `Status` on Incarnon).
@@ -1264,29 +1056,26 @@ fn render_primary_toolbar(
             }
         };
 
-    let sort_btn = toolbar_btn(view_state.sort_menu_open, theme)
-        .id("mastery-sort-btn")
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.view_states.mastery.sort_menu_open = !this.view_states.mastery.sort_menu_open;
-            if this.view_states.mastery.sort_menu_open {
-                this.view_states.mastery.filters_open = false;
-                this.view_states.mastery.details_open = false;
-            }
-            cx.notify();
-        }))
-        .child(ui_icon(
-            IconName::ArrowUpDown,
+    let sort_btn = toolbar_button(
+        "mastery-sort-btn",
+        current_opt_label,
+        Some(ui_icon(
+            IconName::ListFilter,
             13.0,
             theme.palette.foreground,
-        ))
-        .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.palette.foreground.to_gpui_rgb())
-                .child(current_opt_label),
-        )
-        .child(ui_icon(IconName::ChevronDown, 13.0, theme.palette.muted));
+        )),
+        Some(ui_icon(IconName::ChevronDown, 13.0, theme.palette.muted)),
+        view_state.sort_menu_open,
+        theme,
+    )
+    .on_click(cx.listener(|this, _, _, cx| {
+        this.view_states.mastery.sort_menu_open = !this.view_states.mastery.sort_menu_open;
+        if this.view_states.mastery.sort_menu_open {
+            this.view_states.mastery.filters_open = false;
+            this.view_states.mastery.details_open = false;
+        }
+        cx.notify();
+    }));
 
     let mut sort_anchor = div().relative().child(sort_btn);
     if view_state.sort_menu_open {
@@ -1300,106 +1089,42 @@ fn render_primary_toolbar(
         for (val, lbl) in options {
             let active = current_val == val;
             opt_list = opt_list.child(
-                div()
-                    .id(format!("mastery-opt-{active_tab}-{val}"))
-                    .cursor_pointer()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .bg(if active {
-                        theme.palette.primary.with_alpha(0.16)
-                    } else {
-                        theme.palette.surface.to_hsla()
-                    })
-                    .hover(|s| s.bg(theme.bg_hover().to_gpui_rgb()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        match active_tab {
-                            0 => {
-                                this.view_states.mastery.roadmap_mode = val;
-                                dispatch_save_prefs(this);
-                            }
-                            1 => this.view_states.mastery.collection_sort = val,
-                            _ => this.view_states.mastery.incarnon_filter = val,
+                popover_option_row(
+                    format!("mastery-opt-{active_tab}-{val}"),
+                    lbl,
+                    active,
+                    theme,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    match active_tab {
+                        0 => {
+                            this.view_states.mastery.roadmap_mode = val;
+                            dispatch_save_prefs(this);
                         }
-                        this.view_states.mastery.sort_menu_open = false;
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(if active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if active {
-                                theme.palette.foreground.to_gpui_rgb()
-                            } else {
-                                theme.palette.muted.to_gpui_rgb()
-                            })
-                            .child(lbl),
-                    )
-                    .children(
-                        active.then(|| ui_icon(IconName::Check, 12.0, theme.palette.primary)),
-                    ),
+                        1 => this.view_states.mastery.collection_sort = val,
+                        _ => this.view_states.mastery.incarnon_filter = val,
+                    }
+                    this.view_states.mastery.sort_menu_open = false;
+                    cx.notify();
+                })),
             );
         }
 
         let sort_popover = div()
-            .id("mastery-sort-popover")
-            .w(px(195.0))
-            .flex()
-            .flex_col()
-            .bg(theme.palette.surface.to_gpui_rgb())
-            .border_1()
-            .border_color(theme.strong_border())
-            .shadow_lg()
-            .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .bg(theme.bg_deep().to_gpui_rgb())
-                    .border_b_1()
-                    .border_color(subtle_border)
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(theme.palette.foreground.to_gpui_rgb())
-                    .child(dropdown_title),
-            )
+            .child(popover_header(dropdown_title, None, theme))
             .child(opt_list);
 
-        sort_anchor = sort_anchor.child(
-            div().absolute().top_full().right_0().mt(px(4.0)).child(
-                deferred(
-                    anchored()
-                        .anchor(Anchor::TopRight)
-                        .snap_to_window_with_margin(px(12.0))
-                        .child(sort_popover),
-                )
-                .priority(20),
-            ),
-        );
+        sort_anchor = sort_anchor.child(anchored_popover(
+            "mastery-sort-popover",
+            195.0,
+            sort_popover,
+            theme,
+        ));
     }
 
-    div()
-        .w_full()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .pb(px(10.0))
-        .border_b_1()
-        .border_color(theme.hairline_border())
-        .child(tab_strip)
-        .child(
+    toolbar_row(
+        tab_strip.into_any_element(),
+        Some(
             div()
                 .flex()
                 .flex_row()
@@ -1416,9 +1141,12 @@ fn render_primary_toolbar(
                         .child(search_slot),
                 )
                 .child(filters_anchor)
-                .child(sort_anchor),
-        )
-        .into_any_element()
+                .child(sort_anchor)
+                .into_any_element(),
+        ),
+        theme,
+    )
+    .into_any_element()
 }
 
 // ============================================================================
@@ -1453,23 +1181,21 @@ fn render_next_up_body(
                 theme,
             ))
             .child(
-                toolbar_btn(true, theme)
-                    .id("mastery-triage-configure-inv")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.navigate(
-                            Route::Settings {
-                                category: SettingsCategory::Inventory,
-                            },
-                            cx,
-                        );
-                    }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.palette.foreground.to_gpui_rgb())
-                            .child("Configure Inventory Source"),
-                    ),
+                action_button(
+                    "mastery-triage-configure-inv",
+                    "Configure Inventory Source",
+                    None,
+                    ButtonVariant::Primary,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.navigate(
+                        Route::Settings {
+                            category: SettingsCategory::Inventory,
+                        },
+                        cx,
+                    );
+                })),
             )
             .into_any_element();
     }
@@ -1925,8 +1651,9 @@ fn render_next_up_body(
                                                                     entry.is_dojo_research,
                                                                     |el| {
                                                                         el.child(subtle_tag(
-                                                                            "Dojo".to_owned(),
+                                                                            "Dojo",
                                                                             theme_r.palette.muted,
+                                                                            None,
                                                                         ))
                                                                     },
                                                                 )
@@ -1937,6 +1664,7 @@ fn render_next_up_body(
                                                                             entry.mastery_req
                                                                         ),
                                                                         theme_r.palette.warning,
+                                                                        None,
                                                                     ))
                                                                 }),
                                                         )
@@ -1967,6 +1695,7 @@ fn render_next_up_body(
                                                                                 "Used in {used_in}"
                                                                             ),
                                                                             theme_r.palette.warning,
+                                                                            None,
                                                                         ))
                                                                     },
                                                                 ),
@@ -2745,8 +2474,9 @@ fn render_collection_card(
                                 )
                                 .when(it.vaulted, |el| {
                                     el.child(subtle_tag(
-                                        "Vaulted".to_owned(),
+                                        "Vaulted",
                                         theme.semantic.badge_vaulted,
+                                        None,
                                     ))
                                 }),
                         )
@@ -2776,6 +2506,7 @@ fn render_incarnon_body(
     catalog: &Arc<CatalogState>,
     world: &Arc<WorldState>,
     view_state: &MasteryViewState,
+    content_width_px: f32,
     theme: &WarMonTheme,
     cx: &mut Context<ShellRoot>,
 ) -> AnyElement {
@@ -2871,7 +2602,13 @@ fn render_incarnon_body(
                     .bg(theme.bg_deep().to_gpui_rgb())
                     .border_r_1()
                     .border_color(theme.hairline_border())
-                    .child(ui_icon(IconName::Sparkles, 16.0, theme.palette.primary))
+                    .child(game_icon(
+                        catalog,
+                        "world_incarnon",
+                        IconName::Sparkles,
+                        22.0,
+                        theme.palette.primary,
+                    ))
                     .into_any_element(),
             };
 
@@ -2977,8 +2714,13 @@ fn render_incarnon_body(
         .gap(px(10.0))
         .child(summary_row);
 
+    let inc_cols = responsive_grid_columns(content_width_px, 340.0, 4);
     if !genesis.is_empty() {
-        let mut grid = div().w_full().grid().grid_cols(2).gap(px(8.0));
+        let mut grid = div()
+            .w_full()
+            .grid()
+            .grid_cols(inc_cols.min(genesis.len() as u16))
+            .gap(px(8.0));
         for (idx, e) in genesis {
             grid = grid.child(render_card(idx, e, cx));
         }
@@ -2994,7 +2736,11 @@ fn render_incarnon_body(
     }
 
     if !native.is_empty() {
-        let mut grid = div().w_full().grid().grid_cols(2).gap(px(8.0));
+        let mut grid = div()
+            .w_full()
+            .grid()
+            .grid_cols(inc_cols.min(native.len() as u16))
+            .gap(px(8.0));
         for (idx, e) in native {
             grid = grid.child(render_card(idx, e, cx));
         }

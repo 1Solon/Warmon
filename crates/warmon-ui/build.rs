@@ -115,7 +115,23 @@ fn main() {
 
     let out_dir = env::var("OUT_DIR").expect("OUT_DIR");
     fs::write(Path::new(&out_dir).join("i18n_keys.rs"), generated).expect("write i18n_keys.rs");
+
+    embed_windows_icon();
 }
+
+#[cfg(windows)]
+fn embed_windows_icon() {
+    println!("cargo:rerun-if-changed=assets/warmon.rc");
+    println!("cargo:rerun-if-changed=assets/warmon.ico");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        embed_resource::compile("assets/warmon.rc", embed_resource::NONE)
+            .manifest_optional()
+            .expect("compile Windows application icon resource");
+    }
+}
+
+#[cfg(not(windows))]
+fn embed_windows_icon() {}
 
 fn extract_placeholders(val: &str, file: &str, line_no: usize) -> BTreeSet<String> {
     let mut vars = BTreeSet::new();

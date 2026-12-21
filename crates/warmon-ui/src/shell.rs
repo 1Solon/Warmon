@@ -18,8 +18,9 @@ use warmon_app::{AppCommand, AppEvent, AppHandle, WikiSearchMode, WikiSearchResu
 use warmon_domain::{AppConfig, InventorySource, NavEntry, SidebarSize, SidebarState};
 
 use crate::components::{
-    InspectorTarget, inspector_modal_title, page_header, page_header_with_icon,
-    render_inspector_body, status_pill, tinted_svg, ui_icon, vertical_scrollbar,
+    ButtonVariant, InspectorTarget, action_button, compact_action_button, filter_chip, ghost_tab,
+    icon_button, inspector_modal_title, render_inspector_body, status_pill, tinted_svg_sized,
+    toolbar_button, toolbar_row, ui_icon, vertical_scrollbar, view_header,
 };
 use crate::i18n::{I18n, MsgKey};
 use crate::nav::{nav_icon, nav_look, predecode_nav_icons};
@@ -27,7 +28,7 @@ use crate::router::{
     MarketTab, Route, RouteHistory, RunAnalysisTab, SettingsCategory, StatsTab, WorldTab,
 };
 use crate::store::UiStore;
-use crate::theme::{HexColor, WarMonTheme};
+use crate::theme::WarMonTheme;
 use crate::views::{
     ViewStates, dashboard, foundry, inventory, market, market_analysis, mastery, missions, relics,
     rivens, run_analysis, settings, setup, stats, syndicates, wiki, world,
@@ -379,15 +380,28 @@ impl ShellRoot {
         .detach();
     }
 
-    pub fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
-        self.history.push(route);
-        self.command_palette_open = false;
+    fn has_open_view_popovers(&self) -> bool {
+        self.view_states.inventory.filters_open
+            || self.view_states.inventory.sort_menu_open
+            || self.view_states.foundry.filters_open
+            || self.view_states.mastery.filters_open
+            || self.view_states.mastery.sort_menu_open
+            || self.view_states.mastery.details_open
+    }
+
+    fn close_view_popovers(&mut self) {
         self.view_states.inventory.filters_open = false;
         self.view_states.inventory.sort_menu_open = false;
         self.view_states.foundry.filters_open = false;
         self.view_states.mastery.filters_open = false;
         self.view_states.mastery.sort_menu_open = false;
         self.view_states.mastery.details_open = false;
+    }
+
+    pub fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
+        self.history.push(route);
+        self.command_palette_open = false;
+        self.close_view_popovers();
         self.main_scroll.set_offset(gpui::Point::default());
         self.sync_clock_subscription(cx);
         cx.notify();
@@ -409,12 +423,7 @@ impl ShellRoot {
 
     pub fn open_inspector(&mut self, target: InspectorTarget, cx: &mut Context<Self>) {
         self.notifications_open = false;
-        self.view_states.inventory.filters_open = false;
-        self.view_states.inventory.sort_menu_open = false;
-        self.view_states.foundry.filters_open = false;
-        self.view_states.mastery.filters_open = false;
-        self.view_states.mastery.sort_menu_open = false;
-        self.view_states.mastery.details_open = false;
+        self.close_view_popovers();
         self.inspector_scroll.set_offset(gpui::Point::default());
         self.inspector = Some(target);
         cx.notify();
@@ -513,109 +522,60 @@ impl ShellRoot {
         }
     }
 
-    fn render_search_box(input: &Entity<InputState>, theme: &WarMonTheme) -> AnyElement {
-        div()
+    fn render_search_box(
+        input: &Entity<InputState>,
+        clear_btn: Option<AnyElement>,
+        theme: &WarMonTheme,
+    ) -> AnyElement {
+        let mut box_el = div()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(6.0))
+            .h(px(36.0))
             .px(px(10.0))
-            .py(px(2.0))
-            .rounded(px(8.0))
-            .bg(theme.palette.elevated.to_gpui_rgb())
+            .bg(theme.bg_deep().to_gpui_rgb())
             .border_1()
             .border_color(theme.palette.border.to_gpui_rgb())
             .child(ui_icon(IconName::Search, 14.0, theme.palette.muted))
-            .child(div().flex_1().child(Input::new(input).appearance(false)))
-            .into_any_element()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(input).appearance(false)),
+            );
+        if let Some(btn) = clear_btn {
+            box_el = box_el.child(btn);
+        }
+        box_el.into_any_element()
     }
 
-    fn render_inventory_search_box(
-        &self,
+    fn render_clearable_search_box(
+        input: &Entity<InputState>,
+        clear_id: &'static str,
+        has_query: bool,
         theme: &WarMonTheme,
+        on_clear: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let has_query = !self.view_states.inventory.search_query.is_empty();
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .h(px(36.0))
-            .px(px(10.0))
-            .bg(theme.bg_deep().to_gpui_rgb())
-            .border_1()
-            .border_color(theme.palette.border.to_gpui_rgb())
-            .child(ui_icon(IconName::Search, 14.0, theme.palette.muted))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Input::new(&self.inv_search).appearance(false)),
-            )
-            .child(
-                div()
-                    .id("inv-search-clear")
-                    .cursor_pointer()
-                    .flex_shrink_0()
-                    .p(px(3.0))
-                    .hover(|s| s.bg(theme.bg_hover().to_gpui_rgb()))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.clear_inventory_search(window, cx);
-                    }))
-                    .child(ui_icon(
-                        IconName::Trash,
-                        13.0,
-                        if has_query {
-                            theme.palette.foreground
-                        } else {
-                            theme.palette.muted
-                        },
-                    )),
-            )
-            .into_any_element()
-    }
-
-    fn render_mastery_search_box(&self, theme: &WarMonTheme, cx: &mut Context<Self>) -> AnyElement {
-        let has_query = !self.view_states.mastery.search_query.is_empty();
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .h(px(36.0))
-            .px(px(10.0))
-            .bg(theme.bg_deep().to_gpui_rgb())
-            .border_1()
-            .border_color(theme.palette.border.to_gpui_rgb())
-            .child(ui_icon(IconName::Search, 14.0, theme.palette.muted))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Input::new(&self.mastery_search).appearance(false)),
-            )
-            .child(
-                div()
-                    .id("mastery-search-clear")
-                    .cursor_pointer()
-                    .flex_shrink_0()
-                    .p(px(3.0))
-                    .hover(|s| s.bg(theme.bg_hover().to_gpui_rgb()))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.clear_mastery_search(window, cx);
-                    }))
-                    .child(ui_icon(
-                        IconName::Trash,
-                        13.0,
-                        if has_query {
-                            theme.palette.foreground
-                        } else {
-                            theme.palette.muted
-                        },
-                    )),
-            )
-            .into_any_element()
+        let clear_btn = icon_button(
+            clear_id,
+            IconName::X,
+            13.0,
+            22.0,
+            if has_query {
+                theme.palette.foreground
+            } else {
+                theme.palette.muted
+            },
+            false,
+            theme,
+        )
+        .on_click(cx.listener(move |this, _, window, cx| {
+            on_clear(this, window, cx);
+        }))
+        .into_any_element();
+        Self::render_search_box(input, Some(clear_btn), theme)
     }
 
     fn render_inventory_source_bar(
@@ -641,62 +601,31 @@ impl ShellRoot {
         for (src, lbl) in sources {
             let is_active = src == active_src;
             row = row.child(
-                div()
-                    .id(format!("{id_prefix}-src-{src:?}"))
-                    .cursor_pointer()
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(7.0))
-                    .bg(if is_active {
-                        theme.palette.primary.with_alpha(0.18)
-                    } else {
-                        theme.palette.elevated.to_hsla()
-                    })
-                    .border_1()
-                    .border_color(if is_active {
-                        theme.palette.primary.with_alpha(0.50)
-                    } else {
-                        theme.palette.border.to_hsla()
-                    })
-                    .text_color(if is_active {
-                        theme.palette.primary.to_gpui_rgb()
-                    } else {
-                        theme.palette.foreground.to_gpui_rgb()
-                    })
-                    .text_xs()
-                    .font_weight(if is_active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .on_click(cx.listener(move |this, _, _, _| {
-                        this.app.dispatch(AppCommand::SetInventorySource(src));
-                    }))
-                    .child(lbl),
+                filter_chip(
+                    format!("{id_prefix}-src-{src:?}"),
+                    lbl,
+                    None,
+                    is_active,
+                    theme,
+                )
+                .on_click(cx.listener(move |this, _, _, _| {
+                    this.app.dispatch(AppCommand::SetInventorySource(src));
+                })),
             );
         }
         row = row.child(
-            div()
-                .id(format!("{id_prefix}-sync-now"))
-                .cursor_pointer()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(5.0))
-                .px(px(10.0))
-                .py(px(5.0))
-                .rounded(px(7.0))
-                .bg(theme.palette.accent.with_alpha(0.18))
-                .border_1()
-                .border_color(theme.palette.accent.with_alpha(0.45))
-                .text_color(theme.palette.accent.to_gpui_rgb())
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .on_click(cx.listener(|this, _, _, _| {
-                    this.app.dispatch(AppCommand::SyncInventoryNow);
-                }))
-                .child(ui_icon(IconName::RefreshCw, 12.0, theme.palette.accent))
-                .child("Sync Now"),
+            compact_action_button(
+                format!("{id_prefix}-sync-now"),
+                "Sync Now",
+                Some(ui_icon(IconName::RefreshCw, 12.0, theme.palette.primary)),
+                ButtonVariant::Primary,
+                theme,
+            )
+            .h(px(28.0))
+            .px(px(10.0))
+            .on_click(cx.listener(|this, _, _, _| {
+                this.app.dispatch(AppCommand::SyncInventoryNow);
+            })),
         );
 
         let game_txt = if let Some(pid) = tel.telemetry_health.game_pid {
@@ -713,10 +642,9 @@ impl ShellRoot {
             .justify_between()
             .gap(px(10.0))
             .p(px(12.0))
-            .rounded(px(10.0))
             .bg(theme.palette.surface.to_gpui_rgb())
             .border_1()
-            .border_color(theme.palette.border.to_gpui_rgb())
+            .border_color(theme.hairline_border())
             .child(row)
             .child(
                 div()
@@ -772,7 +700,7 @@ impl ShellRoot {
                 theme.palette.elevated.to_gpui_rgb()
             };
             let hover_fg = if is_close {
-                HexColor(0x00FF_FFFF).to_gpui_rgb()
+                theme.on_danger().to_gpui_rgb()
             } else {
                 theme.palette.foreground.to_gpui_rgb()
             };
@@ -803,39 +731,44 @@ impl ShellRoot {
                 .child(icon)
         };
 
-        // Minimal Crest + Accent Bars wordmark: Lotus emblem + gold `War` / `Mon` with 2px bars.
+        // Stacked Warframe Monitor wordmark: `WARFRAME` with a stylized Orokin gold Lotus-wing `W`
+        // above smaller, darker, centered `MONITOR`.
         let gold = theme.palette.primary;
-        let highlight_col = |seg: &'static str| {
+        let wf_fg = theme.palette.foreground.to_gpui_rgb();
+        let monitor_fg = theme.palette.muted.with_alpha(0.72);
+        let wf_letter = |ch: &'static str| {
             div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .text_sm()
-                        .line_height(px(15.0))
-                        .font_weight(FontWeight::EXTRA_BOLD)
-                        .text_color(gold.to_gpui_rgb())
-                        .child(seg),
-                )
-                .child(div().w(px(14.0)).h(px(2.0)).bg(gold.to_gpui_rgb()))
+                .text_size(px(13.0))
+                .line_height(px(13.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(wf_fg)
+                .child(ch)
         };
-        let muted_seg = |seg: &'static str, right_gap: f32| {
-            div()
-                .mr(px(right_gap))
-                .text_sm()
-                .line_height(px(15.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.palette.foreground.with_alpha(0.52))
-                .child(seg)
-        };
+        let wf_w = div()
+            .flex()
+            .items_center()
+            .pt(px(0.5))
+            .child(tinted_svg_sized("nav/warframe_w.svg", 15.0, 11.0, gold));
+
+        let mut monitor_row = div().flex().flex_row().items_center().gap(px(2.0));
+        for ch in ["M", "O", "N", "I", "T", "O", "R"] {
+            monitor_row = monitor_row.child(
+                div()
+                    .text_size(px(7.5))
+                    .line_height(px(8.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(monitor_fg)
+                    .child(ch),
+            );
+        }
 
         let wordmark = div()
             .flex()
-            .flex_row()
+            .flex_col()
             .items_center()
-            .gap(px(8.0))
+            .justify_center()
+            .gap(px(1.5))
+            .pt(px(1.0))
             .h_full()
             .px(px(14.0))
             .flex_shrink_0()
@@ -847,19 +780,22 @@ impl ShellRoot {
                     }
                 })
             })
-            .child(tinted_svg("nav/lotus_crest.svg", 16.0, gold))
             .child(
                 div()
                     .flex()
                     .flex_row()
-                    .items_start()
-                    .gap(px(1.0))
-                    .pt(px(2.0))
-                    .child(highlight_col("War"))
-                    .child(muted_seg("frame", 2.0))
-                    .child(highlight_col("Mon"))
-                    .child(muted_seg("itor", 0.0)),
-            );
+                    .items_center()
+                    .gap(px(1.5))
+                    .child(wf_w)
+                    .child(wf_letter("A"))
+                    .child(wf_letter("R"))
+                    .child(wf_letter("F"))
+                    .child(wf_letter("R"))
+                    .child(wf_letter("A"))
+                    .child(wf_letter("M"))
+                    .child(wf_letter("E")),
+            )
+            .child(monitor_row);
 
         let nav_btn = |id: &'static str, icon: IconName, enabled: bool| {
             let fg_active = theme.palette.foreground.with_alpha(0.82);
@@ -888,12 +824,7 @@ impl ShellRoot {
                 d.on_click(cx.listener(|this, _, _, cx| {
                     if this.history.back().is_some() {
                         this.command_palette_open = false;
-                        this.view_states.inventory.filters_open = false;
-                        this.view_states.inventory.sort_menu_open = false;
-                        this.view_states.foundry.filters_open = false;
-                        this.view_states.mastery.filters_open = false;
-                        this.view_states.mastery.sort_menu_open = false;
-                        this.view_states.mastery.details_open = false;
+                        this.close_view_popovers();
                         this.main_scroll.set_offset(gpui::Point::default());
                         this.sync_clock_subscription(cx);
                         cx.notify();
@@ -906,12 +837,7 @@ impl ShellRoot {
                 d.on_click(cx.listener(|this, _, _, cx| {
                     if this.history.forward().is_some() {
                         this.command_palette_open = false;
-                        this.view_states.inventory.filters_open = false;
-                        this.view_states.inventory.sort_menu_open = false;
-                        this.view_states.foundry.filters_open = false;
-                        this.view_states.mastery.filters_open = false;
-                        this.view_states.mastery.sort_menu_open = false;
-                        this.view_states.mastery.details_open = false;
+                        this.close_view_popovers();
                         this.main_scroll.set_offset(gpui::Point::default());
                         this.sync_clock_subscription(cx);
                         cx.notify();
@@ -1075,7 +1001,7 @@ impl ShellRoot {
             .gap(px(2.0))
             .p(px(8.0))
             .border_t_1()
-            .border_color(theme.palette.border.to_gpui_rgb())
+            .border_color(theme.hairline_border())
             .child(settings_btn);
 
         // The grip overlays the panel's right edge, so the **Rail** stays exactly 64px.
@@ -1115,50 +1041,6 @@ impl ShellRoot {
             .child(footer)
             .child(grip)
             .into_any_element()
-    }
-
-    fn render_tab_pill(
-        id: String,
-        label: String,
-        active: bool,
-        theme: &WarMonTheme,
-    ) -> gpui::Stateful<gpui::Div> {
-        div()
-            .id(id)
-            .cursor_pointer()
-            .px(px(12.0))
-            .py(px(6.0))
-            .rounded(px(7.0))
-            .bg(if active {
-                theme.palette.primary.with_alpha(0.18)
-            } else {
-                theme.palette.surface.to_hsla()
-            })
-            .border_1()
-            .border_color(if active {
-                theme.palette.primary.with_alpha(0.45)
-            } else {
-                theme.palette.border.to_hsla()
-            })
-            .text_xs()
-            .font_weight(if active {
-                FontWeight::SEMIBOLD
-            } else {
-                FontWeight::MEDIUM
-            })
-            .text_color(if active {
-                theme.palette.primary.to_gpui_rgb()
-            } else {
-                theme.palette.foreground.to_gpui_rgb()
-            })
-            .hover(|s| {
-                if active {
-                    s
-                } else {
-                    s.bg(theme.palette.elevated.to_gpui_rgb())
-                }
-            })
-            .child(label)
     }
 
     fn render_active_view(
@@ -1212,34 +1094,34 @@ impl ShellRoot {
                             .flex_row()
                             .gap(px(8.0))
                             .child(
-                                div()
-                                    .id("setup-prev")
-                                    .cursor_pointer()
-                                    .px(px(14.0))
-                                    .py(px(7.0))
-                                    .rounded(px(7.0))
-                                    .bg(theme.palette.elevated.to_gpui_rgb())
-                                    .border_1()
-                                    .border_color(theme.palette.border.to_gpui_rgb())
-                                    .text_xs()
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                action_button(
+                                    "setup-prev",
+                                    self.i18n.t(MsgKey::ActionBack),
+                                    None,
+                                    ButtonVariant::Secondary,
+                                    theme,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
                                         this.setup_step = this.setup_step.saturating_sub(1);
                                         cx.notify();
-                                    }))
-                                    .child(self.i18n.t(MsgKey::ActionBack).to_owned()),
+                                    },
+                                )),
                             )
                             .child(
-                                div()
-                                    .id("setup-next")
-                                    .cursor_pointer()
-                                    .px(px(14.0))
-                                    .py(px(7.0))
-                                    .rounded(px(7.0))
-                                    .bg(theme.palette.primary.to_gpui_rgb())
-                                    .text_color(theme.palette.background.to_gpui_rgb())
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                action_button(
+                                    "setup-next",
+                                    if self.setup_step < 3 {
+                                        self.i18n.t(MsgKey::ActionNext)
+                                    } else {
+                                        self.i18n.t(MsgKey::ActionFinish)
+                                    },
+                                    None,
+                                    ButtonVariant::Primary,
+                                    theme,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
                                         if this.setup_step < 3 {
                                             this.setup_step += 1;
                                             cx.notify();
@@ -1252,12 +1134,8 @@ impl ShellRoot {
                                             )));
                                             this.navigate(dest, cx);
                                         }
-                                    }))
-                                    .child(if self.setup_step < 3 {
-                                        self.i18n.t(MsgKey::ActionNext).to_owned()
-                                    } else {
-                                        self.i18n.t(MsgKey::ActionFinish).to_owned()
-                                    }),
+                                    },
+                                )),
                             ),
                     )
                     .into_any_element();
@@ -1274,51 +1152,57 @@ impl ShellRoot {
                     .flex()
                     .flex_row()
                     .flex_wrap()
-                    .gap(px(8.0))
+                    .gap(px(4.0))
                     .items_center();
                 for (t, lbl) in tabs {
                     bar = bar.child(
-                        Self::render_tab_pill(
-                            format!("world-tab-{lbl}"),
-                            lbl.to_owned(),
-                            t == tab,
-                            theme,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.navigate(Route::World { tab: t }, cx);
-                        })),
+                        ghost_tab(format!("world-tab-{lbl}"), lbl, None, t == tab, theme).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.navigate(Route::World { tab: t }, cx);
+                            }),
+                        ),
                     );
                 }
-                let refresh_btn = div()
-                    .id("world-refresh")
-                    .cursor_pointer()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(5.0))
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(7.0))
-                    .bg(theme.palette.elevated.to_gpui_rgb())
-                    .border_1()
-                    .border_color(theme.palette.border.to_gpui_rgb())
-                    .text_xs()
-                    .on_click(cx.listener(|this, _, _, _| {
-                        this.app.dispatch(AppCommand::RefreshWorldState);
-                    }))
-                    .child(ui_icon(IconName::RefreshCw, 12.0, theme.palette.accent))
-                    .child(self.i18n.t(MsgKey::ActionRefresh).to_owned())
-                    .into_any_element();
+                let refresh_btn = toolbar_button(
+                    "world-refresh",
+                    self.i18n.t(MsgKey::ActionRefresh),
+                    Some(ui_icon(IconName::RefreshCw, 13.0, theme.palette.foreground)),
+                    None,
+                    false,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, _| {
+                    this.app.dispatch(AppCommand::RefreshWorldState);
+                }))
+                .into_any_element();
 
-                let dailies_search_slot = Self::render_search_box(&self.dailies_search, theme);
+                let dailies_search_slot = Self::render_clearable_search_box(
+                    &self.dailies_search,
+                    "dailies-search-clear",
+                    !self.view_states.world.dailies_search_query.is_empty(),
+                    theme,
+                    |this, window, cx| {
+                        this.view_states.world.dailies_search_query.clear();
+                        this.dailies_search
+                            .update(cx, |state, cx| state.set_value("", window, cx));
+                        cx.notify();
+                    },
+                    cx,
+                );
                 let dailies_custom_slot = div()
-                    .px(px(8.0))
-                    .py(px(2.0))
-                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .h(px(32.0))
+                    .px(px(10.0))
                     .bg(theme.bg_deep().to_gpui_rgb())
                     .border_1()
-                    .border_color(theme.hairline_border())
-                    .child(Input::new(&self.dailies_custom_input).appearance(false))
+                    .border_color(theme.palette.border.to_gpui_rgb())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.dailies_custom_input).appearance(false)),
+                    )
                     .into_any_element();
                 let (world_body, icon_keys) = world::render_world_view(
                     tab,
@@ -1336,15 +1220,13 @@ impl ShellRoot {
                 let el = div()
                     .flex()
                     .flex_col()
-                    .gap(px(14.0))
-                    .child(page_header_with_icon(
-                        nav_icon(&catalog_state, NavEntry::World, 22.0, theme.palette.primary),
-                        "World State & Timers",
-                        "Live planetary cycles, Void Fissures, Arbitration schedule, Dailies, and Baro Ki'Teer",
+                    .gap(px(10.0))
+                    .child(view_header("World State", None, theme))
+                    .child(toolbar_row(
+                        bar.into_any_element(),
                         Some(refresh_btn),
                         theme,
                     ))
-                    .child(bar)
                     .child(world_body)
                     .into_any_element();
                 (el, icon_keys)
@@ -1355,23 +1237,34 @@ impl ShellRoot {
                     (WikiSearchMode::Place, self.i18n.t(MsgKey::WikiModePlace)),
                     (WikiSearchMode::Enemy, self.i18n.t(MsgKey::WikiModeEnemy)),
                 ];
-                let mut bar = div().flex().flex_row().gap(px(8.0));
+                let mut bar = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.0));
                 for (m, lbl) in modes {
                     bar = bar.child(
-                        Self::render_tab_pill(
-                            format!("wiki-mode-{lbl}"),
-                            lbl.to_owned(),
-                            m == mode,
-                            theme,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.navigate(Route::Wiki { mode: m }, cx);
-                            let q = this.wiki_search.read(cx).value().to_string();
-                            this.trigger_wiki_search(q, cx);
-                        })),
+                        ghost_tab(format!("wiki-mode-{lbl}"), lbl, None, m == mode, theme)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.navigate(Route::Wiki { mode: m }, cx);
+                                let q = this.wiki_search.read(cx).value().to_string();
+                                this.trigger_wiki_search(q, cx);
+                            })),
                     );
                 }
-                let search_slot = Self::render_search_box(&self.wiki_search, theme);
+                let search_slot = Self::render_clearable_search_box(
+                    &self.wiki_search,
+                    "wiki-search-clear",
+                    !self.wiki_result.query.is_empty(),
+                    theme,
+                    |this, window, cx| {
+                        this.wiki_search
+                            .update(cx, |state, cx| state.set_value("", window, cx));
+                        this.trigger_wiki_search(String::new(), cx);
+                    },
+                    cx,
+                );
                 let (wiki_el, icons) = wiki::render_wiki_view(
                     mode,
                     &catalog_state,
@@ -1384,15 +1277,9 @@ impl ShellRoot {
                 let el = div()
                     .flex()
                     .flex_col()
-                    .gap(px(14.0))
-                    .child(page_header_with_icon(
-                        nav_icon(&catalog_state, NavEntry::Wiki, 22.0, theme.palette.primary),
-                        "Offline Wiki & Drop Tables",
-                        "Instant local FTS5 search across items, relics, mission rotations, and enemy drops",
-                        None,
-                        theme,
-                    ))
-                    .child(bar)
+                    .gap(px(10.0))
+                    .child(view_header("Offline Wiki", None, theme))
+                    .child(toolbar_row(bar.into_any_element(), None, theme))
                     .child(wiki_el)
                     .into_any_element();
                 (el, icons)
@@ -1424,12 +1311,18 @@ impl ShellRoot {
                         self.i18n.t(MsgKey::SettingsCatAbout),
                     ),
                 ];
-                let mut bar = div().flex().flex_row().flex_wrap().gap(px(6.0));
+                let mut bar = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.0));
                 for (c, lbl) in cats {
                     bar = bar.child(
-                        Self::render_tab_pill(
+                        ghost_tab(
                             format!("settings-cat-{lbl}"),
-                            lbl.to_owned(),
+                            lbl,
+                            None,
                             c == category,
                             theme,
                         )
@@ -1441,15 +1334,9 @@ impl ShellRoot {
                 let mut col = div()
                     .flex()
                     .flex_col()
-                    .gap(px(14.0))
-                    .child(page_header(
-                        IconName::Settings,
-                        "Settings",
-                        "Configure WarMon appearance, read-only inventory sync, overlays, notifications, and diagnostics",
-                        None,
-                        theme,
-                    ))
-                    .child(bar);
+                    .gap(px(10.0))
+                    .child(view_header("Settings", None, theme))
+                    .child(toolbar_row(bar.into_any_element(), None, theme));
                 if category == SettingsCategory::Inventory {
                     col = col.child(Self::render_inventory_source_bar(
                         "settings-inv",
@@ -1484,7 +1371,14 @@ impl ShellRoot {
                 Vec::new(),
             ),
             Route::Inventory => {
-                let search_slot = self.render_inventory_search_box(theme, cx);
+                let search_slot = Self::render_clearable_search_box(
+                    &self.inv_search,
+                    "inv-search-clear",
+                    !self.view_states.inventory.search_query.is_empty(),
+                    theme,
+                    Self::clear_inventory_search,
+                    cx,
+                );
                 let (inv_el, icons) = inventory::render_inventory_view(
                     &inv_state,
                     &catalog_state,
@@ -1517,7 +1411,23 @@ impl ShellRoot {
                 }
             }
             Route::Foundry => {
-                let search_slot = Self::render_search_box(&self.foundry_search, theme);
+                let search_slot = Self::render_clearable_search_box(
+                    &self.foundry_search,
+                    "foundry-search-clear",
+                    !self.view_states.foundry.search_query.is_empty(),
+                    theme,
+                    |this, window, cx| {
+                        this.view_states.foundry.search_query.clear();
+                        this.view_states
+                            .foundry
+                            .scroll_handle
+                            .scroll_to_item(0, ScrollStrategy::Top);
+                        this.foundry_search
+                            .update(cx, |state, cx| state.set_value("", window, cx));
+                        cx.notify();
+                    },
+                    cx,
+                );
                 foundry::render_foundry_view(
                     &inv_state,
                     &catalog_state,
@@ -1532,7 +1442,14 @@ impl ShellRoot {
                 )
             }
             Route::Mastery => {
-                let search_slot = self.render_mastery_search_box(theme, cx);
+                let search_slot = Self::render_clearable_search_box(
+                    &self.mastery_search,
+                    "mastery-search-clear",
+                    !self.view_states.mastery.search_query.is_empty(),
+                    theme,
+                    Self::clear_mastery_search,
+                    cx,
+                );
                 mastery::render_mastery_view(
                     &inv_state,
                     &catalog_state,
@@ -1563,7 +1480,23 @@ impl ShellRoot {
                 Vec::new(),
             ),
             Route::Relics => {
-                let search_slot = Self::render_search_box(&self.relics_search, theme);
+                let search_slot = Self::render_clearable_search_box(
+                    &self.relics_search,
+                    "relics-search-clear",
+                    !self.view_states.relics.search_query.is_empty(),
+                    theme,
+                    |this, window, cx| {
+                        this.view_states.relics.search_query.clear();
+                        this.view_states
+                            .relics
+                            .scroll_handle
+                            .scroll_to_item(0, ScrollStrategy::Top);
+                        this.relics_search
+                            .update(cx, |state, cx| state.set_value("", window, cx));
+                        cx.notify();
+                    },
+                    cx,
+                );
                 (
                     relics::render_relics_view(
                         &inv_state,
@@ -1578,7 +1511,23 @@ impl ShellRoot {
                 )
             }
             Route::Rivens => {
-                let search_slot = Self::render_search_box(&self.rivens_search, theme);
+                let search_slot = Self::render_clearable_search_box(
+                    &self.rivens_search,
+                    "rivens-search-clear",
+                    !self.view_states.rivens.search_query.is_empty(),
+                    theme,
+                    |this, window, cx| {
+                        this.view_states.rivens.search_query.clear();
+                        this.view_states
+                            .rivens
+                            .scroll_handle
+                            .scroll_to_item(0, ScrollStrategy::Top);
+                        this.rivens_search
+                            .update(cx, |state, cx| state.set_value("", window, cx));
+                        cx.notify();
+                    },
+                    cx,
+                );
                 (
                     rivens::render_rivens_view(
                         &inv_state,
@@ -1600,21 +1549,39 @@ impl ShellRoot {
                     (MarketTab::MyRivens, "My Rivens"),
                     (MarketTab::Alerts, "Alerts"),
                 ];
-                let mut bar = div().flex().flex_row().flex_wrap().gap(px(6.0));
+                let mut bar = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.0));
                 for (t, lbl) in tabs {
                     bar = bar.child(
-                        Self::render_tab_pill(
-                            format!("mkt-tab-{lbl}"),
-                            lbl.to_owned(),
-                            t == tab,
-                            theme,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.navigate(Route::Market { tab: t }, cx);
-                        })),
+                        ghost_tab(format!("mkt-tab-{lbl}"), lbl, None, t == tab, theme).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.navigate(Route::Market { tab: t }, cx);
+                            }),
+                        ),
                     );
                 }
-                let search_slot = Self::render_search_box(&self.market_search, theme);
+                let search_slot = Self::render_clearable_search_box(
+                    &self.market_search,
+                    "market-search-clear",
+                    !self.view_states.market_search.is_empty(),
+                    theme,
+                    |this, window, cx| {
+                        this.view_states.market_search.clear();
+                        this.view_states
+                            .market_browse_scroll
+                            .scroll_to_item(0, ScrollStrategy::Top);
+                        this.market_search
+                            .update(cx, |state, cx| state.set_value("", window, cx));
+                        cx.notify();
+                    },
+                    cx,
+                );
+                let toolbar_right = (tab == MarketTab::Browse)
+                    .then(|| div().w(px(260.0)).child(search_slot).into_any_element());
                 let (mkt_el, icons) = market::render_market_view(
                     tab,
                     &mkt_state,
@@ -1623,23 +1590,19 @@ impl ShellRoot {
                     &alerts_state,
                     &self.view_states.market_search,
                     &self.view_states.market_browse_scroll,
-                    search_slot,
                     content_width_px,
                     theme,
                     cx,
                 );
                 let el = div()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
                     .flex()
                     .flex_col()
-                    .gap(px(14.0))
-                    .child(page_header_with_icon(
-                        nav_icon(&catalog_state, NavEntry::Market, 22.0, theme.palette.primary),
-                        "Warframe.Market",
-                        "Browse tradables, manage inventory-backed orders, and monitor market alerts",
-                        None,
-                        theme,
-                    ))
-                    .child(bar)
+                    .gap(px(10.0))
+                    .child(view_header("Warframe.Market", None, theme))
+                    .child(toolbar_row(bar.into_any_element(), toolbar_right, theme))
                     .child(mkt_el)
                     .into_any_element();
                 (el, icons)
@@ -1660,32 +1623,27 @@ impl ShellRoot {
                     (StatsTab::Tracking, "Wealth Tracking"),
                     (StatsTab::Personal, "Personal & Loadout"),
                 ];
-                let mut bar = div().flex().flex_row().gap(px(6.0));
+                let mut bar = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.0));
                 for (t, lbl) in tabs {
                     bar = bar.child(
-                        Self::render_tab_pill(
-                            format!("stats-tab-{lbl}"),
-                            lbl.to_owned(),
-                            t == tab,
-                            theme,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.navigate(Route::Stats { tab: t }, cx);
-                        })),
+                        ghost_tab(format!("stats-tab-{lbl}"), lbl, None, t == tab, theme).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.navigate(Route::Stats { tab: t }, cx);
+                            }),
+                        ),
                     );
                 }
                 let el = div()
                     .flex()
                     .flex_col()
-                    .gap(px(14.0))
-                    .child(page_header_with_icon(
-                        nav_icon(&catalog_state, NavEntry::Stats, 22.0, theme.palette.primary),
-                        "Stats & Wealth History",
-                        "Gap-honest daily wealth tracking, anti-double-count trades, and active loadout showcase",
-                        None,
-                        theme,
-                    ))
-                    .child(bar)
+                    .gap(px(10.0))
+                    .child(view_header("Stats & Wealth", None, theme))
+                    .child(toolbar_row(bar.into_any_element(), None, theme))
                     .child(stats::render_stats_view(
                         tab,
                         &inv_state,
@@ -1702,39 +1660,34 @@ impl ShellRoot {
                     (RunAnalysisTab::Arbitrations, "Arbitrations"),
                     (RunAnalysisTab::ProfitTaker, "Profit-Taker"),
                 ];
-                let mut bar = div().flex().flex_row().gap(px(6.0));
+                let mut bar = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.0));
                 for (t, lbl) in tabs {
                     bar = bar.child(
-                        Self::render_tab_pill(
-                            format!("runs-tab-{lbl}"),
-                            lbl.to_owned(),
-                            t == tab,
-                            theme,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.navigate(
-                                Route::RunAnalysis {
-                                    tab: t,
-                                    run_id: None,
-                                    node_filter: None,
-                                },
-                                cx,
-                            );
-                        })),
+                        ghost_tab(format!("runs-tab-{lbl}"), lbl, None, t == tab, theme).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.navigate(
+                                    Route::RunAnalysis {
+                                        tab: t,
+                                        run_id: None,
+                                        node_filter: None,
+                                    },
+                                    cx,
+                                );
+                            }),
+                        ),
                     );
                 }
                 let el = div()
                     .flex()
                     .flex_col()
-                    .gap(px(14.0))
-                    .child(page_header_with_icon(
-                        nav_icon(&catalog_state, NavEntry::RunAnalysis, 22.0, theme.palette.primary),
-                        "Run Analysis",
-                        "Host-only Arbitration Vitus Luck analytics and Profit-Taker 4-phase splits",
-                        None,
-                        theme,
-                    ))
-                    .child(bar)
+                    .gap(px(10.0))
+                    .child(view_header("Run Analysis", None, theme))
+                    .child(toolbar_row(bar.into_any_element(), None, theme))
                     .child(run_analysis::render_run_analysis_view(
                         tab,
                         &runs_state,
@@ -1785,8 +1738,7 @@ impl ShellRoot {
                     .gap(px(10.0))
                     .px(px(10.0))
                     .py(px(7.0))
-                    .rounded(px(7.0))
-                    .hover(|s| s.bg(theme.palette.elevated.to_gpui_rgb()))
+                    .hover(|s| s.bg(theme.bg_hover().to_gpui_rgb()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.navigate(route.clone(), cx);
                     }))
@@ -1832,23 +1784,27 @@ impl ShellRoot {
                             .flex_row()
                             .items_center()
                             .gap(px(8.0))
+                            .child(div().flex_1().child(Self::render_search_box(
+                                &self.palette_search,
+                                None,
+                                theme,
+                            )))
                             .child(
-                                div()
-                                    .flex_1()
-                                    .child(Self::render_search_box(&self.palette_search, theme)),
-                            )
-                            .child(
-                                div()
-                                    .id("pal-close")
-                                    .cursor_pointer()
-                                    .p(px(6.0))
-                                    .rounded(px(6.0))
-                                    .bg(theme.palette.elevated.to_gpui_rgb())
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                icon_button(
+                                    "pal-close",
+                                    IconName::X,
+                                    14.0,
+                                    36.0,
+                                    theme.palette.muted,
+                                    true,
+                                    theme,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
                                         this.command_palette_open = false;
                                         cx.notify();
-                                    }))
-                                    .child(ui_icon(IconName::X, 14.0, theme.palette.muted)),
+                                    },
+                                )),
                             ),
                     )
                     .child(
@@ -1878,8 +1834,10 @@ impl Render for ShellRoot {
         } else {
             self.sidebar_size().width_px()
         };
+        let owns_scroll = route_owns_scroll(self.history.current());
+        let horizontal_chrome = if owns_scroll { 40.0 } else { 48.0 };
         let content_width_px =
-            (f32::from(window.viewport_size().width) - sidebar_w - 40.0).max(320.0);
+            (f32::from(window.viewport_size().width) - sidebar_w - horizontal_chrome).max(320.0);
 
         let (active_view_el, missing_icons) = self.render_active_view(content_width_px, &theme, cx);
         if !missing_icons.is_empty() {
@@ -1912,7 +1870,7 @@ impl Render for ShellRoot {
 
         // Virtualized card-list views manage their own bounded `uniform_list` viewport so headers
         // stay pinned and rows load/unload on scroll; other views use a native scrollable container.
-        let content = if route_owns_scroll(self.history.current()) {
+        let content = if owns_scroll {
             div()
                 .id("main-content-fixed")
                 .flex_1()
@@ -1947,7 +1905,7 @@ impl Render for ShellRoot {
                         .pb(px(20.0))
                         .child(active_view_el),
                 )
-                .child(vertical_scrollbar(&self.main_scroll, &theme, false))
+                .child(vertical_scrollbar(&self.main_scroll, &theme, true))
         };
         body = body.child(content);
 
@@ -1979,19 +1937,8 @@ impl Render for ShellRoot {
                     } else if this.notifications_open {
                         this.notifications_open = false;
                         cx.notify();
-                    } else if this.view_states.inventory.filters_open
-                        || this.view_states.inventory.sort_menu_open
-                        || this.view_states.foundry.filters_open
-                        || this.view_states.mastery.filters_open
-                        || this.view_states.mastery.sort_menu_open
-                        || this.view_states.mastery.details_open
-                    {
-                        this.view_states.inventory.filters_open = false;
-                        this.view_states.inventory.sort_menu_open = false;
-                        this.view_states.foundry.filters_open = false;
-                        this.view_states.mastery.filters_open = false;
-                        this.view_states.mastery.sort_menu_open = false;
-                        this.view_states.mastery.details_open = false;
+                    } else if this.has_open_view_popovers() {
+                        this.close_view_popovers();
                         cx.notify();
                     }
                 }
@@ -2074,36 +2021,51 @@ impl Render for ShellRoot {
                                 .items_center()
                                 .gap(px(6.0))
                                 .child(
-                                    div()
-                                        .id("btn-mark-read")
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, _| {
+                                    compact_action_button(
+                                        "btn-mark-read",
+                                        "Mark Read",
+                                        None,
+                                        ButtonVariant::Secondary,
+                                        &theme,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, _| {
                                             this.app.dispatch(AppCommand::MarkAllNotificationsRead);
-                                        }))
-                                        .child(status_pill("Mark Read", theme.palette.accent)),
+                                        },
+                                    )),
                                 )
                                 .child(
-                                    div()
-                                        .id("btn-quick-snooze")
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, _| {
+                                    compact_action_button(
+                                        "btn-quick-snooze",
+                                        "Snooze 30m",
+                                        None,
+                                        ButtonVariant::Secondary,
+                                        &theme,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, _| {
                                             this.app.dispatch(AppCommand::SetQuickSnoozeMinutes(
                                                 Some(30),
                                             ));
-                                        }))
-                                        .child(status_pill("Snooze 30m", theme.palette.warning)),
+                                        },
+                                    )),
                                 )
                                 .child(
-                                    div()
-                                        .id("btn-close-notifs")
-                                        .cursor_pointer()
-                                        .p(px(4.0))
-                                        .hover(|s| s.bg(theme.palette.elevated.to_gpui_rgb()))
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                    icon_button(
+                                        "btn-close-notifs",
+                                        IconName::X,
+                                        14.0,
+                                        26.0,
+                                        theme.palette.muted,
+                                        true,
+                                        &theme,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
                                             this.notifications_open = false;
                                             cx.notify();
-                                        }))
-                                        .child(ui_icon(IconName::X, 14.0, theme.palette.muted)),
+                                        },
+                                    )),
                                 ),
                         ),
                 )
@@ -2192,22 +2154,19 @@ impl Render for ShellRoot {
                                 .child(modal_title),
                         )
                         .child(
-                            div()
-                                .id("btn-close-inspector")
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .size(px(26.0))
-                                .bg(theme.palette.surface.to_gpui_rgb())
-                                .border_1()
-                                .border_color(theme.palette.border.to_gpui_rgb())
-                                .hover(|s| s.bg(theme.palette.elevated.to_gpui_rgb()))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.inspector = None;
-                                    cx.notify();
-                                }))
-                                .child(ui_icon(IconName::X, 14.0, theme.palette.foreground)),
+                            icon_button(
+                                "btn-close-inspector",
+                                IconName::X,
+                                14.0,
+                                26.0,
+                                theme.palette.foreground,
+                                true,
+                                &theme,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.inspector = None;
+                                cx.notify();
+                            })),
                         ),
                 )
                 .child(
@@ -2271,7 +2230,6 @@ impl Render for ShellRoot {
                     .gap(px(12.0))
                     .px(px(14.0))
                     .py(px(8.0))
-                    .rounded(px(9.0))
                     .bg(theme.palette.elevated.to_gpui_rgb())
                     .border_1()
                     .border_color(theme.strong_border())
@@ -2296,19 +2254,20 @@ impl Render for ShellRoot {
                             ),
                     )
                     .child(
-                        div()
-                            .id("toast-dismiss")
-                            .cursor_pointer()
-                            .flex_shrink_0()
-                            .p(px(2.0))
-                            .rounded(px(4.0))
-                            .hover(|s| s.bg(theme.palette.surface.to_gpui_rgb()))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toast_seq = this.toast_seq.wrapping_add(1);
-                                this.last_toast = None;
-                                cx.notify();
-                            }))
-                            .child(ui_icon(IconName::X, 12.0, theme.palette.muted)),
+                        icon_button(
+                            "toast-dismiss",
+                            IconName::X,
+                            12.0,
+                            20.0,
+                            theme.palette.muted,
+                            false,
+                            &theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toast_seq = this.toast_seq.wrapping_add(1);
+                            this.last_toast = None;
+                            cx.notify();
+                        })),
                     ),
             );
         }
@@ -2397,7 +2356,14 @@ fn sidebar_row(
 pub fn route_owns_scroll(route: &Route) -> bool {
     matches!(
         route,
-        Route::Inventory | Route::Foundry | Route::Mastery | Route::Relics | Route::Rivens
+        Route::Inventory
+            | Route::Foundry
+            | Route::Mastery
+            | Route::Relics
+            | Route::Rivens
+            | Route::Market {
+                tab: MarketTab::Browse
+            }
     )
 }
 

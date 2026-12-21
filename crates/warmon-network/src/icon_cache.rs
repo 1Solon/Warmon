@@ -79,6 +79,10 @@ pub const OFFICIAL_WARFRAME_UI_ICONS: &[(&str, &str)] = &[
         "relic_requiem",
         "https://browse.wf/Lotus/Interface/Icons/Relics/RelicImmortalA.png",
     ),
+    (
+        "relic_omnia",
+        "https://wiki.warframe.com/w/Special:FilePath/IconProjectionOmni(xWhite).png",
+    ),
     // Warframe HUD Navigation / Section Icons
     (
         "nav_inventory",
@@ -118,7 +122,7 @@ pub const OFFICIAL_WARFRAME_UI_ICONS: &[(&str, &str)] = &[
     ),
     (
         "nav_missions",
-        "https://wiki.warframe.com/w/Special:FilePath/IconMissionMarkerAlert.png",
+        "https://wiki.warframe.com/w/Special:FilePath/IconMissionMarkerAttack(xWhite).png",
     ),
     (
         "nav_run_analysis",
@@ -181,6 +185,42 @@ pub const OFFICIAL_WARFRAME_UI_ICONS: &[(&str, &str)] = &[
     (
         "world_railjack",
         "https://browse.wf/Lotus/Interface/Icons/StoreIcons/PlayerShip/Ships/RailjackShipA.png",
+    ),
+    (
+        "world_fissure",
+        "https://wiki.warframe.com/w/Special:FilePath/VoidTearIcon-(xWhite).png",
+    ),
+    (
+        "world_invasion",
+        "https://wiki.warframe.com/w/Special:FilePath/InvasionIcon(xWhite).png",
+    ),
+    (
+        "world_sortie",
+        "https://wiki.warframe.com/w/Special:FilePath/Sortie(xWhite).png",
+    ),
+    (
+        "world_archon",
+        "https://wiki.warframe.com/w/Special:FilePath/ArchonHunter(xWhite).png",
+    ),
+    (
+        "world_nightwave",
+        "https://wiki.warframe.com/w/Special:FilePath/IconNightwavePrestige(xWhite).png",
+    ),
+    (
+        "world_holokey",
+        "https://wiki.warframe.com/w/Special:FilePath/CorruptedHolokey.png",
+    ),
+    (
+        "world_profit_taker",
+        "https://wiki.warframe.com/w/Special:FilePath/ProfitTakerOrb.png",
+    ),
+    (
+        "world_incarnon",
+        "https://wiki.warframe.com/w/Special:FilePath/IncarnonIncarnonFormFiresWavesOfEnergyThatBounceOff(xWhite).png",
+    ),
+    (
+        "syndicate_standing",
+        "https://wiki.warframe.com/w/Special:FilePath/ReputationLarge(xWhite).png",
     ),
     // Official Warframe Foundry Category Tabs & Equipment Card Emblems
     (
@@ -489,13 +529,13 @@ impl IconFetcher {
         } else {
             bytes.to_vec()
         };
-        // GPUI shrinks PNGs without smoothing; pre-scale oversized `inv_cat_*` glyphs to 48px
-        // (2× display size) with Lanczos3 so thin lines stay crisp at 20px.
-        if ext == "png"
-            && stem.starts_with("inv_cat_")
-            && let Some(scaled) = downscale_png_lanczos(&final_bytes, 48)
-        {
-            final_bytes = scaled;
+        // GPUI shrinks PNGs without smoothing; pre-scale oversized UI glyphs with Lanczos3 so
+        // thin lines stay crisp at 14–28px without wasting texture memory on 512px originals.
+        if ext == "png" {
+            let max_dim = if stem.starts_with("inv_cat_") { 48 } else { 64 };
+            if let Some(scaled) = downscale_png_lanczos(&final_bytes, max_dim) {
+                final_bytes = scaled;
+            }
         }
         let _ = fs::create_dir_all(cache_dir);
         let final_path = cache_dir.join(format!("{stem}.{ext}"));

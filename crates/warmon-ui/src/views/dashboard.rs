@@ -10,13 +10,14 @@ use warmon_app::{CatalogState, ConfigState, InventoryState, MarketState, RunsSta
 use warmon_domain::{InventorySource, NavEntry, compute_pt_sum_of_best};
 
 use crate::components::{
-    compute_mastery_summary, empty_state, format_compact, format_countdown, format_int, game_icon,
-    item_artwork, kpi_card_with_icon, page_header_with_icon, progress_bar, relic_era_icon_key,
-    section_panel, status_pill, ui_icon, world_cycle_icon_key,
+    compute_mastery_summary, empty_state_with_icon, format_compact, format_countdown, format_int,
+    game_icon, header_stat, header_stats_row, item_artwork, kpi_card_with_icon, progress_bar,
+    relic_era_icon_key, section_panel_with_icon, status_pill, ui_icon, view_header,
 };
 use crate::nav::nav_icon;
 use crate::platform_window::detect_presentation_tier;
-use crate::theme::{HexColor, WarMonTheme};
+use crate::theme::WarMonTheme;
+use crate::views::world::{baro_status_text, fissure_tier_color, render_cycle_card};
 
 /// Canonical 10 Dashboard widget identifiers (`workspaces.toml`).
 pub const ALL_DASHBOARD_WIDGETS: [&str; 10] = [
@@ -52,28 +53,6 @@ pub fn popout_pin_tooltip() -> &'static str {
     }
 }
 
-fn cycle_state_color(state: &str, theme: &WarMonTheme) -> HexColor {
-    match state.to_ascii_lowercase().as_str() {
-        "day" | "warm" | "fass" | "joy" => theme.palette.primary,
-        "night" | "cold" | "vome" | "sorrow" => theme.palette.accent,
-        "anger" | "fear" => theme.palette.danger,
-        "envy" => theme.palette.success,
-        _ => theme.palette.muted,
-    }
-}
-
-fn fissure_tier_color(tier: &str, theme: &WarMonTheme) -> HexColor {
-    match tier.to_ascii_lowercase().as_str() {
-        "lith" => theme.semantic.rarity_common,
-        "meso" => theme.semantic.rarity_uncommon,
-        "neo" => theme.palette.accent,
-        "axi" => theme.palette.primary,
-        "requiem" => theme.palette.danger,
-        "omnia" => theme.semantic.presence_ingame,
-        _ => theme.palette.muted,
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn render_dashboard_view(
     world: &WorldState,
@@ -100,39 +79,31 @@ pub fn render_dashboard_view(
         .filter(|p| (p.completion_at_ms as u64 / 1_000) <= now_sec)
         .count();
 
-    let header = page_header_with_icon(
-        nav_icon(catalog, NavEntry::Dashboard, 22.0, theme.palette.primary),
+    let header = view_header(
         "Command Center",
-        format!(
-            "Workspace: {} · {} catalog items · {} relics indexed",
-            cfg.workspaces.active().name,
-            format_int(catalog.item_count as i64),
-            format_int(catalog.relic_count as i64),
-        ),
         Some(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(status_pill(
-                    format!(
-                        "Daily Reset {}",
-                        format_countdown(world.snapshot.daily_reset_ms, now_sec)
-                    ),
-                    theme.palette.accent,
+            header_stats_row()
+                .child(header_stat(
+                    None,
+                    "Daily Reset",
+                    format_countdown(world.snapshot.daily_reset_ms, now_sec),
+                    theme.palette.foreground,
+                    theme,
                 ))
-                .child(status_pill(
+                .child(header_stat(
+                    None,
+                    "Catalog",
                     if catalog.syncing {
-                        "Syncing Catalog…".to_owned()
+                        "Syncing…".to_owned()
                     } else {
-                        "Live Feed Ready".to_owned()
+                        format!("{} items", format_compact(catalog.item_count as i64))
                     },
                     if catalog.syncing {
                         theme.palette.warning
                     } else {
-                        theme.palette.success
+                        theme.palette.primary
                     },
+                    theme,
                 ))
                 .into_any_element(),
         ),
@@ -243,7 +214,7 @@ pub fn render_dashboard_view(
             theme,
         ));
 
-    // Panel 1: Planetary & Duviri Cycles (WFHelper rich 5-card grid with obsidian icon wells).
+    // Panel 1: Planetary & Duviri Cycles (shared card primitive with World view).
     let mut cycles_grid = div()
         .flex()
         .flex_row()
@@ -251,96 +222,11 @@ pub fn render_dashboard_view(
         .gap(px(10.0))
         .p(px(12.0));
     for cyc in &world.snapshot.cycles {
-        let st_color = cycle_state_color(&cyc.state, theme);
-        cycles_grid = cycles_grid.child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w(px(172.0))
-                .rounded(px(9.0))
-                .bg(theme.bg_deep().to_gpui_rgb())
-                .border_1()
-                .border_color(theme.hairline_border())
-                .hover(|s| {
-                    s.bg(theme.palette.elevated.to_gpui_rgb())
-                        .border_color(theme.strong_border())
-                })
-                .overflow_hidden()
-                .child(div().h(px(2.0)).w_full().bg(st_color.with_alpha(0.85)))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .p(px(12.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .justify_between()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .size(px(30.0))
-                                                .rounded(px(7.0))
-                                                .bg(theme.palette.surface.to_gpui_rgb())
-                                                .border_1()
-                                                .border_color(theme.hairline_border())
-                                                .child(game_icon(
-                                                    catalog,
-                                                    world_cycle_icon_key(&cyc.label),
-                                                    IconName::Globe,
-                                                    20.0,
-                                                    st_color,
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.palette.foreground.to_gpui_rgb())
-                                                .child(cyc.label.clone()),
-                                        ),
-                                )
-                                .child(status_pill(cyc.state.clone(), st_color)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_baseline()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_lg()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(theme.palette.foreground.to_gpui_rgb())
-                                        .child(format_countdown(cyc.expiry_ms, now_sec)),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.palette.muted.to_gpui_rgb())
-                                        .child(format!("→ {}", cyc.next_state)),
-                                ),
-                        ),
-                ),
-        );
+        cycles_grid = cycles_grid.child(render_cycle_card(cyc, catalog, now_sec, theme));
     }
-    let cycles_panel = section_panel(
+    let cycles_panel = section_panel_with_icon(
         theme,
-        IconName::Globe,
+        nav_icon(catalog, NavEntry::World, 16.0, theme.palette.primary),
         "Planetary & Duviri Cycles",
         Some(status_pill(
             format!(
@@ -355,8 +241,14 @@ pub fn render_dashboard_view(
     // Panel 2: Active Void Fissures (WFHelper compact fissure mini-cards grid).
     let mut fissures_body = div().flex().flex_row().flex_wrap().gap(px(8.0)).p(px(12.0));
     if live_fissures.is_empty() {
-        fissures_body = div().child(empty_state(
-            IconName::Flame,
+        fissures_body = div().child(empty_state_with_icon(
+            game_icon(
+                catalog,
+                "world_fissure",
+                IconName::Flame,
+                22.0,
+                theme.palette.muted,
+            ),
             "No Active Fissures Loaded",
             "Click Refresh in World State or check network connectivity.",
             theme,
@@ -379,7 +271,6 @@ pub fn render_dashboard_view(
                     .flex_1()
                     .min_w(px(230.0))
                     .p(px(9.0))
-                    .rounded(px(8.0))
                     .bg(theme.bg_deep().to_gpui_rgb())
                     .border_1()
                     .border_color(theme.hairline_border())
@@ -458,9 +349,15 @@ pub fn render_dashboard_view(
             );
         }
     }
-    let fissures_panel = section_panel(
+    let fissures_panel = section_panel_with_icon(
         theme,
-        IconName::Flame,
+        game_icon(
+            catalog,
+            "world_fissure",
+            IconName::Flame,
+            16.0,
+            theme.palette.primary,
+        ),
         "Active Void Fissures",
         Some(status_pill(
             format!("{} live", live_fissures.len()),
@@ -474,17 +371,12 @@ pub fn render_dashboard_view(
     // Panel 3: Foundry In-Progress + Baro Ki'Teer + Steel Path Honor.
     let mut foundry_body = div().flex().flex_col().gap(px(8.0)).p(px(12.0));
     if inv.pending_recipes.is_empty() {
-        foundry_body = foundry_body.child(
-            div()
-                .p(px(10.0))
-                .rounded(px(8.0))
-                .bg(theme.bg_deep().to_gpui_rgb())
-                .border_1()
-                .border_color(theme.hairline_border())
-                .text_xs()
-                .text_color(theme.palette.muted.to_gpui_rgb())
-                .child("No active Foundry builds in current snapshot."),
-        );
+        foundry_body = foundry_body.child(empty_state_with_icon(
+            nav_icon(catalog, NavEntry::Foundry, 22.0, theme.palette.muted),
+            "No Active Foundry Builds",
+            "Active crafts from your synced inventory appear here with live countdowns.",
+            theme,
+        ));
     } else {
         let mut build_grid = div().flex().flex_row().flex_wrap().gap(px(8.0));
         for p in inv.pending_recipes.iter().take(6) {
@@ -500,7 +392,6 @@ pub fn render_dashboard_view(
                     .flex_1()
                     .min_w(px(236.0))
                     .p(px(9.0))
-                    .rounded(px(8.0))
                     .bg(theme.bg_deep().to_gpui_rgb())
                     .border_1()
                     .border_color(if ready {
@@ -549,25 +440,15 @@ pub fn render_dashboard_view(
         foundry_body = foundry_body.child(build_grid);
     }
 
-    let baro_line = match &world.snapshot.baro {
-        Some(b) if b.active => format!(
-            "Active at {} ({} items) · departs in {}",
-            b.location,
-            b.inventory.len(),
-            format_countdown(b.expiry_ms, now_sec)
-        ),
-        Some(b) => format!(
-            "Arriving at {} in {}",
-            b.location,
-            format_countdown(b.activation_ms, now_sec)
-        ),
-        None => "Baro Ki'Teer schedule synced locally".to_owned(),
-    };
+    let baro_line = baro_status_text(
+        world.snapshot.baro.as_ref(),
+        now_sec,
+        "Baro Ki'Teer schedule synced locally",
+    );
     foundry_body = foundry_body.child(
         div()
             .mt(px(2.0))
             .p(px(10.0))
-            .rounded(px(8.0))
             .bg(theme.palette.primary.with_alpha(0.08))
             .border_1()
             .border_color(theme.strong_border())
@@ -598,18 +479,24 @@ pub fn render_dashboard_view(
             .child(div().text_xs().child(baro_line))
             .child(
                 div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
                     .text_xs()
                     .text_color(theme.palette.muted.to_gpui_rgb())
                     .child(format!(
-                        "Teshin Honors: {} → Next: {}",
-                        world.snapshot.steel_path_honor, world.snapshot.steel_path_next_honor
-                    )),
+                        "Teshin Honors: {}",
+                        world.snapshot.steel_path_honor
+                    ))
+                    .child(ui_icon(IconName::ArrowRight, 11.0, theme.palette.muted))
+                    .child(format!("Next: {}", world.snapshot.steel_path_next_honor)),
             ),
     );
 
-    let foundry_panel = section_panel(
+    let foundry_panel = section_panel_with_icon(
         theme,
-        IconName::Hammer,
+        nav_icon(catalog, NavEntry::Foundry, 16.0, theme.palette.primary),
         "Foundry & Void Trader",
         Some(status_pill(
             format!("{ready_builds} ready"),
@@ -640,9 +527,9 @@ pub fn render_dashboard_view(
         .flex_wrap()
         .gap(px(12.0))
         .child(
-            section_panel(
+            section_panel_with_icon(
                 theme,
-                IconName::Store,
+                nav_icon(catalog, NavEntry::Market, 16.0, theme.palette.primary),
                 "Warframe.Market & Mastery",
                 Some(status_pill(
                     if market.authenticated {
@@ -690,7 +577,6 @@ pub fn render_dashboard_view(
                             .flex_col()
                             .gap(px(4.0))
                             .p(px(10.0))
-                            .rounded(px(8.0))
                             .bg(theme.bg_deep().to_gpui_rgb())
                             .border_1()
                             .border_color(theme.hairline_border())
@@ -718,9 +604,9 @@ pub fn render_dashboard_view(
             ),
         )
         .child(
-            section_panel(
+            section_panel_with_icon(
                 theme,
-                IconName::Activity,
+                nav_icon(catalog, NavEntry::RunAnalysis, 16.0, theme.palette.primary),
                 "Arbitrations & Run Records",
                 Some(status_pill(sob, theme.palette.accent)),
             )
@@ -739,7 +625,6 @@ pub fn render_dashboard_view(
                             .items_center()
                             .gap(px(8.0))
                             .p(px(10.0))
-                            .rounded(px(8.0))
                             .bg(theme.bg_deep().to_gpui_rgb())
                             .border_1()
                             .border_color(theme.hairline_border())

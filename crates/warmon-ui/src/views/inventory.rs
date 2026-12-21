@@ -11,22 +11,25 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{
-    Anchor, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ObjectFit, ParentElement, ScrollStrategy, StatefulInteractiveElement, Styled, StyledImage,
-    anchored, deferred, div, img, px, uniform_list,
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ObjectFit,
+    ParentElement, ScrollStrategy, StatefulInteractiveElement, Styled, StyledImage, div, img, px,
+    uniform_list,
 };
 use gpui_kit::assets::IconName;
 use warmon_app::{CatalogState, InventoryState, MarketState};
 use warmon_domain::{CatalogItem, InternalPath, InventoryHolding};
 
 use crate::components::{
-    InspectorTarget, category_accent, format_compact, format_int, game_icon, ui_icon,
-    virtual_scroll_viewport,
+    ButtonVariant, InspectorTarget, anchored_popover, artwork_bay, category_accent,
+    compact_action_button, currency_readout, dismiss_backdrop, empty_state_panel, format_compact,
+    format_int, game_icon, ghost_tab, header_stat, header_stats_row, popover_check_row,
+    popover_header, popover_option_row, subtle_tag, toolbar_button, toolbar_row, ui_icon,
+    view_header, virtual_scroll_viewport,
 };
 use crate::i18n::{I18n, MsgKey};
 use crate::image_cache::WarMonImageCache;
 use crate::shell::ShellRoot;
-use crate::theme::{HexColor, WarMonTheme};
+use crate::theme::WarMonTheme;
 use crate::views::{InventoryCategoryTab, InventorySortCol, InventoryViewState};
 
 enum CategoryIconSource {
@@ -651,98 +654,41 @@ pub fn render_inventory_view(
         "—".to_owned()
     };
 
-    // Theme-aware accent tokens for active tabs & controls (square, crisp contrast).
-    let active_bg = theme.palette.primary.with_alpha(0.16);
-    let active_border = theme.strong_border();
-    let subtle_border = theme.palette.border.to_hsla();
-
     // 1. Header Row: `Inventory` left, `Estimated value` + `Ducats` right.
-    let header_row = div()
-        .w_full()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .child(
-            div()
-                .text_2xl()
-                .font_weight(FontWeight::BOLD)
-                .text_color(theme.palette.foreground.to_gpui_rgb())
-                .child(i18n.t(MsgKey::InventoryTitle).to_owned()),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(24.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(game_icon(
-                            catalog,
-                            "platinum",
-                            IconName::Coins,
-                            28.0,
-                            theme.semantic.currency_plat,
-                        ))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.palette.muted.to_gpui_rgb())
-                                        .child("Estimated value"),
-                                )
-                                .child(
-                                    div()
-                                        .text_lg()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(theme.palette.foreground.to_gpui_rgb())
-                                        .child(est_plat_text),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(game_icon(
-                            catalog,
-                            "ducats",
-                            IconName::Sparkles,
-                            28.0,
-                            theme.semantic.currency_ducats,
-                        ))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.palette.muted.to_gpui_rgb())
-                                        .child("Ducats"),
-                                )
-                                .child(
-                                    div()
-                                        .text_lg()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(theme.palette.foreground.to_gpui_rgb())
-                                        .child(format_int(ducats_total)),
-                                ),
-                        ),
-                ),
-        );
+    let header_row = view_header(
+        i18n.t(MsgKey::InventoryTitle),
+        Some(
+            header_stats_row()
+                .child(header_stat(
+                    Some(game_icon(
+                        catalog,
+                        "platinum",
+                        IconName::Coins,
+                        28.0,
+                        theme.semantic.currency_plat,
+                    )),
+                    "Estimated value",
+                    est_plat_text,
+                    theme.palette.foreground,
+                    theme,
+                ))
+                .child(header_stat(
+                    Some(game_icon(
+                        catalog,
+                        "ducats",
+                        IconName::Sparkles,
+                        28.0,
+                        theme.semantic.currency_ducats,
+                    )),
+                    "Ducats",
+                    format_int(ducats_total),
+                    theme.palette.foreground,
+                    theme,
+                ))
+                .into_any_element(),
+        ),
+        theme,
+    );
 
     // 2. Primary Toolbar Row: 6 Category Tabs + Search + Filters + Sort
     let mut cat_tabs = div()
@@ -772,61 +718,21 @@ pub fn render_inventory_view(
             ),
         };
         cat_tabs = cat_tabs.child(
-            div()
-                .id(format!("inv-cat-{label}"))
-                .cursor_pointer()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .h(px(36.0))
-                .px(px(12.0))
-                .bg(if active {
-                    active_bg
-                } else {
-                    theme.palette.background.with_alpha(0.0)
-                })
-                .border_1()
-                .border_color(if active {
-                    active_border
-                } else {
-                    theme.palette.background.with_alpha(0.0)
-                })
-                .hover(|s| {
-                    if active {
-                        s
-                    } else {
-                        s.bg(theme.bg_hover().to_gpui_rgb())
-                    }
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.view_states.inventory.active_tab = tab;
-                    this.view_states
-                        .inventory
-                        .scroll_handle
-                        .scroll_to_item(0, ScrollStrategy::Top);
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .opacity(if active { 1.0 } else { 0.90 })
-                        .child(icon_el),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(if active {
-                            FontWeight::BOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if active {
-                            theme.palette.foreground.to_gpui_rgb()
-                        } else {
-                            theme.palette.muted.to_gpui_rgb()
-                        })
-                        .child(label),
-                ),
+            ghost_tab(
+                format!("inv-cat-{label}"),
+                label,
+                Some(icon_el),
+                active,
+                theme,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.view_states.inventory.active_tab = tab;
+                this.view_states
+                    .inventory
+                    .scroll_handle
+                    .scroll_to_item(0, ScrollStrategy::Top);
+                cx.notify();
+            })),
         );
     }
 
@@ -836,184 +742,76 @@ pub fn render_inventory_view(
         + usize::from(view_state.blueprints_only)
         + usize::from(view_state.prime_only);
 
-    let filter_toggle_row = |id: &'static str, label: &'static str, active: bool| {
-        div()
-            .id(id)
-            .cursor_pointer()
-            .w_full()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(10.0))
-            .px(px(10.0))
-            .py(px(7.0))
-            .bg(if active {
-                active_bg
-            } else {
-                theme.palette.surface.to_hsla()
-            })
-            .hover(|s| s.bg(theme.bg_hover().to_gpui_rgb()))
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(if active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(if active {
-                        theme.palette.foreground.to_gpui_rgb()
-                    } else {
-                        theme.palette.muted.to_gpui_rgb()
-                    })
-                    .child(label),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(16.0))
-                    .bg(if active {
-                        theme.palette.primary.with_alpha(0.22)
-                    } else {
-                        theme.bg_deep().to_hsla()
-                    })
-                    .border_1()
-                    .border_color(if active {
-                        theme.palette.primary.to_hsla()
-                    } else {
-                        subtle_border
-                    })
-                    .children(
-                        active.then(|| ui_icon(IconName::Check, 11.0, theme.palette.primary)),
-                    ),
-            )
-    };
-
-    let filters_btn = div()
-        .id("inv-filters-btn")
-        .cursor_pointer()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .h(px(36.0))
-        .px(px(12.0))
-        .bg(if view_state.filters_open || active_filter_count > 0 {
-            active_bg
+    let filters_btn = toolbar_button(
+        "inv-filters-btn",
+        if active_filter_count > 0 {
+            format!("Filters ({active_filter_count})")
         } else {
-            theme.bg_deep().to_hsla()
-        })
-        .border_1()
-        .border_color(if view_state.filters_open || active_filter_count > 0 {
-            active_border
-        } else {
-            subtle_border
-        })
-        .hover(|s| s.bg(theme.bg_hover().to_gpui_rgb()))
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.view_states.inventory.filters_open = !this.view_states.inventory.filters_open;
-            if this.view_states.inventory.filters_open {
-                this.view_states.inventory.sort_menu_open = false;
-            }
-            cx.notify();
-        }))
-        .child(ui_icon(IconName::Funnel, 13.0, theme.palette.foreground))
-        .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.palette.foreground.to_gpui_rgb())
-                .child(if active_filter_count > 0 {
-                    format!("Filters ({active_filter_count})")
-                } else {
-                    "Filters".to_owned()
-                }),
-        );
+            "Filters".to_owned()
+        },
+        Some(ui_icon(IconName::Funnel, 13.0, theme.palette.foreground)),
+        None,
+        view_state.filters_open || active_filter_count > 0,
+        theme,
+    )
+    .on_click(cx.listener(|this, _, _, cx| {
+        this.view_states.inventory.filters_open = !this.view_states.inventory.filters_open;
+        if this.view_states.inventory.filters_open {
+            this.view_states.inventory.sort_menu_open = false;
+        }
+        cx.notify();
+    }));
 
     let mut filters_anchor = div().relative().child(filters_btn);
     if view_state.filters_open {
-        let mut header = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .px(px(10.0))
-            .py(px(8.0))
-            .bg(theme.bg_deep().to_gpui_rgb())
-            .border_b_1()
-            .border_color(subtle_border)
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(theme.palette.foreground.to_gpui_rgb())
-                    .child("Filters"),
-            );
-        if active_filter_count > 0 {
-            header = header.child(
-                div()
-                    .id("inv-f-clear")
-                    .cursor_pointer()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.0))
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .border_1()
-                    .border_color(theme.palette.danger.with_alpha(0.45))
-                    .text_xs()
-                    .text_color(theme.palette.danger.to_gpui_rgb())
-                    .hover(|s| s.bg(theme.palette.danger.with_alpha(0.12)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.view_states.inventory.vaulted_only = false;
-                        this.view_states.inventory.unvaulted_only = false;
-                        this.view_states.inventory.tradable_only = false;
-                        this.view_states.inventory.blueprints_only = false;
-                        this.view_states.inventory.prime_only = false;
-                        cx.notify();
-                    }))
-                    .child(ui_icon(IconName::X, 11.0, theme.palette.danger))
-                    .child("Reset"),
-            );
-        }
+        let reset_slot = (active_filter_count > 0).then(|| {
+            compact_action_button(
+                "inv-f-clear",
+                "Reset",
+                Some(ui_icon(IconName::X, 11.0, theme.palette.danger)),
+                ButtonVariant::Danger,
+                theme,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.view_states.inventory.vaulted_only = false;
+                this.view_states.inventory.unvaulted_only = false;
+                this.view_states.inventory.tradable_only = false;
+                this.view_states.inventory.blueprints_only = false;
+                this.view_states.inventory.prime_only = false;
+                cx.notify();
+            }))
+            .into_any_element()
+        });
 
-        let filters_popover = div()
-            .id("inv-filters-popover")
-            .w(px(240.0))
-            .flex()
-            .flex_col()
-            .bg(theme.palette.surface.to_gpui_rgb())
-            .border_1()
-            .border_color(theme.strong_border())
-            .shadow_lg()
-            .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(header)
+        let popover_body = div()
+            .child(popover_header("Filters", reset_slot, theme))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .py(px(4.0))
                     .child(
-                        filter_toggle_row("inv-f-vaulted", "Vaulted", view_state.vaulted_only)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.view_states.inventory.vaulted_only =
-                                    !this.view_states.inventory.vaulted_only;
-                                if this.view_states.inventory.vaulted_only {
-                                    this.view_states.inventory.unvaulted_only = false;
-                                }
-                                cx.notify();
-                            })),
+                        popover_check_row(
+                            "inv-f-vaulted",
+                            "Vaulted",
+                            view_state.vaulted_only,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.view_states.inventory.vaulted_only =
+                                !this.view_states.inventory.vaulted_only;
+                            if this.view_states.inventory.vaulted_only {
+                                this.view_states.inventory.unvaulted_only = false;
+                            }
+                            cx.notify();
+                        })),
                     )
                     .child(
-                        filter_toggle_row(
+                        popover_check_row(
                             "inv-f-unvaulted",
                             "Unvaulted",
                             view_state.unvaulted_only,
+                            theme,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.view_states.inventory.unvaulted_only =
@@ -1025,18 +823,24 @@ pub fn render_inventory_view(
                         })),
                     )
                     .child(
-                        filter_toggle_row("inv-f-tradable", "Tradable", view_state.tradable_only)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.view_states.inventory.tradable_only =
-                                    !this.view_states.inventory.tradable_only;
-                                cx.notify();
-                            })),
+                        popover_check_row(
+                            "inv-f-tradable",
+                            "Tradable",
+                            view_state.tradable_only,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.view_states.inventory.tradable_only =
+                                !this.view_states.inventory.tradable_only;
+                            cx.notify();
+                        })),
                     )
                     .child(
-                        filter_toggle_row(
+                        popover_check_row(
                             "inv-f-blueprints",
                             "Blueprints",
                             view_state.blueprints_only,
+                            theme,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.view_states.inventory.blueprints_only =
@@ -1045,82 +849,52 @@ pub fn render_inventory_view(
                         })),
                     )
                     .child(
-                        filter_toggle_row("inv-f-prime", "Prime only", view_state.prime_only)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.view_states.inventory.prime_only =
-                                    !this.view_states.inventory.prime_only;
-                                cx.notify();
-                            })),
+                        popover_check_row(
+                            "inv-f-prime",
+                            "Prime only",
+                            view_state.prime_only,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.view_states.inventory.prime_only =
+                                !this.view_states.inventory.prime_only;
+                            cx.notify();
+                        })),
                     ),
             );
 
-        filters_anchor = filters_anchor.child(
-            div().absolute().top_full().right_0().mt(px(4.0)).child(
-                deferred(
-                    anchored()
-                        .anchor(Anchor::TopRight)
-                        .snap_to_window_with_margin(px(12.0))
-                        .child(filters_popover),
-                )
-                .priority(20),
-            ),
-        );
+        filters_anchor = filters_anchor.child(anchored_popover(
+            "inv-filters-popover",
+            240.0,
+            popover_body,
+            theme,
+        ));
     }
 
-    let sort_btn = div()
-        .id("inv-sort-btn")
-        .cursor_pointer()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(10.0))
-        .h(px(36.0))
-        .min_w(px(148.0))
-        .px(px(12.0))
-        .bg(if view_state.sort_menu_open {
-            active_bg
-        } else {
-            theme.bg_deep().to_hsla()
-        })
-        .border_1()
-        .border_color(if view_state.sort_menu_open {
-            active_border
-        } else {
-            subtle_border
-        })
-        .hover(|s| s.bg(theme.bg_hover().to_gpui_rgb()))
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.view_states.inventory.sort_menu_open = !this.view_states.inventory.sort_menu_open;
-            if this.view_states.inventory.sort_menu_open {
-                this.view_states.inventory.filters_open = false;
-            }
-            cx.notify();
-        }))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(ui_icon(
-                    if view_state.sort_desc {
-                        IconName::ListFilter
-                    } else {
-                        IconName::SortAscending
-                    },
-                    14.0,
-                    theme.palette.foreground,
-                ))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.palette.foreground.to_gpui_rgb())
-                        .child(view_state.sort_col.label()),
-                ),
-        )
-        .child(ui_icon(IconName::ChevronDown, 13.0, theme.palette.muted));
+    let sort_btn = toolbar_button(
+        "inv-sort-btn",
+        view_state.sort_col.label(),
+        Some(ui_icon(
+            if view_state.sort_desc {
+                IconName::ListFilter
+            } else {
+                IconName::SortAscending
+            },
+            14.0,
+            theme.palette.foreground,
+        )),
+        Some(ui_icon(IconName::ChevronDown, 13.0, theme.palette.muted)),
+        view_state.sort_menu_open,
+        theme,
+    )
+    .min_w(px(148.0))
+    .on_click(cx.listener(|this, _, _, cx| {
+        this.view_states.inventory.sort_menu_open = !this.view_states.inventory.sort_menu_open;
+        if this.view_states.inventory.sort_menu_open {
+            this.view_states.inventory.filters_open = false;
+        }
+        cx.notify();
+    }));
 
     let mut sort_anchor = div().relative().child(sort_btn);
     if view_state.sort_menu_open {
@@ -1128,23 +902,7 @@ pub fn render_inventory_view(
         for col in InventorySortCol::ALL {
             let active = view_state.sort_col == col;
             sort_list = sort_list.child(
-                div()
-                    .id(format!("inv-sort-opt-{col:?}"))
-                    .cursor_pointer()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .bg(if active {
-                        active_bg
-                    } else {
-                        theme.palette.surface.to_hsla()
-                    })
-                    .hover(|s| s.bg(theme.bg_hover().to_gpui_rgb()))
+                popover_option_row(format!("inv-sort-opt-{col:?}"), col.label(), active, theme)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.view_states.inventory.sort_col == col {
                             this.view_states.inventory.sort_desc =
@@ -1156,51 +914,12 @@ pub fn render_inventory_view(
                         }
                         this.view_states.inventory.sort_menu_open = false;
                         cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(if active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if active {
-                                theme.palette.foreground.to_gpui_rgb()
-                            } else {
-                                theme.palette.muted.to_gpui_rgb()
-                            })
-                            .child(col.label()),
-                    )
-                    .children(
-                        active.then(|| ui_icon(IconName::Check, 12.0, theme.palette.primary)),
-                    ),
+                    })),
             );
         }
 
-        let sort_popover = div()
-            .id("inv-sort-popover")
-            .w(px(210.0))
-            .flex()
-            .flex_col()
-            .bg(theme.palette.surface.to_gpui_rgb())
-            .border_1()
-            .border_color(theme.strong_border())
-            .shadow_lg()
-            .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .bg(theme.bg_deep().to_gpui_rgb())
-                    .border_b_1()
-                    .border_color(subtle_border)
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(theme.palette.foreground.to_gpui_rgb())
-                    .child("Sort by"),
-            )
+        let sort_body = div()
+            .child(popover_header("Sort by", None, theme))
             .child(sort_list)
             .child(
                 div()
@@ -1215,7 +934,7 @@ pub fn render_inventory_view(
                     .py(px(8.0))
                     .bg(theme.bg_deep().to_gpui_rgb())
                     .border_t_1()
-                    .border_color(subtle_border)
+                    .border_color(theme.palette.border.to_gpui_rgb())
                     .hover(|s| s.bg(theme.bg_hover().to_gpui_rgb()))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.view_states.inventory.sort_desc =
@@ -1230,43 +949,44 @@ pub fn render_inventory_view(
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.palette.primary.to_gpui_rgb())
-                            .child(if view_state.sort_desc {
-                                "Descending ↓"
-                            } else {
-                                "Ascending ↑"
-                            }),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.palette.primary.to_gpui_rgb())
+                                    .child(if view_state.sort_desc {
+                                        "Descending"
+                                    } else {
+                                        "Ascending"
+                                    }),
+                            )
+                            .child(ui_icon(
+                                if view_state.sort_desc {
+                                    IconName::ArrowDown
+                                } else {
+                                    IconName::ArrowUp
+                                },
+                                12.0,
+                                theme.palette.primary,
+                            )),
                     ),
             );
 
-        sort_anchor = sort_anchor.child(
-            div().absolute().top_full().right_0().mt(px(4.0)).child(
-                deferred(
-                    anchored()
-                        .anchor(Anchor::TopRight)
-                        .snap_to_window_with_margin(px(12.0))
-                        .child(sort_popover),
-                )
-                .priority(20),
-            ),
-        );
+        sort_anchor = sort_anchor.child(anchored_popover(
+            "inv-sort-popover",
+            210.0,
+            sort_body,
+            theme,
+        ));
     }
 
-    let primary_toolbar = div()
-        .w_full()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .pb(px(10.0))
-        .border_b_1()
-        .border_color(theme.hairline_border())
-        .child(cat_tabs)
-        .child(
+    let primary_toolbar = toolbar_row(
+        cat_tabs.into_any_element(),
+        Some(
             div()
                 .flex()
                 .flex_row()
@@ -1283,56 +1003,28 @@ pub fn render_inventory_view(
                         .child(search_slot),
                 )
                 .child(filters_anchor)
-                .child(sort_anchor),
-        );
+                .child(sort_anchor)
+                .into_any_element(),
+        ),
+        theme,
+    );
 
     // 3. Virtualized Square Responsive Card Grid (loads/unloads rows strictly on scroll!)
     let content_el: AnyElement = if rows.is_empty() {
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(8.0))
-            .py(px(40.0))
-            .px(px(20.0))
-            .bg(theme.palette.surface.to_gpui_rgb())
-            .border_1()
-            .border_color(subtle_border)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(42.0))
-                    .bg(theme.bg_deep().to_gpui_rgb())
-                    .border_1()
-                    .border_color(subtle_border)
-                    .child(ui_icon(IconName::Package, 20.0, theme.palette.muted)),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.palette.foreground.to_gpui_rgb())
-                    .child(if inv.holdings.is_empty() {
-                        "Inventory Empty"
-                    } else {
-                        "No Matching Items"
-                    }),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.palette.muted.to_gpui_rgb())
-                    .child(if inv.holdings.is_empty() {
-                        i18n.t(MsgKey::InventoryEmptyBody).to_owned()
-                    } else {
-                        "Adjust your search query, category tab, or active filters.".to_owned()
-                    }),
-            )
-            .into_any_element()
+        empty_state_panel(
+            IconName::Package,
+            if inv.holdings.is_empty() {
+                "Inventory Empty"
+            } else {
+                "No Matching Items"
+            },
+            if inv.holdings.is_empty() {
+                i18n.t(MsgKey::InventoryEmptyBody)
+            } else {
+                "Adjust your search query, category tab, or active filters."
+            },
+            theme,
+        )
     } else {
         let cols = inventory_grid_columns(content_width_px).min(rows.len().max(1) as u16);
         let cols_usize = usize::from(cols.max(1));
@@ -1412,32 +1104,8 @@ pub fn render_inventory_view(
                             };
 
                         // Full-bleed recessed left artwork bay matching Mastery & Relics cards.
-                        let art_bay = div()
-                            .relative()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .flex_shrink_0()
-                            .w(px(74.0))
-                            .h_full()
-                            .bg(theme.bg_deep().to_gpui_rgb())
-                            .border_r_1()
-                            .border_color(theme.hairline_border())
-                            .overflow_hidden()
-                            .child(art_el)
-                            .child(
-                                div()
-                                    .absolute()
-                                    .bottom(px(0.0))
-                                    .right(px(0.0))
-                                    .px(px(6.0))
-                                    .py(px(1.0))
-                                    .bg(theme.palette.background.with_alpha(0.90))
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme.palette.foreground.to_gpui_rgb())
-                                    .child(row.qty_badge.clone()),
-                            );
+                        let art_bay =
+                            artwork_bay(art_el, 74.0, Some(row.qty_badge.clone()), &theme);
 
                         // Clean inline currency readout (no heavy nested boxes).
                         let mut price_strip = div()
@@ -1453,57 +1121,31 @@ pub fn render_inventory_view(
                             let plat_label =
                                 row.plat_unit.map_or_else(|| "—".to_owned(), format_int);
                             let has_price = row.plat_unit.is_some();
-                            price_strip = price_strip.child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(if has_price {
-                                                theme.palette.foreground.to_gpui_rgb()
-                                            } else {
-                                                theme.palette.muted.to_gpui_rgb()
-                                            })
-                                            .child(plat_label),
-                                    )
-                                    .child(game_icon(
-                                        &catalog,
-                                        "platinum",
-                                        IconName::Coins,
-                                        15.0,
-                                        theme.semantic.currency_plat,
-                                    )),
-                            );
+                            price_strip = price_strip.child(currency_readout(
+                                &catalog,
+                                "platinum",
+                                IconName::Coins,
+                                plat_label,
+                                if has_price {
+                                    theme.palette.foreground
+                                } else {
+                                    theme.palette.muted
+                                },
+                                theme.semantic.currency_plat,
+                                15.0,
+                            ));
                         }
 
                         if row.ducats > 0 {
-                            price_strip = price_strip.child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(
-                                                theme.semantic.currency_ducats.to_gpui_rgb(),
-                                            )
-                                            .child(row.ducats.to_string()),
-                                    )
-                                    .child(game_icon(
-                                        &catalog,
-                                        "ducats",
-                                        IconName::Sparkles,
-                                        15.0,
-                                        theme.semantic.currency_ducats,
-                                    )),
-                            );
+                            price_strip = price_strip.child(currency_readout(
+                                &catalog,
+                                "ducats",
+                                IconName::Sparkles,
+                                row.ducats.to_string(),
+                                theme.semantic.currency_ducats,
+                                theme.semantic.currency_ducats,
+                                15.0,
+                            ));
                         }
 
                         let card_border = if row.listed_qty > 0 {
@@ -1513,31 +1155,6 @@ pub fn render_inventory_view(
                         } else {
                             theme.hairline_border()
                         };
-
-                        let subtle_tag =
-                            |label: String, color: HexColor, icon: Option<AnyElement>| {
-                                let mut tag = div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .flex_shrink_0()
-                                    .px(px(6.0))
-                                    .py(px(1.0))
-                                    .bg(color.with_alpha(0.12))
-                                    .border_1()
-                                    .border_color(color.with_alpha(0.28));
-                                if let Some(ic) = icon {
-                                    tag = tag.child(ic);
-                                }
-                                tag.child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(color.to_gpui_rgb())
-                                        .child(label),
-                                )
-                            };
 
                         let mut meta_row = div()
                             .flex()
@@ -1561,7 +1178,7 @@ pub fn render_inventory_view(
                         if row.vaulted {
                             has_tag = true;
                             meta_row = meta_row.child(subtle_tag(
-                                "Vaulted".to_owned(),
+                                "Vaulted",
                                 theme.semantic.badge_vaulted,
                                 Some(game_icon(
                                     &catalog,
@@ -1608,39 +1225,20 @@ pub fn render_inventory_view(
 
                         if row.tradable {
                             bottom_row = bottom_row.child(
-                                div()
-                                    .id(format!("inv-trade-{idx}"))
-                                    .cursor_pointer()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .px(px(8.0))
-                                    .py(px(3.0))
-                                    .bg(theme.palette.primary.with_alpha(0.10))
-                                    .border_1()
-                                    .border_color(theme.palette.primary.with_alpha(0.28))
-                                    .hover(|s| {
-                                        s.bg(theme.palette.primary.with_alpha(0.22))
-                                            .border_color(theme.palette.primary.to_gpui_rgb())
-                                    })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                compact_action_button(
+                                    format!("inv-trade-{idx}"),
+                                    "Trade",
+                                    None,
+                                    ButtonVariant::Primary,
+                                    &theme,
+                                )
+                                .child(ui_icon(IconName::ArrowRight, 11.0, theme.palette.primary))
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
                                         cx.stop_propagation();
                                         this.open_item_in_market(trade_query.clone(), window, cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.palette.primary.to_gpui_rgb())
-                                            .child("Trade"),
-                                    )
-                                    .child(ui_icon(
-                                        IconName::ArrowRight,
-                                        11.0,
-                                        theme.palette.primary,
-                                    )),
+                                    },
+                                )),
                             );
                         }
 
@@ -1739,22 +1337,15 @@ pub fn render_inventory_view(
         .child(content_el);
 
     if view_state.filters_open || view_state.sort_menu_open {
-        root = root.child(
-            div()
-                .id("inv-overlay-backdrop")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.view_states.inventory.filters_open = false;
-                        this.view_states.inventory.sort_menu_open = false;
-                        cx.notify();
-                    }),
-                ),
-        );
+        root = root.child(dismiss_backdrop("inv-overlay-backdrop").on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.view_states.inventory.filters_open = false;
+                this.view_states.inventory.sort_menu_open = false;
+                cx.notify();
+            }),
+        ));
     }
 
     (root.into_any_element(), Vec::new())

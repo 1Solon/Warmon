@@ -291,6 +291,11 @@ impl WarMonTheme {
         }
     }
 
+    /// High-contrast foreground text/icon color used on solid `palette.danger` fills (e.g. window close hover).
+    pub const fn on_danger(&self) -> HexColor {
+        HexColor(0x00FF_FFFF)
+    }
+
     pub fn is_light(&self) -> bool {
         relative_luminance(self.palette.background) > 0.4
     }

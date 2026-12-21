@@ -3,8 +3,9 @@
 use gpui::{AnyElement, FontWeight, IntoElement, ParentElement, Styled, div, px};
 use gpui_kit::assets::IconName;
 use warmon_app::{ConfigState, TelemetryState};
+use warmon_domain::{ContentDensity, GameDataLocale, InventorySource};
 
-use crate::components::{page_header, section_panel, status_pill};
+use crate::components::{section_panel, status_pill, view_header};
 use crate::i18n::{I18n, MsgKey};
 use crate::theme::WarMonTheme;
 
@@ -32,6 +33,21 @@ pub fn render_setup_view(
         stepper = stepper.child(status_pill(format!("{}. {title}", idx + 1), color));
     }
 
+    let game_locale_label = match cfg.config.game_data_locale {
+        GameDataLocale::Auto => "Auto".to_owned(),
+        other => other.de_code().to_ascii_uppercase(),
+    };
+    let density_label = match cfg.config.density {
+        ContentDensity::Compact => "Compact",
+        ContentDensity::Comfortable => "Comfortable",
+    };
+    let inv_source_label = match cfg.config.inventory_source {
+        InventorySource::None => "Off",
+        InventorySource::LiveMemory => "Live Memory",
+        InventorySource::AlecaFrame => "AlecaFrame",
+        InventorySource::InventoryFile => "Inventory File",
+    };
+
     let body = match step {
         0 => section_panel(theme, IconName::Palette, i18n.t(MsgKey::SetupStep1), None).child(
             div()
@@ -41,14 +57,13 @@ pub fn render_setup_view(
                 .gap(px(8.0))
                 .text_xs()
                 .child(format!(
-                    "UI Locale: {} · Game Data Locale: {:?}",
-                    cfg.config.ui_locale, cfg.config.game_data_locale
+                    "UI Locale: {} · Game Data Locale: {game_locale_label}",
+                    cfg.config.ui_locale
                 ))
                 .child(format!(
-                    "Active Theme: {} · Scale: {:.0}% · Density: {:?}",
+                    "Active Theme: {} · Scale: {:.0}% · Density: {density_label}",
                     theme.name,
-                    cfg.config.ui_scale * 100.0,
-                    cfg.config.density
+                    cfg.config.ui_scale * 100.0
                 )),
         ),
         1 => section_panel(theme, IconName::Package, i18n.t(MsgKey::SetupStep2), None).child(
@@ -59,8 +74,7 @@ pub fn render_setup_view(
                 .gap(px(8.0))
                 .text_xs()
                 .child(format!(
-                    "Active Inventory Source: {:?} (strictly opt-in read-only — zero DLL injection, zero game-file writes)",
-                    cfg.config.inventory_source
+                    "Active Inventory Source: {inv_source_label} (strictly opt-in read-only — zero DLL injection, zero game-file writes)"
                 ))
                 .child(
                     div()
@@ -112,7 +126,7 @@ pub fn render_setup_view(
                 .child(
                     div()
                         .text_color(theme.palette.muted.to_gpui_rgb())
-                        .child("You can always re-launch this wizard non-destructively from Settings → General."),
+                        .child("You can always re-launch this wizard non-destructively from Settings / General."),
                 ),
         ),
     };
@@ -120,15 +134,9 @@ pub fn render_setup_view(
     div()
         .flex()
         .flex_col()
-        .gap(px(16.0))
+        .gap(px(14.0))
         .max_w(px(820.0))
-        .child(page_header(
-            IconName::Compass,
-            i18n.t(MsgKey::SetupTitle),
-            "Configure your WarMon companion workspace in 4 quick steps",
-            None,
-            theme,
-        ))
+        .child(view_header(i18n.t(MsgKey::SetupTitle), None, theme))
         .child(stepper)
         .child(body)
         .into_any_element()

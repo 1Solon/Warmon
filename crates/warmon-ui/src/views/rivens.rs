@@ -13,13 +13,17 @@ use gpui::{
 use gpui_kit::assets::IconName;
 use serde_json::Value;
 use warmon_app::{CatalogState, InventoryState};
-use warmon_domain::{OwnedRiven, RivenGrade, compute_riven_endo_dissolve, grade_riven_intensity};
+use warmon_domain::{
+    NavEntry, OwnedRiven, RivenGrade, compute_riven_endo_dissolve, grade_riven_intensity,
+};
 
 use crate::components::{
-    InspectorTarget, empty_state, format_compact, format_int, game_icon, kpi_card_with_icon,
-    page_header_with_icon, polarity_icon_key, section_panel, status_pill, table_row_shell, ui_icon,
-    virtual_scroll_viewport,
+    InspectorTarget, currency_readout, empty_state_panel, empty_state_with_icon, format_compact,
+    format_int, game_icon, ghost_tab, header_stat, header_stats_row, polarity_icon_key,
+    responsive_grid_columns, section_panel_with_icon, status_pill, subtle_tag, table_row_shell,
+    toolbar_row, view_header, virtual_scroll_viewport,
 };
+use crate::nav::nav_icon;
 use crate::shell::ShellRoot;
 use crate::theme::WarMonTheme;
 use crate::views::RivensViewState;
@@ -170,128 +174,95 @@ pub fn render_rivens_view(
         .sum();
     let total_rolls: i64 = unveiled.iter().map(|r| i64::from(r.rerolls)).sum();
 
-    let header = page_header_with_icon(
-        game_icon(
-            catalog,
-            "nav_rivens",
-            IconName::Gem,
-            22.0,
-            theme.semantic.presence_ingame,
-        ),
+    let header = view_header(
         "Rivens",
-        "Inspect rolled stats, WFHelper grade ratings, Endo dissolve value, and veiled challenges",
-        Some(status_pill(
-            format!("{} Total Rivens", inv.rivens.len()),
-            theme.semantic.presence_ingame,
-        )),
+        Some(
+            header_stats_row()
+                .child(header_stat(
+                    Some(game_icon(
+                        catalog,
+                        "nav_rivens",
+                        IconName::Gem,
+                        28.0,
+                        theme.semantic.presence_ingame,
+                    )),
+                    "Unveiled",
+                    unveiled.len().to_string(),
+                    theme.palette.foreground,
+                    theme,
+                ))
+                .child(header_stat(
+                    None,
+                    "Veiled",
+                    veiled.len().to_string(),
+                    theme.palette.foreground,
+                    theme,
+                ))
+                .child(header_stat(
+                    None,
+                    "Total Rolls",
+                    format_int(total_rolls),
+                    theme.palette.foreground,
+                    theme,
+                ))
+                .child(header_stat(
+                    Some(game_icon(
+                        catalog,
+                        "endo",
+                        IconName::Zap,
+                        24.0,
+                        theme.semantic.currency_endo,
+                    )),
+                    "Endo Dissolve",
+                    format_compact(total_endo),
+                    theme.palette.foreground,
+                    theme,
+                ))
+                .into_any_element(),
+        ),
         theme,
     );
 
-    let kpis = div()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .gap(px(10.0))
-        .child(kpi_card_with_icon(
-            game_icon(
-                catalog,
-                "nav_rivens",
-                IconName::Gem,
-                18.0,
-                theme.semantic.presence_ingame,
-            ),
-            "UNVEILED RIVENS",
-            unveiled.len().to_string(),
-            format!("{} total rolls invested", format_int(total_rolls)),
-            theme.semantic.presence_ingame,
-            theme,
-        ))
-        .child(kpi_card_with_icon(
-            ui_icon(IconName::Lock, 15.0, theme.palette.accent),
-            "VEILED RIVENS",
-            veiled.len().to_string(),
-            "Grouped by unlock challenge",
-            theme.palette.accent,
-            theme,
-        ))
-        .child(kpi_card_with_icon(
-            game_icon(
-                catalog,
-                "endo",
-                IconName::Zap,
-                18.0,
-                theme.semantic.currency_endo,
-            ),
-            "TOTAL ENDO DISSOLVE",
-            format_compact(total_endo),
-            format!("{} Endo exact", format_int(total_endo)),
-            theme.semantic.currency_endo,
-            theme,
-        ));
-
-    // Sub-tabs rail + search bar
+    // Primary Toolbar: Ghost tabs + Search
     let tabs = [
         (0usize, format!("Unveiled ({})", unveiled.len())),
         (1usize, format!("Veiled ({})", veiled.len())),
         (2usize, "Riven Finder".to_owned()),
     ];
-    let mut tab_pill_rail = div()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .gap(px(4.0))
-        .p(px(4.0))
-        .rounded(px(9.0))
-        .bg(theme.bg_deep().to_gpui_rgb())
-        .border_1()
-        .border_color(theme.hairline_border());
-    for (idx, lbl) in tabs {
-        let active = view_state.active_tab == idx;
-        tab_pill_rail = tab_pill_rail.child(
-            div()
-                .id(format!("riven-tab-{idx}"))
-                .cursor_pointer()
-                .px(px(12.0))
-                .py(px(5.0))
-                .rounded(px(6.0))
-                .bg(if active {
-                    theme.semantic.presence_ingame.with_alpha(0.22)
-                } else {
-                    theme.bg_deep().to_hsla()
-                })
-                .border_1()
-                .border_color(if active {
-                    theme.semantic.presence_ingame.with_alpha(0.55)
-                } else {
-                    theme.bg_deep().to_hsla()
-                })
-                .text_xs()
-                .font_weight(if active {
-                    FontWeight::BOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(if active {
-                    theme.semantic.presence_ingame.to_gpui_rgb()
-                } else {
-                    theme.palette.foreground.to_gpui_rgb()
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.view_states.rivens.active_tab = idx;
-                    cx.notify();
-                }))
-                .child(lbl),
-        );
-    }
-
-    let tab_row = div()
+    let mut tab_strip = div()
         .flex()
         .flex_row()
         .flex_wrap()
         .items_center()
-        .gap(px(10.0))
-        .child(tab_pill_rail)
-        .child(div().flex_1().min_w(px(220.0)).child(search_slot));
+        .gap(px(4.0));
+    for (idx, lbl) in tabs {
+        let active = view_state.active_tab == idx;
+        tab_strip = tab_strip.child(
+            ghost_tab(format!("riven-tab-{idx}"), lbl, None, active, theme).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.view_states.rivens.active_tab = idx;
+                    cx.notify();
+                },
+            )),
+        );
+    }
+
+    let tab_row = toolbar_row(
+        tab_strip.into_any_element(),
+        Some(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .flex_1()
+                .min_w(px(200.0))
+                .max_w(px(300.0))
+                .child(search_slot)
+                .into_any_element(),
+        ),
+        theme,
+    );
 
     let q = view_state.search_query.trim().to_ascii_lowercase();
 
@@ -312,17 +283,14 @@ pub fn render_rivens_view(
                 .collect();
 
             if matching.is_empty() {
-                section_panel(theme, IconName::Gem, "Unveiled Rivens", None)
-                    .child(empty_state(
-                        IconName::Gem,
-                        "No Unveiled Rivens Found",
-                        "Sync your inventory or clear the search query.",
-                        theme,
-                    ))
-                    .into_any_element()
+                empty_state_panel(
+                    IconName::Gem,
+                    "No Unveiled Rivens Found",
+                    "Sync your inventory or clear the search query.",
+                    theme,
+                )
             } else {
-                let cols = ((content_width_px / 300.0).floor() as u16)
-                    .clamp(1, 5)
+                let cols = responsive_grid_columns(content_width_px, 300.0, 5)
                     .min(matching.len().max(1) as u16);
                 let cols_usize = usize::from(cols.max(1));
                 let row_count = matching.len().div_ceil(cols_usize);
@@ -345,12 +313,12 @@ pub fn render_rivens_view(
                             if start >= end {
                                 continue;
                             }
+                            let slice = &matching[start..end];
+                            let row_cols = slice.len() as u16;
                             let mut grid_row =
-                                div().w_full().grid().grid_cols(cols).gap(px(12.0));
+                                div().w_full().grid().grid_cols(row_cols).gap(px(10.0));
 
-                            for (col_offset, (r_idx, weapon)) in
-                                matching[start..end].iter().enumerate()
-                            {
+                            for (col_offset, (r_idx, weapon)) in slice.iter().enumerate() {
                                 let Some(r) = inv.rivens.get(*r_idx) else {
                                     continue;
                                 };
@@ -480,21 +448,19 @@ pub fn render_rivens_view(
                                         .w_full()
                                         .h(px(214.0))
                                         .min_w_0()
-                                        .rounded(px(10.0))
                                         .bg(theme.palette.surface.to_gpui_rgb())
                                         .border_1()
-                                        .border_color(theme.semantic.presence_ingame.with_alpha(0.30))
+                                        .border_color(theme.hairline_border())
                                         .hover(|s| {
-                                            s.bg(theme.palette.elevated.to_gpui_rgb()).border_color(
-                                                theme.semantic.presence_ingame.with_alpha(0.75),
-                                            )
+                                            s.bg(theme.palette.elevated.to_gpui_rgb())
+                                                .border_color(theme.strong_border())
                                         })
                                         .overflow_hidden()
                                         .child(
                                             div()
                                                 .h(px(2.0))
                                                 .w_full()
-                                                .bg(theme.semantic.presence_ingame.with_alpha(0.85)),
+                                                .bg(theme.semantic.presence_ingame.with_alpha(0.75)),
                                         )
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.open_inspector(
@@ -515,9 +481,7 @@ pub fn render_rivens_view(
                                                 .p(px(11.0))
                                                 .bg(theme.bg_deep().to_gpui_rgb())
                                                 .border_b_1()
-                                                .border_color(
-                                                    theme.semantic.presence_ingame.with_alpha(0.22),
-                                                )
+                                                .border_color(theme.hairline_border())
                                                 .child(
                                                     div()
                                                         .flex()
@@ -566,7 +530,6 @@ pub fn render_rivens_view(
                                                                             .items_center()
                                                                             .justify_center()
                                                                             .size(px(18.0))
-                                                                            .rounded(px(4.0))
                                                                             .bg(theme
                                                                                 .palette
                                                                                 .surface
@@ -603,9 +566,10 @@ pub fn render_rivens_view(
                                                                 ),
                                                         ),
                                                 )
-                                                .child(status_pill(
+                                                .child(subtle_tag(
                                                     format!("Grade {}", grade.as_str()),
                                                     grade_color,
+                                                    None,
                                                 )),
                                         )
                                         .child(stats_col)
@@ -621,32 +585,20 @@ pub fn render_rivens_view(
                                                 .border_t_1()
                                                 .border_color(theme.hairline_border())
                                                 .text_xs()
-                                                .child(status_pill(
+                                                .child(subtle_tag(
                                                     format!("{} Rolls", r.rerolls),
-                                                    theme.palette.accent,
+                                                    theme.palette.muted,
+                                                    None,
                                                 ))
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .gap(px(4.0))
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(
-                                                            theme
-                                                                .semantic
-                                                                .currency_endo
-                                                                .to_gpui_rgb(),
-                                                        )
-                                                        .child(game_icon(
-                                                            &catalog,
-                                                            "endo",
-                                                            IconName::Zap,
-                                                            13.0,
-                                                            theme.semantic.currency_endo,
-                                                        ))
-                                                        .child(format_int(endo)),
-                                                ),
+                                                .child(currency_readout(
+                                                    &catalog,
+                                                    "endo",
+                                                    IconName::Zap,
+                                                    format_int(endo),
+                                                    theme.semantic.currency_endo,
+                                                    theme.semantic.currency_endo,
+                                                    13.0,
+                                                )),
                                         ),
                                 );
                             }
@@ -654,7 +606,7 @@ pub fn render_rivens_view(
                             rendered_rows.push(
                                 div()
                                     .w_full()
-                                    .pb(px(12.0))
+                                    .pb(px(10.0))
                                     .child(grid_row)
                                     .into_any_element(),
                             );
@@ -663,7 +615,7 @@ pub fn render_rivens_view(
                         rendered_rows
                     }),
                 );
-                virtual_scroll_viewport(list, &scroll_handle, &sb_theme, false).into_any_element()
+                virtual_scroll_viewport(list, &scroll_handle, &sb_theme, true).into_any_element()
             }
         }
         1 => {
@@ -675,15 +627,15 @@ pub fn render_rivens_view(
                 }
                 *challenge_groups.entry(label).or_insert(0) += 1;
             }
-            let mut panel = section_panel(
+            let mut panel = section_panel_with_icon(
                 theme,
-                IconName::Lock,
+                nav_icon(catalog, NavEntry::Rivens, 16.0, theme.palette.primary),
                 format!("Veiled Rivens ({} grouped)", veiled.len()),
                 None,
             );
             if challenge_groups.is_empty() {
-                panel = panel.child(empty_state(
-                    IconName::Lock,
+                panel = panel.child(empty_state_with_icon(
+                    nav_icon(catalog, NavEntry::Rivens, 22.0, theme.palette.muted),
                     "No Veiled Rivens",
                     "No veiled Rivens match your filter.",
                     theme,
@@ -699,7 +651,7 @@ pub fn render_rivens_view(
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(challenge),
                             )
-                            .child(status_pill(format!("×{count}"), theme.palette.accent)),
+                            .child(status_pill(format!("×{count}"), theme.palette.primary)),
                     );
                 }
             }
@@ -717,11 +669,11 @@ pub fn render_rivens_view(
             .min_h_0()
             .overflow_y_scroll()
             .child(
-                section_panel(
+                section_panel_with_icon(
                     theme,
-                    IconName::Search,
+                    nav_icon(catalog, NavEntry::Rivens, 16.0, theme.palette.primary),
                     "WFM Riven Finder & Deep 6-Pass Scan",
-                    Some(status_pill("12 req/min budget · Burst 3", theme.palette.accent)),
+                    Some(status_pill("12 req/min budget · Burst 3", theme.palette.muted)),
                 )
                 .child(
                     div()
@@ -751,9 +703,8 @@ pub fn render_rivens_view(
         .min_h_0()
         .flex()
         .flex_col()
-        .gap(px(12.0))
+        .gap(px(10.0))
         .child(header)
-        .child(kpis)
         .child(tab_row)
         .child(body)
         .into_any_element()
