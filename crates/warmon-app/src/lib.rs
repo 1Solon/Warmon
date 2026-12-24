@@ -3721,6 +3721,7 @@ mod tests {
         cfg.inventory_source = InventorySource::InventoryFile;
         cfg.inventory_file_path = Some(inv_file.to_string_lossy().into_owned());
         app.dispatch(AppCommand::UpdateConfig(Box::new(cfg)));
+        assert!(app.flush_config_sync().is_ok());
         app.dispatch(AppCommand::SyncInventoryNow);
 
         let (ptx, prx) = oneshot::channel();
@@ -4096,6 +4097,7 @@ mod tests {
             presentation: WindowPresentation::Maximized,
             display_uuid: Some("display-uuid-2".to_owned()),
         });
+        assert!(app.flush_config_sync().is_ok());
         let (ptx, prx) = oneshot::channel();
         app.dispatch(AppCommand::Ping { reply: ptx });
         assert!(app.tokio_handle().block_on(prx).expect("ping after save"));
@@ -4149,6 +4151,7 @@ mod tests {
             presentation: WindowPresentation::Windowed,
             display_uuid: None,
         });
+        assert!(safe.flush_config_sync().is_ok());
         let (ptx, prx) = oneshot::channel();
         safe.dispatch(AppCommand::Ping { reply: ptx });
         assert!(safe.tokio_handle().block_on(prx).expect("ping safe mode"));

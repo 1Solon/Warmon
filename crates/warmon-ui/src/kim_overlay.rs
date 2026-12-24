@@ -10,6 +10,7 @@ use std::rc::Rc;
 #[cfg(target_os = "linux")]
 use std::sync::OnceLock;
 
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use gpui::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
 use gpui::{
     AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context, DisplayId, FontWeight,
@@ -25,6 +26,7 @@ use crate::components::{
     ButtonVariant, compact_action_button, icon_button, ui_icon, vertical_scrollbar,
 };
 use crate::i18n::{I18n, MsgKey};
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::platform_window::{PresentationTier, detect_presentation_tier};
 use crate::store::UiStore;
 use crate::theme::WarMonTheme;
@@ -131,35 +133,49 @@ impl KimOverlayController {
             slot.open_gen
         };
 
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let tier = detect_presentation_tier();
         let bounds = popup_bounds_for(anchor, target_display.as_deref());
         let slot_ref = Rc::clone(&self.slot);
 
         cx.spawn(async move |cx| {
-            let opened: anyhow::Result<AnyWindowHandle> = if tier == PresentationTier::WaylandLayerShell {
-                let layer_task = cx.update(|cx| {
-                    cx.open_window(
-                        layer_shell_window_options(anchor, target_display_id),
-                        |_window, cx| cx.new(KimOverlayView::new),
-                    )
-                });
-                match layer_task.await {
-                    Ok(h) => Ok(h.into()),
-                    Err(err) => {
-                        tracing::warn!(
-                            %err,
-                            "Wayland LayerShell rejected by compositor; falling back to PopUp overlay"
-                        );
-                        let popup_task = cx.update(|cx| {
-                            cx.open_window(
-                                popup_window_options(bounds, target_display_id),
-                                |_window, cx| cx.new(KimOverlayView::new),
-                            )
-                        });
-                        popup_task.await.map(Into::into)
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            let opened: anyhow::Result<AnyWindowHandle> =
+                if tier == PresentationTier::WaylandLayerShell {
+                    let layer_task = cx.update(|cx| {
+                        cx.open_window(
+                            layer_shell_window_options(anchor, target_display_id),
+                            |_window, cx| cx.new(KimOverlayView::new),
+                        )
+                    });
+                    match layer_task.await {
+                        Ok(h) => Ok(h.into()),
+                        Err(err) => {
+                            tracing::warn!(
+                                %err,
+                                "Wayland LayerShell rejected by compositor; falling back to PopUp overlay"
+                            );
+                            let popup_task = cx.update(|cx| {
+                                cx.open_window(
+                                    popup_window_options(bounds, target_display_id),
+                                    |_window, cx| cx.new(KimOverlayView::new),
+                                )
+                            });
+                            popup_task.await.map(Into::into)
+                        }
                     }
-                }
-            } else {
+                } else {
+                    let popup_task = cx.update(|cx| {
+                        cx.open_window(
+                            popup_window_options(bounds, target_display_id),
+                            |_window, cx| cx.new(KimOverlayView::new),
+                        )
+                    });
+                    popup_task.await.map(Into::into)
+                };
+
+            #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+            let opened: anyhow::Result<AnyWindowHandle> = {
                 let popup_task = cx.update(|cx| {
                     cx.open_window(
                         popup_window_options(bounds, target_display_id),
@@ -228,6 +244,7 @@ pub fn install_kim_overlay_controller(store: &UiStore, cx: &mut App) -> KimOverl
     controller
 }
 
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn layer_anchor_for(corner: AnchorCorner) -> Anchor {
     match corner {
         AnchorCorner::TopLeft | AnchorCorner::CenterLeft => Anchor::TOP | Anchor::LEFT,
@@ -458,6 +475,7 @@ fn popup_bounds_for(
     Bounds::new(point(x, y), size)
 }
 
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn layer_shell_window_options(
     corner: AnchorCorner,
     display_id: Option<DisplayId>,
