@@ -1213,7 +1213,6 @@ fn check_agents_map_paths_with(content: &str, exists: impl Fn(&str) -> bool) -> 
         "crates/",
         "docs/",
         "xtask/",
-        ".agents/",
         ".github/",
         "packaging/",
         "tests/",
@@ -1601,7 +1600,7 @@ mod tests {
             "crates/warmon-storage/schema/cache.sql",
             "CODING_STANDARDS.md",
         ];
-        let ok_doc = "Read `crates/warmon-storage/schema/cache.sql` and `CODING_STANDARDS.md` (ignore `target/xtask` and `cargo xtask check-all`).";
+        let ok_doc = "Read `crates/warmon-storage/schema/cache.sql`, `.agents/rules/local-only.md`, and `CODING_STANDARDS.md` (ignore `target/xtask` and `cargo xtask check-all`).";
         assert!(check_agents_map_paths_with(ok_doc, |p| existing.contains(&p)).is_ok());
 
         let stale_doc = "Read `crates/warmon-storage/schema/user.sql` before querying.";
