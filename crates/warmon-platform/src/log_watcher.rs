@@ -65,15 +65,6 @@ impl LogFileWatcher for FileLogWatcher {
                             .to_owned()
                     });
             }
-            if line.contains("ArbitrationStart:") && !line.contains("client=true") {
-                ctx.active_arbi_node = line
-                    .split("ArbitrationStart:")
-                    .nth(1)
-                    .and_then(|s| s.split_whitespace().next())
-                    .map(ToOwned::to_owned);
-            } else if line.contains("EndOfMatch") || line.contains("ArbitrationEnd") {
-                ctx.active_arbi_node = None;
-            }
         }
 
         let mut guard = self
@@ -87,7 +78,7 @@ impl LogFileWatcher for FileLogWatcher {
     }
 
     fn poll_new_lines(&self) -> Result<(Vec<String>, bool), PlatformError> {
-        let mut guard = self
+        let guard = &mut *self
             .state
             .lock()
             .map_err(|_| PlatformError::Ipc("log watcher lock poisoned".into()))?;
@@ -95,8 +86,8 @@ impl LogFileWatcher for FileLogWatcher {
             return Ok((Vec::new(), false));
         };
 
-        let mut file = File::open(path)?;
-        let len = file.metadata()?.len();
+        let meta = fs::metadata(path)?;
+        let len = meta.len();
         let mut truncated = false;
         if len < guard.offset {
             // Game restarted and truncated `EE.log`.
@@ -108,6 +99,7 @@ impl LogFileWatcher for FileLogWatcher {
             return Ok((Vec::new(), truncated));
         }
 
+        let mut file = File::open(path)?;
         file.seek(SeekFrom::Start(guard.offset))?;
         let to_read = usize::try_from(len - guard.offset)
             .unwrap_or(MAX_POLL_CHUNK_BYTES)

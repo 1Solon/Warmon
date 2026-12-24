@@ -25,7 +25,8 @@ pub fn render_stats_view(
     market: &MarketState,
     runs: &RunsState,
     theme: &WarMonTheme,
-) -> AnyElement {
+) -> (AnyElement, Vec<String>) {
+    let mut missing_icons = Vec::new();
     let mut root = div().flex().flex_col().gap(px(14.0));
 
     match tab {
@@ -200,11 +201,7 @@ pub fn render_stats_view(
                     nav_icon(catalog, NavEntry::Missions, 18.0, theme.palette.accent),
                     "MISSIONS RECORDED",
                     runs.mission_runs.len().to_string(),
-                    format!(
-                        "{} Arbi · {} PT runs",
-                        runs.arbi_runs.len(),
-                        runs.pt_runs.len()
-                    ),
+                    "Non-hub completed runs",
                     theme.palette.accent,
                     theme,
                 ))
@@ -249,6 +246,7 @@ pub fn render_stats_view(
                             .gap(px(10.0))
                             .w(px(236.0))
                             .p(px(10.0))
+                            .rounded(theme.radius_sm())
                             .bg(theme.bg_deep().to_gpui_rgb())
                             .border_1()
                             .border_color(theme.hairline_border())
@@ -256,7 +254,14 @@ pub fn render_stats_view(
                                 s.bg(theme.palette.elevated.to_gpui_rgb())
                                     .border_color(theme.strong_border())
                             })
-                            .child(item_artwork(catalog, path_str, &h.category, 46.0, theme))
+                            .child(item_artwork(
+                                catalog,
+                                path_str,
+                                &h.category,
+                                46.0,
+                                theme,
+                                &mut missing_icons,
+                            ))
                             .child(
                                 div()
                                     .flex_1()
@@ -300,5 +305,5 @@ pub fn render_stats_view(
         }
     }
 
-    root.into_any_element()
+    (root.into_any_element(), missing_icons)
 }

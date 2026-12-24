@@ -12,7 +12,7 @@ use gpui_kit::assets::IconName;
 use warmon_app::CatalogState;
 
 use crate::components::{empty_state, game_icon, ui_icon};
-use crate::theme::{HexColor, WarMonTheme};
+use crate::theme::{HexColor, RADIUS_XS, WarMonTheme};
 
 /// Visual tone for standard rectangular action buttons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +135,7 @@ pub fn ghost_tab(
         .gap(px(8.0))
         .h(px(36.0))
         .px(px(12.0))
+        .rounded(theme.radius_md())
         .bg(if active { active_bg } else { transparent })
         .border_1()
         .border_color(if active { active_border } else { transparent })
@@ -197,6 +198,7 @@ pub fn toolbar_button(
         .gap(px(8.0))
         .h(px(36.0))
         .px(px(12.0))
+        .rounded(theme.radius_md())
         .bg(if active { active_bg } else { idle_bg })
         .border_1()
         .border_color(if active { active_border } else { idle_border })
@@ -232,6 +234,7 @@ pub fn filter_chip(
         .gap(px(5.0))
         .h(px(28.0))
         .px(px(10.0))
+        .rounded(theme.radius_sm())
         .bg(if active { active_bg } else { idle_bg })
         .border_1()
         .border_color(if active { active_border } else { idle_border })
@@ -319,6 +322,12 @@ fn styled_action_button(
         ),
     };
 
+    let radius = if height_px <= 26.0 {
+        theme.radius_sm()
+    } else {
+        theme.radius_md()
+    };
+
     let mut btn = div()
         .id(id)
         .cursor_pointer()
@@ -330,6 +339,7 @@ fn styled_action_button(
         .gap(px(5.0))
         .h(px(height_px))
         .px(px(pad_x))
+        .rounded(radius)
         .bg(bg)
         .border_1()
         .border_color(border)
@@ -367,6 +377,7 @@ pub fn icon_button(
         .items_center()
         .justify_center()
         .size(px(box_size))
+        .rounded(theme.radius_sm())
         .when(bordered, |d| {
             d.bg(theme.bg_deep().to_gpui_rgb())
                 .border_1()
@@ -393,6 +404,7 @@ pub fn subtle_tag(
         .flex_shrink_0()
         .px(px(6.0))
         .py(px(1.0))
+        .rounded(px(RADIUS_XS))
         .bg(color.with_alpha(0.12))
         .border_1()
         .border_color(color.with_alpha(0.28));
@@ -438,6 +450,7 @@ pub fn artwork_bay(
                 .right(px(0.0))
                 .px(px(6.0))
                 .py(px(1.0))
+                .rounded_tl(theme.radius_xs())
                 .bg(theme.palette.background.with_alpha(0.90))
                 .text_xs()
                 .font_weight(FontWeight::BOLD)
@@ -477,10 +490,11 @@ pub fn currency_readout(
         .into_any_element()
 }
 
-/// Standard square `surface` card container with `1px` quiet hairline border and hover highlight.
+/// Standard subtly rounded `surface` card container with `1px` quiet hairline border and hover highlight.
 pub fn surface_card(theme: &WarMonTheme) -> Div {
     let strong = theme.strong_border();
     div()
+        .rounded(theme.radius_md())
         .bg(theme.palette.surface.to_gpui_rgb())
         .border_1()
         .border_color(theme.hairline_border())
@@ -491,13 +505,14 @@ pub fn surface_card(theme: &WarMonTheme) -> Div {
 pub fn recessed_tile(theme: &WarMonTheme) -> Div {
     let strong = theme.strong_border();
     div()
+        .rounded(theme.radius_sm())
         .bg(theme.bg_deep().to_gpui_rgb())
         .border_1()
         .border_color(theme.hairline_border())
         .hover(move |s| s.border_color(strong))
 }
 
-/// Standalone square empty-state panel (`surface` + `hairline_border()` wrapping `empty_state`).
+/// Standalone empty-state panel (`surface` + `hairline_border()` wrapping `empty_state`).
 pub fn empty_state_panel(
     icon: IconName,
     title: impl Into<String>,
@@ -506,6 +521,7 @@ pub fn empty_state_panel(
 ) -> AnyElement {
     div()
         .w_full()
+        .rounded(theme.radius_lg())
         .bg(theme.palette.surface.to_gpui_rgb())
         .border_1()
         .border_color(theme.hairline_border())
@@ -526,6 +542,8 @@ pub fn anchored_popover(
         .w(px(width_px))
         .flex()
         .flex_col()
+        .rounded(theme.radius_lg())
+        .overflow_hidden()
         .bg(theme.palette.surface.to_gpui_rgb())
         .border_1()
         .border_color(theme.strong_border())
@@ -627,6 +645,7 @@ pub fn popover_check_row(
                 .items_center()
                 .justify_center()
                 .size(px(16.0))
+                .rounded(theme.radius_xs())
                 .bg(if active {
                     theme.palette.primary.with_alpha(0.22)
                 } else {
@@ -763,12 +782,13 @@ pub fn toggle_row(
                 .w(px(36.0))
                 .h(px(18.0))
                 .p(px(2.0))
+                .rounded(theme.radius_sm())
                 .bg(track_bg)
                 .border_1()
                 .border_color(track_border)
                 .when(enabled, Styled::justify_end)
                 .when(!enabled, Styled::justify_start)
-                .child(div().size(px(12.0)).bg(knob_bg)),
+                .child(div().size(px(12.0)).rounded(theme.radius_xs()).bg(knob_bg)),
         )
 }
 

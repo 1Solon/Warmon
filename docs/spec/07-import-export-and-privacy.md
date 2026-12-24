@@ -42,19 +42,14 @@ Extends [ADR-0002](../adr/0002-read-only-inventory-and-pure-telemetry-pipeline.m
 - **One-Click Batch Rollback (`user.db::import_batches`)**:
   - Rolling back an **Import Batch** deletes only unmodified rows matching `import_batch_id`: trades manually edited by the user (`edited_at_ms IS NOT NULL`) are preserved and reported in the rollback summary.
 
-## 3. `EE.log` Segment Imports for Arbitration & Profit-Taker Runs
+## 3. Streaming `EE.log` Importer (`256 MiB` Bounded Replay)
+
+> **Note:** Arbitration & Profit-Taker Run Analysis archival (`arbi_runs`, `pt_runs`, `logs/runs/{arbi,pt}/`) has been retired (see migration `0003_drop_run_analysis.sql` and `11-views-liveops-runs-settings.md §5`). The bounded streaming `EE.log` importer remains active for trade/telemetry replay.
 
 - **Unified Streaming Importer**:
   - Accepts `.log` and `.log.gz` files opened read-only with shared access (safe against a live Warframe `EE.log`).
   - Streams line-by-line up to **`256 MiB` uncompressed** (enforcing a hard decompressed byte ceiling on `.log.gz` to block gzip bombs; never buffering whole logs in RAM).
-  - Replays lines through the exact same `warmon-domain::TelemetryReducer` file-line path used during live tracking, extracting both **Arbitration Runs** and **Profit-Taker Runs** in one pass (or scoped to the invoking view tab).
-- **Wall-Clock Anchoring**:
-  - Parse `Sys [Diag]: Current time: ... [UTC: ...]` from log headers to compute `game_time_zero_ms = utc_ms - line_ts_ms`; when absent (truncated/sliced logs), anchor via `file_mtime_ms - max(0, last_ts_sec - run_start_sec) * 1000`.
-- **Host/Quality Parity & Summary Reporting**:
-  - Apply the exact same persistence filters as live runs (`host_telemetry && rotations >= 2` for Arbitration; `confirmed && host_telemetry && phases > 0` for Profit-Taker), returning an explicit UI breakdown (`imported`, `duplicates_skipped`, `non_host_skipped`, `too_short_skipped`).
-- **Deduplication & Slice Archival**:
-  - Deduplicate against existing `arbi_runs` / `pt_runs` by run content fingerprint (Arbi: `node_id | mission_type | rotations | drones_killed | valid_enemies_killed | round(active_duration_ms / 1000)`; PT: `complete | bugged | round(total_ms / 100) | phase_splits_hash`) within **`±60 s`** of `started_at_ms`, or identical raw-slice `SHA-256`.
-  - Archive **only** the extracted per-run slice to `<data_dir>/logs/runs/{arbi,pt}/<run_id>.log.gz`.
+  - Replays lines through `warmon-domain::TelemetryReducer`, advancing virtual time by recorded line timestamps and redacting player/partner identifiers before CLI serialization.
 
 ## 4. Export Surface, Partner Redaction, CSV Hardening & User Backups
 

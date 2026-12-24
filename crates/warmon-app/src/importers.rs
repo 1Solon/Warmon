@@ -7,9 +7,8 @@ use std::path::Path;
 
 use flate2::read::GzDecoder;
 use warmon_domain::{
-    ArbiRun, ArbiRunParser, DateFormatHint, GameEvent, GameEventKind, ImportBatch,
-    ProfitTakerParser, ProfitTakerRun, StagedTradeImport, TelemetryInput, TelemetryReducer,
-    stage_gdpr_trade_csv,
+    DateFormatHint, GameEvent, GameEventKind, ImportBatch, StagedTradeImport, TelemetryInput,
+    TelemetryReducer, stage_gdpr_trade_csv,
 };
 use warmon_storage::UserDb;
 
@@ -23,13 +22,11 @@ pub struct EeLogImportSummary {
     pub bytes_read: u64,
     pub lines_read: usize,
     pub events_detected: usize,
-    pub arbi_runs: Vec<ArbiRun>,
-    pub pt_runs: Vec<ProfitTakerRun>,
     pub trade_events: Vec<GameEvent>,
 }
 
-/// Stream a `.log` or `.log.gz` file through `TelemetryReducer`, `ArbiRunParser`, and
-/// `ProfitTakerParser`, strictly aborting if decompressed bytes exceed `256 MiB` (gzip-bomb guard!).
+/// Stream a `.log` or `.log.gz` file through `TelemetryReducer`, strictly aborting if decompressed
+/// bytes exceed `256 MiB` (gzip-bomb guard!).
 pub fn import_ee_log_streaming(path: &Path) -> Result<EeLogImportSummary, AppError> {
     let file = File::open(path)?;
     let mut magic = [0u8; 2];
@@ -53,8 +50,6 @@ pub fn import_ee_log_from_reader<R: Read>(
     let mut limited = BufReader::new(reader.take(max_bytes.saturating_add(1)));
     let mut summary = EeLogImportSummary::default();
     let mut reducer = TelemetryReducer::new();
-    let mut arbi = ArbiRunParser::new();
-    let mut pt = ProfitTakerParser::new();
 
     let mut buf = Vec::with_capacity(4096);
     let mut virtual_ms: u64 = 1_000;
@@ -84,12 +79,6 @@ pub fn import_ee_log_from_reader<R: Read>(
             if matches!(ev.event, GameEventKind::TradeCompleted { .. }) {
                 summary.trade_events.push(ev);
             }
-        }
-        if let Some(run) = arbi.feed_line(clean, virtual_ms as i64) {
-            summary.arbi_runs.push(run);
-        }
-        if let Some(run) = pt.feed_line(clean, virtual_ms as i64) {
-            summary.pt_runs.push(run);
         }
         virtual_ms = virtual_ms.saturating_add(100);
     }

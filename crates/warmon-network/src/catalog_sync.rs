@@ -47,6 +47,30 @@ impl Default for CatalogEndpoints {
     }
 }
 
+/// Structured outcome of a live catalog sync with per-dataset completeness flags so storage
+/// never wipes previously valid cached tables after a partial upstream failure.
+#[derive(Debug, Clone)]
+pub struct LiveCatalogFetchOutcome {
+    pub bundle: SeedBundle,
+    /// True only when DE Public Export index and all core item manifests succeeded.
+    pub items_complete: bool,
+    /// True only when `ExportRecipes` succeeded.
+    pub recipes_complete: bool,
+    /// True only when WFCD `Relics.json` succeeded with non-empty relics.
+    pub relics_complete: bool,
+    /// Upstream source identifiers that failed or were missing from the index.
+    pub failed_sources: Vec<String>,
+}
+
+impl LiveCatalogFetchOutcome {
+    pub fn is_fully_complete(&self) -> bool {
+        self.items_complete
+            && self.recipes_complete
+            && self.relics_complete
+            && self.failed_sources.is_empty()
+    }
+}
+
 /// Patch DE Public Export LZMA-Alone header bytes `[5..13]` to `0xFFFFFFFFFFFFFFFF` (EOS streaming)
 /// and decompress into raw UTF-8 bytes.
 pub fn decompress_de_lzma(raw: &[u8]) -> Result<Vec<u8>, NetworkError> {
@@ -371,7 +395,7 @@ impl CatalogSyncClient {
             .get(ETAG)
             .and_then(|v| v.to_str().ok())
             .map(ToOwned::to_owned);
-        let compressed = resp.bytes().await?;
+        let compressed = crate::read_response_bounded(resp, 4 * 1024 * 1024, "DE index").await?;
         let raw = decompress_de_lzma(&compressed)?;
         let text = String::from_utf8_lossy(&raw);
         let manifests: Vec<String> = text
@@ -396,7 +420,7 @@ impl CatalogSyncClient {
                 message: format!("DE manifest fetch failed: {manifest_name}"),
             });
         }
-        let text = resp.text().await?;
+        let text = crate::read_text_bounded(resp, 64 * 1024 * 1024, manifest_name).await?;
         let scrubbed = scrub_de_control_chars(&text);
         let parsed: Value = serde_json::from_str(&scrubbed)?;
         Ok(parsed)
@@ -411,14 +435,9 @@ impl CatalogSyncClient {
             "{}/info.json",
             self.endpoints.wfcd_drops_base.trim_end_matches('/')
         );
-        let info: Value = self
-            .http
-            .get(&info_url)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        let info_resp = self.http.get(&info_url).send().await?.error_for_status()?;
+        let info: Value =
+            crate::read_json_bounded(info_resp, 1024 * 1024, "WFCD drops info").await?;
         let hash = info
             .get("hash")
             .and_then(Value::as_str)
@@ -432,14 +451,9 @@ impl CatalogSyncClient {
             "{}/all.json",
             self.endpoints.wfcd_drops_base.trim_end_matches('/')
         );
-        let all: Value = self
-            .http
-            .get(&all_url)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        let all_resp = self.http.get(&all_url).send().await?.error_for_status()?;
+        let all: Value =
+            crate::read_json_bounded(all_resp, 64 * 1024 * 1024, "WFCD all drops").await?;
         let drops = parse_wfcd_all_drops(&all);
         Ok(Some((drops, hash)))
     }
@@ -453,14 +467,9 @@ impl CatalogSyncClient {
             "{}/package.json",
             self.endpoints.wfcd_items_base.trim_end_matches('/')
         );
-        let pkg: Value = self
-            .http
-            .get(&pkg_url)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        let pkg_resp = self.http.get(&pkg_url).send().await?.error_for_status()?;
+        let pkg: Value =
+            crate::read_json_bounded(pkg_resp, 1024 * 1024, "WFCD package.json").await?;
         let version = pkg
             .get("version")
             .and_then(Value::as_str)
@@ -474,14 +483,14 @@ impl CatalogSyncClient {
             "{}/data/json/Relics.json",
             self.endpoints.wfcd_items_base.trim_end_matches('/')
         );
-        let text = self
+        let relics_resp = self
             .http
             .get(&relics_url)
             .send()
             .await?
-            .error_for_status()?
-            .text()
-            .await?;
+            .error_for_status()?;
+        let text =
+            crate::read_text_bounded(relics_resp, 64 * 1024 * 1024, "WFCD Relics.json").await?;
         let relics = parse_wfcd_relics(&text)?;
         Ok(Some((relics, version)))
     }
@@ -514,7 +523,7 @@ impl CatalogSyncClient {
             .get(ETAG)
             .and_then(|v| v.to_str().ok())
             .map(ToOwned::to_owned);
-        let text = resp.text().await?;
+        let text = crate::read_text_bounded(resp, 4 * 1024 * 1024, "arbys.txt").await?;
         Ok(Some((parse_arbi_schedule_txt(&text), next_etag)))
     }
 
@@ -536,7 +545,7 @@ impl CatalogSyncClient {
                 message: format!("wiki raw fetch failed for {page}"),
             });
         }
-        Ok(resp.text().await?)
+        crate::read_text_bounded(resp, 16 * 1024 * 1024, page).await
     }
 
     /// Fetch `/v2/items` from `warframe.market` for tradability, slugs, ducats, and thumbnails.
@@ -555,7 +564,7 @@ impl CatalogSyncClient {
                 message: "WFM /v2/items fetch failed".to_owned(),
             });
         }
-        let doc: Value = resp.json().await?;
+        let doc: Value = crate::read_json_bounded(resp, 16 * 1024 * 1024, "WFM /v2/items").await?;
         Ok(doc
             .get("data")
             .and_then(Value::as_array)
@@ -567,182 +576,189 @@ impl CatalogSyncClient {
     /// WFCD `Relics.json`, and `browse.wf/arbys.txt`. Individual upstream failures degrade
     /// gracefully without discarding already-fetched data.
     pub async fn fetch_full_live_catalog(&self, locale: GameDataLocale) -> SeedBundle {
+        self.fetch_full_live_catalog_checked(locale).await.bundle
+    }
+
+    /// Fetch live Warframe catalog datasets and report per-dataset completeness alongside any
+    /// failed upstream sources so callers only perform full-table replacement when complete.
+    pub async fn fetch_full_live_catalog_checked(
+        &self,
+        locale: GameDataLocale,
+    ) -> LiveCatalogFetchOutcome {
         let mut items_map: BTreeMap<String, CatalogItem> = BTreeMap::new();
         let mut recipes: Vec<CatalogRecipe> = Vec::new();
         let mut textures: BTreeMap<String, String> = BTreeMap::new();
+        let mut failed_sources: Vec<String> = Vec::new();
+        let mut items_complete = false;
+        let mut recipes_complete = false;
 
         // 1. Fetch DE Public Export index + manifests concurrently.
-        if let Ok(Some((manifests, _))) = self.fetch_de_index(locale, None).await {
-            let pick = |prefix: &str| -> Option<String> {
-                manifests.iter().find(|m| m.starts_with(prefix)).cloned()
-            };
+        match self.fetch_de_index(locale, None).await {
+            Ok(Some((manifests, _))) => {
+                let pick = |prefix: &str| -> Option<String> {
+                    manifests.iter().find(|m| m.starts_with(prefix)).cloned()
+                };
 
-            let manifest_names = [
-                ("ExportManifest", pick("ExportManifest")),
-                ("ExportWarframes", pick("ExportWarframes")),
-                ("ExportWeapons", pick("ExportWeapons")),
-                ("ExportUpgrades", pick("ExportUpgrades")),
-                ("ExportResources", pick("ExportResources")),
-                ("ExportSentinels", pick("ExportSentinels")),
-                ("ExportGear", pick("ExportGear")),
-                ("ExportRelicArcane", pick("ExportRelicArcane")),
-                ("ExportCustoms", pick("ExportCustoms")),
-                ("ExportKeys", pick("ExportKeys")),
-                ("ExportDrones", pick("ExportDrones")),
-                ("ExportRecipes", pick("ExportRecipes")),
-            ];
+                let manifest_names = [
+                    ("ExportManifest", pick("ExportManifest")),
+                    ("ExportWarframes", pick("ExportWarframes")),
+                    ("ExportWeapons", pick("ExportWeapons")),
+                    ("ExportUpgrades", pick("ExportUpgrades")),
+                    ("ExportResources", pick("ExportResources")),
+                    ("ExportSentinels", pick("ExportSentinels")),
+                    ("ExportGear", pick("ExportGear")),
+                    ("ExportRelicArcane", pick("ExportRelicArcane")),
+                    ("ExportCustoms", pick("ExportCustoms")),
+                    ("ExportKeys", pick("ExportKeys")),
+                    ("ExportDrones", pick("ExportDrones")),
+                    ("ExportRecipes", pick("ExportRecipes")),
+                ];
 
-            let futs = manifest_names.into_iter().filter_map(|(kind, name)| {
-                name.map(|n| async move { (kind, self.fetch_de_manifest_json(&n).await) })
-            });
-            let results = futures_util::future::join_all(futs).await;
+                let mut present_item_manifests = 0usize;
+                let mut succeeded_item_manifests = 0usize;
+                let mut missing_mandatory = false;
+                for (kind, name) in &manifest_names {
+                    if name.is_none() {
+                        missing_mandatory = true;
+                        failed_sources.push((*kind).to_owned());
+                    } else if *kind != "ExportRecipes" {
+                        present_item_manifests += 1;
+                    }
+                }
 
-            // Parse ExportManifest first so texture paths are ready for every item.
-            for (kind, res) in &results {
-                if *kind == "ExportManifest"
-                    && let Ok(doc) = res
-                    && let Some(arr) = doc.get("Manifest").and_then(Value::as_array)
-                {
-                    for entry in arr {
-                        if let (Some(u), Some(tex)) = (
-                            entry.get("uniqueName").and_then(Value::as_str),
-                            entry.get("textureLocation").and_then(Value::as_str),
-                        ) && let Ok(norm) = InternalPath::normalize(u)
-                        {
-                            textures.insert(norm.into_inner(), tex.to_owned());
+                let futs = manifest_names.into_iter().filter_map(|(kind, name)| {
+                    name.map(|n| async move { (kind, self.fetch_de_manifest_json(&n).await) })
+                });
+                let results = futures_util::future::join_all(futs).await;
+
+                // Parse ExportManifest first so texture paths are ready for every item.
+                let mut manifest_textures_valid = false;
+                for (kind, res) in &results {
+                    if *kind == "ExportManifest"
+                        && let Ok(doc) = res
+                        && let Some(arr) = doc.get("Manifest").and_then(Value::as_array)
+                    {
+                        for entry in arr {
+                            if let (Some(u), Some(tex)) = (
+                                entry.get("uniqueName").and_then(Value::as_str),
+                                entry.get("textureLocation").and_then(Value::as_str),
+                            ) && let Ok(norm) = InternalPath::normalize(u)
+                            {
+                                textures.insert(norm.into_inner(), tex.to_owned());
+                            }
                         }
+                        manifest_textures_valid = !textures.is_empty();
                     }
                 }
-            }
 
-            // Parse all item manifests BEFORE `ExportRecipes` so blueprint synthesis can resolve
-            // Gear, Companion, Cosmetic, Key, Drone, and Arcane/Relic result names & textures.
-            let mut recipes_doc: Option<Value> = None;
-            for (kind, res) in results {
-                let Ok(doc) = res else {
-                    continue;
-                };
-                match kind {
-                    "ExportWarframes" => {
-                        parse_de_items_array(
-                            &doc,
-                            "ExportWarframes",
-                            "Warframe",
-                            &textures,
-                            &mut items_map,
-                        );
+                // Parse all item manifests BEFORE `ExportRecipes` so blueprint synthesis can resolve
+                // Gear, Companion, Cosmetic, Key, Drone, and Arcane/Relic result names & textures.
+                let mut recipes_doc: Option<Value> = None;
+                for (kind, res) in results {
+                    let Ok(doc) = res else {
+                        failed_sources.push(kind.to_owned());
+                        continue;
+                    };
+                    if kind == "ExportManifest" {
+                        if manifest_textures_valid {
+                            succeeded_item_manifests += 1;
+                        } else {
+                            failed_sources.push("ExportManifest".to_owned());
+                        }
+                        continue;
                     }
-                    "ExportWeapons" => {
-                        parse_de_items_array(
-                            &doc,
-                            "ExportWeapons",
-                            "Weapon",
-                            &textures,
-                            &mut items_map,
-                        );
+                    if kind == "ExportRecipes" {
+                        let valid_recipes = doc
+                            .get("ExportRecipes")
+                            .and_then(Value::as_array)
+                            .is_some_and(|a| !a.is_empty());
+                        if valid_recipes {
+                            recipes_doc = Some(doc);
+                        } else {
+                            failed_sources.push("ExportRecipes".to_owned());
+                        }
+                        continue;
                     }
-                    "ExportUpgrades" => {
-                        parse_de_items_array(
-                            &doc,
-                            "ExportUpgrades",
-                            "Mod",
-                            &textures,
-                            &mut items_map,
-                        );
+                    let default_cat = match kind {
+                        "ExportWarframes" => Some("Warframe"),
+                        "ExportWeapons" => Some("Weapon"),
+                        "ExportUpgrades" => Some("Mod"),
+                        "ExportResources" => Some("Resource"),
+                        "ExportSentinels" => Some("Companion"),
+                        "ExportGear" | "ExportDrones" => Some("Gear"),
+                        "ExportRelicArcane" => Some("Relic"),
+                        "ExportCustoms" => Some("Cosmetic"),
+                        "ExportKeys" => Some("Key"),
+                        _ => None,
+                    };
+                    let Some(cat) = default_cat else {
+                        continue;
+                    };
+                    if doc.get(kind).and_then(Value::as_array).is_none() {
+                        failed_sources.push(kind.to_owned());
+                        continue;
                     }
-                    "ExportResources" => {
-                        parse_de_items_array(
-                            &doc,
-                            "ExportResources",
-                            "Resource",
-                            &textures,
-                            &mut items_map,
-                        );
+                    let parsed_count =
+                        parse_de_items_array(&doc, kind, cat, &textures, &mut items_map);
+                    if parsed_count == 0 {
+                        failed_sources.push(kind.to_owned());
+                    } else {
+                        succeeded_item_manifests += 1;
                     }
-                    "ExportSentinels" => {
-                        parse_de_items_array(
-                            &doc,
-                            "ExportSentinels",
-                            "Companion",
-                            &textures,
-                            &mut items_map,
-                        );
-                    }
-                    "ExportGear" => {
-                        parse_de_items_array(&doc, "ExportGear", "Gear", &textures, &mut items_map);
-                    }
-                    "ExportRelicArcane" => {
-                        parse_de_items_array(
-                            &doc,
-                            "ExportRelicArcane",
-                            "Relic",
-                            &textures,
-                            &mut items_map,
-                        );
-                    }
-                    "ExportCustoms" => {
-                        parse_de_items_array(
-                            &doc,
-                            "ExportCustoms",
-                            "Cosmetic",
-                            &textures,
-                            &mut items_map,
-                        );
-                    }
-                    "ExportKeys" => {
-                        parse_de_items_array(&doc, "ExportKeys", "Key", &textures, &mut items_map);
-                    }
-                    "ExportDrones" => {
-                        parse_de_items_array(
-                            &doc,
-                            "ExportDrones",
-                            "Gear",
-                            &textures,
-                            &mut items_map,
-                        );
-                    }
-                    "ExportRecipes" => {
-                        recipes_doc = Some(doc);
-                    }
-                    _ => {}
                 }
-            }
 
-            if let Some(doc) = recipes_doc {
-                parse_de_recipes_array(&doc, &textures, &mut recipes, &mut items_map);
-            }
-
-            // Register manifest-only pickup/key textures (e.g. Dojo pigment pickups, Dojo keys)
-            // that appear in player inventory holdings without a dedicated item manifest entry.
-            for (path, tex) in &textures {
-                let manifest_cat = if path.contains("/DojoColors/") {
-                    Some("Resource")
-                } else if path.starts_with("/Lotus/Types/Keys/") {
-                    Some("Key")
-                } else {
-                    None
-                };
-                if let Some(cat) = manifest_cat
-                    && !items_map.contains_key(path)
-                    && let Ok(internal_path) = InternalPath::normalize(path)
-                {
-                    items_map.insert(
-                        path.clone(),
-                        CatalogItem {
-                            internal_path,
-                            category: cat.to_owned(),
-                            name_en: humanize_path_tail(path),
-                            localized_names: BTreeMap::new(),
-                            mastery_req: None,
-                            tradable: false,
-                            vaulted: false,
-                            ducats: None,
-                            max_rank: None,
-                            texture_path: Some(tex.clone()),
-                            extra: Value::Null,
-                        },
-                    );
+                if let Some(doc) = recipes_doc {
+                    parse_de_recipes_array(&doc, &textures, &mut recipes, &mut items_map);
+                    recipes_complete = !recipes.is_empty();
+                    if !recipes_complete {
+                        failed_sources.push("ExportRecipes".to_owned());
+                    }
+                } else if !failed_sources.iter().any(|s| s == "ExportRecipes") {
+                    failed_sources.push("ExportRecipes".to_owned());
                 }
+
+                // Register manifest-only pickup/key textures (e.g. Dojo pigment pickups, Dojo keys)
+                // that appear in player inventory holdings without a dedicated item manifest entry.
+                for (path, tex) in &textures {
+                    let manifest_cat = if path.contains("/DojoColors/") {
+                        Some("Resource")
+                    } else if path.starts_with("/Lotus/Types/Keys/") {
+                        Some("Key")
+                    } else {
+                        None
+                    };
+                    if let Some(cat) = manifest_cat
+                        && !items_map.contains_key(path)
+                        && let Ok(internal_path) = InternalPath::normalize(path)
+                    {
+                        items_map.insert(
+                            path.clone(),
+                            CatalogItem {
+                                internal_path,
+                                category: cat.to_owned(),
+                                name_en: humanize_path_tail(path),
+                                localized_names: BTreeMap::new(),
+                                mastery_req: None,
+                                tradable: false,
+                                vaulted: false,
+                                ducats: None,
+                                max_rank: None,
+                                texture_path: Some(tex.clone()),
+                                extra: Value::Null,
+                            },
+                        );
+                    }
+                }
+
+                items_complete = !missing_mandatory
+                    && manifest_textures_valid
+                    && present_item_manifests > 0
+                    && succeeded_item_manifests == present_item_manifests
+                    && recipes_complete
+                    && !items_map.is_empty();
+            }
+            Ok(None) | Err(_) => {
+                failed_sources.push("DEIndex".to_owned());
             }
         }
 
@@ -754,14 +770,29 @@ impl CatalogSyncClient {
         );
 
         let mut wfm_items = Vec::new();
-        if let Ok(raw_wfm) = wfm_res {
-            merge_wfm_v2_items(&raw_wfm, &mut items_map, &mut wfm_items);
+        match wfm_res {
+            Ok(raw_wfm) if !raw_wfm.is_empty() => {
+                let accepted = merge_wfm_v2_items(&raw_wfm, &mut items_map, &mut wfm_items);
+                if accepted == 0 {
+                    items_complete = false;
+                    failed_sources.push("WfmItems".to_owned());
+                }
+            }
+            _ => {
+                items_complete = false;
+                failed_sources.push("WfmItems".to_owned());
+            }
         }
 
-        let catalog_relics = relics_res
-            .ok()
-            .flatten()
-            .map_or_default(|(relics, _)| relics);
+        let (catalog_relics, relics_complete) = match relics_res {
+            Ok(Some((relics, _))) if !relics.is_empty() => (relics, true),
+            _ => {
+                // WFCD relics contribute supplemental `CatalogItem` entries and vaulted flags.
+                items_complete = false;
+                failed_sources.push("WfcdRelics".to_owned());
+                (Vec::new(), false)
+            }
+        };
 
         // Ensure relic catalog items carry readable names & vaulted flags.
         for relic in &catalog_relics {
@@ -786,17 +817,28 @@ impl CatalogSyncClient {
             }
         }
 
-        let arbi_schedule = arbi_res.ok().flatten().map_or_default(|(s, _)| s);
+        let arbi_schedule = if let Ok(Some((s, _))) = arbi_res {
+            s
+        } else {
+            failed_sources.push("ArbiSchedule".to_owned());
+            Vec::new()
+        };
 
-        SeedBundle {
-            schema_version: 1,
-            kind: "live".to_owned(),
-            catalog_items: items_map.into_values().collect(),
-            catalog_recipes: recipes,
-            catalog_relics,
-            arbi_schedule,
-            wfm_items,
-            ..Default::default()
+        LiveCatalogFetchOutcome {
+            bundle: SeedBundle {
+                schema_version: 1,
+                kind: "live".to_owned(),
+                catalog_items: items_map.into_values().collect(),
+                catalog_recipes: recipes,
+                catalog_relics,
+                arbi_schedule,
+                wfm_items,
+                ..Default::default()
+            },
+            items_complete,
+            recipes_complete,
+            relics_complete,
+            failed_sources,
         }
     }
 }
@@ -807,10 +849,11 @@ fn parse_de_items_array(
     default_category: &str,
     textures: &BTreeMap<String, String>,
     items_map: &mut BTreeMap<String, CatalogItem>,
-) {
+) -> usize {
     let Some(arr) = doc.get(root_key).and_then(Value::as_array) else {
-        return;
+        return 0;
     };
+    let mut accepted = 0usize;
     for entry in arr {
         let Some(raw_unique) = entry.get("uniqueName").and_then(Value::as_str) else {
             continue;
@@ -901,7 +944,9 @@ fn parse_de_items_array(
                 },
             },
         );
+        accepted += 1;
     }
+    accepted
 }
 
 fn parse_de_recipes_array(
@@ -1004,7 +1049,8 @@ fn merge_wfm_v2_items(
     raw_wfm: &[Value],
     items_map: &mut BTreeMap<String, CatalogItem>,
     wfm_items: &mut Vec<WfmCatalogItem>,
-) {
+) -> usize {
+    let before = wfm_items.len();
     for it in raw_wfm {
         let Some(slug_raw) = it.get("slug").and_then(Value::as_str) else {
             continue;
@@ -1113,6 +1159,7 @@ fn merge_wfm_v2_items(
             subtypes,
         });
     }
+    wfm_items.len().saturating_sub(before)
 }
 
 fn infer_wfm_category(tags: &[String]) -> String {
@@ -1547,6 +1594,408 @@ mod tests {
             assert!(pigment.texture_path.is_some());
 
             server.abort();
+        });
+    }
+
+    #[test]
+    fn partial_manifest_failure_marks_items_incomplete() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+
+        rt.block_on(async {
+            let index_plain = "ExportManifest.json!00\r\nExportWarframes_en.json!00\r\nExportWeapons_en.json!00\r\nExportUpgrades_en.json!00\r\nExportResources_en.json!00\r\nExportRecipes_en.json!00\r\n";
+            let mut index_body = Vec::new();
+            lzma_rs::lzma_compress(&mut Cursor::new(index_plain.as_bytes()), &mut index_body)
+                .expect("lzma compress");
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let idx = index_body.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 4096];
+                        let Ok(n) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        if path.contains("ExportWeapons") {
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                            return;
+                        }
+                        let body: Vec<u8> = if path.contains("index_en.txt.lzma") {
+                            idx
+                        } else if path.contains("ExportManifest") {
+                            br#"{"Manifest":[]}"#.to_vec()
+                        } else if path.contains("ExportWarframes") {
+                            br#"{"ExportWarframes":[{"uniqueName":"/Lotus/Powersuits/Excalibur","name":"Excalibur"}]}"#.to_vec()
+                        } else if path.contains("ExportUpgrades") {
+                            br#"{"ExportUpgrades":[]}"#.to_vec()
+                        } else if path.contains("ExportResources") {
+                            br#"{"ExportResources":[]}"#.to_vec()
+                        } else if path.contains("ExportRecipes") {
+                            br#"{"ExportRecipes":[]}"#.to_vec()
+                        } else if path.contains("/v2/items") {
+                            br#"{"data":[]}"#.to_vec()
+                        } else if path.contains("Relics.json") {
+                            b"[]".to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        let _ = stream.write_all(&body).await;
+                    });
+                }
+            });
+
+            let base = format!("http://{addr}");
+            let client = CatalogSyncClient::new(
+                CatalogEndpoints {
+                    de_origin_base: base.clone(),
+                    de_content_base: base.clone(),
+                    wfcd_drops_base: base.clone(),
+                    wfcd_items_base: base.clone(),
+                    browse_wf_base: base.clone(),
+                    wiki_base: base.clone(),
+                    wfm_base: base,
+                },
+                Arc::new(SystemClock),
+            )
+            .expect("client");
+
+            let outcome = client
+                .fetch_full_live_catalog_checked(GameDataLocale::En)
+                .await;
+            assert!(!outcome.items_complete);
+            assert!(!outcome.is_fully_complete());
+            assert!(outcome.failed_sources.iter().any(|s| s == "ExportWeapons"));
+
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn http_200_empty_or_malformed_manifest_is_not_treated_as_complete() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+
+        rt.block_on(async {
+            let index_plain = "ExportManifest.json!00\r\nExportWarframes_en.json!00\r\nExportWeapons_en.json!00\r\nExportUpgrades_en.json!00\r\nExportResources_en.json!00\r\nExportRecipes_en.json!00\r\n";
+            let mut index_body = Vec::new();
+            lzma_rs::lzma_compress(&mut Cursor::new(index_plain.as_bytes()), &mut index_body)
+                .expect("lzma compress");
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let idx = index_body.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 4096];
+                        let Ok(n) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        // HTTP 200 `{}` malformed weapons & empty recipes must be rejected as incomplete!
+                        let body: Vec<u8> = if path.contains("index_en.txt.lzma") {
+                            idx
+                        } else if path.contains("ExportManifest") {
+                            br#"{"Manifest":[{"uniqueName":"/Lotus/Powersuits/Excalibur","textureLocation":"/Lotus/Interface/Icons/Excal.png"}]}"#.to_vec()
+                        } else if path.contains("ExportWarframes") {
+                            br#"{"ExportWarframes":[{"uniqueName":"/Lotus/Powersuits/Excalibur","name":"Excalibur"}]}"#.to_vec()
+                        } else if path.contains("ExportWeapons") {
+                            b"{}".to_vec()
+                        } else if path.contains("ExportUpgrades") {
+                            br#"{"ExportUpgrades":[{"uniqueName":"/Lotus/Upgrades/Mods/Rifle/Serration","name":"Serration"}]}"#.to_vec()
+                        } else if path.contains("ExportResources") {
+                            br#"{"ExportResources":[{"uniqueName":"/Lotus/Types/Items/MiscItems/AlloyPlate","name":"Alloy Plate"}]}"#.to_vec()
+                        } else if path.contains("ExportRecipes") {
+                            br#"{"ExportRecipes":[]}"#.to_vec()
+                        } else if path.contains("/v2/items") {
+                            br#"{"data":[{"id":"1","slug":"serration","gameRef":"/Lotus/Upgrades/Mods/Rifle/Serration","tags":["mod"]}]}"#.to_vec()
+                        } else if path.contains("Relics.json") {
+                            b"[]".to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        let _ = stream.write_all(&body).await;
+                    });
+                }
+            });
+
+            let base = format!("http://{addr}");
+            let client = CatalogSyncClient::new(
+                CatalogEndpoints {
+                    de_origin_base: base.clone(),
+                    de_content_base: base.clone(),
+                    wfcd_drops_base: base.clone(),
+                    wfcd_items_base: base.clone(),
+                    browse_wf_base: base.clone(),
+                    wiki_base: base.clone(),
+                    wfm_base: base,
+                },
+                Arc::new(SystemClock),
+            )
+            .expect("client");
+
+            let outcome = client
+                .fetch_full_live_catalog_checked(GameDataLocale::En)
+                .await;
+            assert!(!outcome.items_complete);
+            assert!(!outcome.recipes_complete);
+            assert!(outcome.failed_sources.iter().any(|s| s == "ExportWeapons"));
+            assert!(outcome.failed_sources.iter().any(|s| s == "ExportRecipes"));
+
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn nonempty_arrays_of_malformed_records_and_wfcd_failure_prevent_full_replacement() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        rt.block_on(async {
+            let index_plain = "ExportManifest.json!00\r\nExportWarframes_en.json!00\r\nExportWeapons_en.json!00\r\nExportUpgrades_en.json!00\r\nExportResources_en.json!00\r\nExportRecipes_en.json!00\r\n";
+            let mut index_body = Vec::new();
+            lzma_rs::lzma_compress(&mut Cursor::new(index_plain.as_bytes()), &mut index_body)
+                .expect("lzma compress");
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let idx = index_body.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 4096];
+                        let Ok(n) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        // Non-empty arrays containing only invalid `{}` objects MUST NOT pass!
+                        let body: Vec<u8> = if path.contains("index_en.txt.lzma") {
+                            idx
+                        } else if path.contains("ExportManifest") {
+                            br#"{"Manifest":[{}]}"#.to_vec()
+                        } else if path.contains("ExportWarframes") {
+                            br#"{"ExportWarframes":[{"uniqueName":"/Lotus/Powersuits/Excalibur","name":"Excalibur"}]}"#.to_vec()
+                        } else if path.contains("ExportWeapons") {
+                            br#"{"ExportWeapons":[{}]}"#.to_vec()
+                        } else if path.contains("ExportUpgrades") {
+                            br#"{"ExportUpgrades":[{"uniqueName":"/Lotus/Upgrades/Mods/Rifle/Serration","name":"Serration"}]}"#.to_vec()
+                        } else if path.contains("ExportResources") {
+                            br#"{"ExportResources":[{"uniqueName":"/Lotus/Types/Items/MiscItems/AlloyPlate","name":"Alloy Plate"}]}"#.to_vec()
+                        } else if path.contains("ExportRecipes") {
+                            br#"{"ExportRecipes":[{"uniqueName":"/Lotus/Recipes/ExcalBp","resultType":"/Lotus/Powersuits/Excalibur","ingredients":[]}]}"#.to_vec()
+                        } else if path.contains("/v2/items") {
+                            br#"{"data":[{}]}"#.to_vec()
+                        } else if path.contains("Relics.json") {
+                            b"[]".to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        let _ = stream.write_all(&body).await;
+                    });
+                }
+            });
+
+            let base = format!("http://{addr}");
+            let client = CatalogSyncClient::new(
+                CatalogEndpoints {
+                    de_origin_base: base.clone(),
+                    de_content_base: base.clone(),
+                    wfcd_drops_base: base.clone(),
+                    wfcd_items_base: base.clone(),
+                    browse_wf_base: base.clone(),
+                    wiki_base: base.clone(),
+                    wfm_base: base,
+                },
+                Arc::new(SystemClock),
+            )
+            .expect("client");
+
+            let outcome = client
+                .fetch_full_live_catalog_checked(GameDataLocale::En)
+                .await;
+            assert!(!outcome.items_complete);
+            assert!(outcome.failed_sources.iter().any(|s| s == "ExportManifest"));
+            assert!(outcome.failed_sources.iter().any(|s| s == "ExportWeapons"));
+            assert!(outcome.failed_sources.iter().any(|s| s == "WfmItems"));
+            assert!(outcome.failed_sources.iter().any(|s| s == "WfcdRelics"));
+
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn missing_sentinels_manifest_from_index_blocks_full_item_replacement() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        rt.block_on(async {
+            let run_case = |include_sentinels: bool| async move {
+                let mut index_plain = "ExportManifest.json!00\r\nExportWarframes_en.json!00\r\nExportWeapons_en.json!00\r\nExportUpgrades_en.json!00\r\nExportResources_en.json!00\r\nExportGear_en.json!00\r\nExportRelicArcane_en.json!00\r\nExportCustoms_en.json!00\r\nExportKeys_en.json!00\r\nExportDrones_en.json!00\r\nExportRecipes_en.json!00\r\n".to_owned();
+                if include_sentinels {
+                    index_plain.push_str("ExportSentinels_en.json!00\r\n");
+                }
+                let mut index_body = Vec::new();
+                lzma_rs::lzma_compress(&mut Cursor::new(index_plain.as_bytes()), &mut index_body)
+                    .expect("lzma compress");
+                let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+                let addr = listener.local_addr().expect("addr");
+
+                let server = tokio::spawn(async move {
+                    loop {
+                        let Ok((mut stream, _)) = listener.accept().await else {
+                            break;
+                        };
+                        let idx = index_body.clone();
+                        tokio::spawn(async move {
+                            let mut buf = vec![0u8; 4096];
+                            let Ok(n) = stream.read(&mut buf).await else {
+                                return;
+                            };
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            let body: Vec<u8> = if path.contains("index_en.txt.lzma") {
+                                idx
+                            } else if path.contains("ExportManifest") {
+                                br#"{"Manifest":[{"uniqueName":"/Lotus/Powersuits/Excalibur","textureLocation":"/Lotus/Interface/Icons/Excal.png"}]}"#.to_vec()
+                            } else if path.contains("ExportWarframes") {
+                                br#"{"ExportWarframes":[{"uniqueName":"/Lotus/Powersuits/Excalibur","name":"Excalibur"}]}"#.to_vec()
+                            } else if path.contains("ExportWeapons") {
+                                br#"{"ExportWeapons":[{"uniqueName":"/Lotus/Weapons/Braton","name":"Braton"}]}"#.to_vec()
+                            } else if path.contains("ExportUpgrades") {
+                                br#"{"ExportUpgrades":[{"uniqueName":"/Lotus/Upgrades/Mods/Rifle/Serration","name":"Serration"}]}"#.to_vec()
+                            } else if path.contains("ExportResources") {
+                                br#"{"ExportResources":[{"uniqueName":"/Lotus/Types/Items/MiscItems/AlloyPlate","name":"Alloy Plate"}]}"#.to_vec()
+                            } else if path.contains("ExportSentinels") {
+                                br#"{"ExportSentinels":[{"uniqueName":"/Lotus/Types/Sentinels/CarrierPrime","name":"Carrier Prime"}]}"#.to_vec()
+                            } else if path.contains("ExportGear") {
+                                br#"{"ExportGear":[{"uniqueName":"/Lotus/Types/Restoratives/Cipher","name":"Cipher"}]}"#.to_vec()
+                            } else if path.contains("ExportRelicArcane") {
+                                br#"{"ExportRelicArcane":[{"uniqueName":"/Lotus/Types/Game/Projections/T1VoidProjectionABronze","name":"Lith A1 Relic"}]}"#.to_vec()
+                            } else if path.contains("ExportCustoms") {
+                                br#"{"ExportCustoms":[{"uniqueName":"/Lotus/Upgrades/Skins/Cape","name":"Syandana"}]}"#.to_vec()
+                            } else if path.contains("ExportKeys") {
+                                br#"{"ExportKeys":[{"uniqueName":"/Lotus/Types/Keys/DojoKey","name":"Clan Key"}]}"#.to_vec()
+                            } else if path.contains("ExportDrones") {
+                                br#"{"ExportDrones":[{"uniqueName":"/Lotus/Types/Drones/Titan","name":"Titan Extractor"}]}"#.to_vec()
+                            } else if path.contains("ExportRecipes") {
+                                br#"{"ExportRecipes":[{"uniqueName":"/Lotus/Recipes/ExcalBp","resultType":"/Lotus/Powersuits/Excalibur","ingredients":[]}]}"#.to_vec()
+                            } else if path.contains("/v2/items") {
+                                br#"{"data":[{"id":"1","slug":"serration","gameRef":"/Lotus/Upgrades/Mods/Rifle/Serration","tags":["mod"]}]}"#.to_vec()
+                            } else if path.contains("package.json") {
+                                br#"{"version":"1.2.3"}"#.to_vec()
+                            } else if path.contains("Relics.json") {
+                                br#"[{"uniqueName":"/Lotus/Types/Game/Projections/T1VoidProjectionABronze","name":"Lith A1 Intact","drops":[]}]"#.to_vec()
+                            } else if path.contains("arbys.txt") {
+                                b"1700000000,SolNode1\n".to_vec()
+                            } else {
+                                Vec::new()
+                            };
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            let _ = stream.write_all(&body).await;
+                        });
+                    }
+                });
+
+                let base = format!("http://{addr}");
+                let client = CatalogSyncClient::new(
+                    CatalogEndpoints {
+                        de_origin_base: base.clone(),
+                        de_content_base: base.clone(),
+                        wfcd_drops_base: base.clone(),
+                        wfcd_items_base: base.clone(),
+                        browse_wf_base: base.clone(),
+                        wiki_base: base.clone(),
+                        wfm_base: base,
+                    },
+                    Arc::new(SystemClock),
+                )
+                .expect("client");
+
+                let outcome = client
+                    .fetch_full_live_catalog_checked(GameDataLocale::En)
+                    .await;
+                server.abort();
+                outcome
+            };
+
+            // Negative case: ONLY `ExportSentinels` is missing (WFCD, WFM, and all other manifests succeed).
+            let missing = run_case(false).await;
+            assert!(missing.relics_complete, "WFCD fixture must succeed independently");
+            assert!(
+                !missing.items_complete,
+                "omitting ExportSentinels alone must prevent full item replacement"
+            );
+            assert_eq!(missing.failed_sources, vec!["ExportSentinels".to_owned()]);
+
+            // Positive control: restoring `ExportSentinels` with the exact same fixtures makes it complete.
+            let complete = run_case(true).await;
+            assert!(
+                complete.is_fully_complete(),
+                "restoring ExportSentinels must yield a complete catalog; failed: {:?}",
+                complete.failed_sources
+            );
         });
     }
 }

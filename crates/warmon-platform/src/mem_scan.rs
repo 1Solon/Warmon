@@ -49,6 +49,11 @@ pub fn chunk_has_authz_marker(buf: &[u8]) -> bool {
     find_subslice(buf, b"accountId=").is_some() || find_subslice(buf, b"\"Nonce\":").is_some()
 }
 
+/// Fast check returning the byte offset of `"LastInventorySync"` within `buf`, if present.
+pub fn find_inventory_sync_marker(buf: &[u8]) -> Option<usize> {
+    find_subslice(buf, b"\"LastInventorySync\"")
+}
+
 fn scan_chunk_for_tokens(buf: &[u8], counts: &mut HashMap<(String, String), usize>) {
     const NEEDLE: &[u8] = b"accountId=";
     let mut i = 0;
@@ -219,19 +224,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || needle.len() > haystack.len() {
         return None;
     }
-    let first = needle[0];
-    let nlen = needle.len();
-    let mut offset = 0;
-    let limit = haystack.len() - nlen + 1;
-    while offset < limit {
-        let rel = haystack[offset..limit].iter().position(|&b| b == first)?;
-        let pos = offset + rel;
-        if &haystack[pos..pos + nlen] == needle {
-            return Some(pos);
-        }
-        offset = pos + 1;
-    }
-    None
+    memchr::memmem::find(haystack, needle)
 }
 
 #[cfg(test)]

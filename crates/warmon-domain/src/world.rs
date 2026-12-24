@@ -61,6 +61,10 @@ pub const CODA_BATCH_B: [&str; 7] = [
 /// Duviri Mood 2-hour 5-spiral cycle.
 pub const DUVIRI_SPIRALS: [&str; 5] = ["Joy", "Anger", "Envy", "Sorrow", "Fear"];
 
+const CETUS_PERIOD_MS: u64 = 150 * MS_PER_MIN;
+const CETUS_DAY_MS: u64 = 100 * MS_PER_MIN;
+const CETUS_NIGHT_MS: u64 = 50 * MS_PER_MIN;
+
 /// Normalized planetary / open-world cycle snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanetaryCycle {
@@ -70,6 +74,48 @@ pub struct PlanetaryCycle {
     pub next_state: String,
     pub expiry_ms: u64,
     pub is_day_or_warm: bool,
+}
+
+impl PlanetaryCycle {
+    /// Return this cycle projected to `now_ms` if its stored `expiry_ms` has already passed,
+    /// so UI countdown cards transition immediately on the boundary even before the next poll.
+    pub fn projected_at(&self, now_ms: u64) -> Self {
+        if self.expiry_ms == 0 || now_ms < self.expiry_ms {
+            return self.clone();
+        }
+        match self.id.as_str() {
+            "earth" => {
+                let bounty_expiry_ms = if self.is_day_or_warm {
+                    self.expiry_ms.saturating_add(CETUS_NIGHT_MS)
+                } else {
+                    self.expiry_ms
+                };
+                let mut cyc = cetus_cycle_from_bounty_expiry(bounty_expiry_ms, now_ms);
+                "earth".clone_into(&mut cyc.id);
+                "Earth".clone_into(&mut cyc.label);
+                cyc
+            }
+            "vallis" => orb_vallis_cycle(now_ms),
+            "duviri" => duviri_mood_cycle(now_ms),
+            "cetus" => {
+                let bounty_expiry_ms = if self.is_day_or_warm {
+                    self.expiry_ms.saturating_add(CETUS_NIGHT_MS)
+                } else {
+                    self.expiry_ms
+                };
+                cetus_cycle_from_bounty_expiry(bounty_expiry_ms, now_ms)
+            }
+            "cambion" => {
+                let bounty_expiry_ms = if self.is_day_or_warm {
+                    self.expiry_ms.saturating_add(CETUS_NIGHT_MS)
+                } else {
+                    self.expiry_ms
+                };
+                cambion_drift_from_cetus(&cetus_cycle_from_bounty_expiry(bounty_expiry_ms, now_ms))
+            }
+            _ => self.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -330,42 +376,30 @@ pub struct WorldStateSnapshot {
     pub coda_reset_ms: u64,
 }
 
-/// Pure-math Earth 4h Day / 4h Night cycle.
+/// Pure-math Earth cycle — unified with Plains of Eidolon / Cetus (100 min Day, 50 min Night)
+/// since Warframe Update 38.5.
 pub fn earth_cycle(now_ms: u64) -> PlanetaryCycle {
-    const PERIOD: u64 = 8 * MS_PER_HOUR;
-    const HALF: u64 = 4 * MS_PER_HOUR;
-    let pos = now_ms % PERIOD;
-    let is_day = pos < HALF;
-    let expiry_ms = if is_day {
-        now_ms - pos + HALF
-    } else {
-        now_ms - pos + PERIOD
-    };
-    PlanetaryCycle {
-        id: "earth".to_owned(),
-        label: "Earth".to_owned(),
-        state: if is_day { "Day" } else { "Night" }.to_owned(),
-        next_state: if is_day { "Night" } else { "Day" }.to_owned(),
-        expiry_ms,
-        is_day_or_warm: is_day,
-    }
+    let mut cyc = cetus_cycle_math(now_ms);
+    "earth".clone_into(&mut cyc.id);
+    "Earth".clone_into(&mut cyc.label);
+    cyc
 }
 
 /// Pure-math Orb Vallis cycle (26 min 40 s = 1600 s period: 400 s Warm, 1200 s Cold).
 pub fn orb_vallis_cycle(now_ms: u64) -> PlanetaryCycle {
-    // Known Warframe Orb Vallis Warm start anchor: 2018-11-10T08:13:48Z (1541837628000 ms).
-    const ANCHOR_MS: u64 = 1_541_837_628_000;
+    // Known Warframe Orb Vallis Warm start anchor: 2026-02-04T19:46:48Z (1770234408000 ms).
+    const ANCHOR_MS: i64 = 1_770_234_408_000;
     const PERIOD_MS: u64 = 1_600 * MS_PER_SEC;
     const WARM_MS: u64 = 400 * MS_PER_SEC;
 
-    let elapsed = now_ms.saturating_sub(ANCHOR_MS);
-    let pos = elapsed % PERIOD_MS;
+    let pos = (i128::from(now_ms) - i128::from(ANCHOR_MS)).rem_euclid(i128::from(PERIOD_MS)) as u64;
     let is_warm = pos < WARM_MS;
-    let expiry_ms = if is_warm {
-        now_ms - pos + WARM_MS
+    let remaining_ms = if is_warm {
+        WARM_MS - pos
     } else {
-        now_ms - pos + PERIOD_MS
+        PERIOD_MS - pos
     };
+    let expiry_ms = now_ms.saturating_add(remaining_ms);
     PlanetaryCycle {
         id: "vallis".to_owned(),
         label: "Orb Vallis".to_owned(),
@@ -376,24 +410,55 @@ pub fn orb_vallis_cycle(now_ms: u64) -> PlanetaryCycle {
     }
 }
 
-/// Pure-math Cetus Plains of Eidolon cycle fallback (150 min period: 100 min Day, 50 min Night).
-pub fn cetus_cycle_math(now_ms: u64) -> PlanetaryCycle {
-    // Known Cetus Day start anchor.
-    const ANCHOR_MS: u64 = 1_577_836_800_000;
-    const PERIOD_MS: u64 = 150 * MS_PER_MIN;
-    const DAY_MS: u64 = 100 * MS_PER_MIN;
-
-    let elapsed = now_ms.saturating_sub(ANCHOR_MS);
-    let pos = elapsed % PERIOD_MS;
-    let is_day = pos < DAY_MS;
-    let expiry_ms = if is_day {
-        now_ms - pos + DAY_MS
+/// Derive the authoritative Cetus Plains of Eidolon cycle from DE's live `CetusSyndicate`
+/// bounty `Expiry` timestamp (150 min total: first 100 min Day, final 50 min Night ending at `Expiry`).
+pub fn cetus_cycle_from_bounty_expiry(bounty_expiry_ms: u64, now_ms: u64) -> PlanetaryCycle {
+    let (is_day, expiry_ms) = if now_ms < bounty_expiry_ms {
+        let remaining_to_night_end = bounty_expiry_ms - now_ms;
+        if remaining_to_night_end > CETUS_NIGHT_MS {
+            (true, bounty_expiry_ms - CETUS_NIGHT_MS)
+        } else {
+            (false, bounty_expiry_ms)
+        }
     } else {
-        now_ms - pos + PERIOD_MS
+        // Stale payload past bounty expiry: `bounty_expiry_ms` is the exact start of the next Day.
+        let pos = (now_ms - bounty_expiry_ms) % CETUS_PERIOD_MS;
+        let is_day = pos < CETUS_DAY_MS;
+        let remaining_ms = if is_day {
+            CETUS_DAY_MS - pos
+        } else {
+            CETUS_PERIOD_MS - pos
+        };
+        let expiry_ms = now_ms.saturating_add(remaining_ms);
+        (is_day, expiry_ms)
     };
     PlanetaryCycle {
         id: "cetus".to_owned(),
-        label: "Cetus".to_owned(),
+        label: "Cetus / Earth".to_owned(),
+        state: if is_day { "Day" } else { "Night" }.to_owned(),
+        next_state: if is_day { "Night" } else { "Day" }.to_owned(),
+        expiry_ms,
+        is_day_or_warm: is_day,
+    }
+}
+
+/// Pure-math Cetus Plains of Eidolon / Earth cycle fallback (150 min period: 100 min Day, 50 min Night).
+pub fn cetus_cycle_math(now_ms: u64) -> PlanetaryCycle {
+    // Known Cetus Day start anchor from live DE `CetusSyndicate`: 2026-12-21T13:31:41Z.
+    const ANCHOR_MS: i64 = 1_797_859_901_000;
+
+    let pos =
+        (i128::from(now_ms) - i128::from(ANCHOR_MS)).rem_euclid(i128::from(CETUS_PERIOD_MS)) as u64;
+    let is_day = pos < CETUS_DAY_MS;
+    let remaining_ms = if is_day {
+        CETUS_DAY_MS - pos
+    } else {
+        CETUS_PERIOD_MS - pos
+    };
+    let expiry_ms = now_ms.saturating_add(remaining_ms);
+    PlanetaryCycle {
+        id: "cetus".to_owned(),
+        label: "Cetus / Earth".to_owned(),
         state: if is_day { "Day" } else { "Night" }.to_owned(),
         next_state: if is_day { "Night" } else { "Day" }.to_owned(),
         expiry_ms,
@@ -417,9 +482,12 @@ pub fn cambion_drift_from_cetus(cetus: &PlanetaryCycle) -> PlanetaryCycle {
 /// Pure-math Duviri Mood cycle (2-hour blocks rotating Joy -> Anger -> Envy -> Sorrow -> Fear).
 pub fn duviri_mood_cycle(now_ms: u64) -> PlanetaryCycle {
     const BLOCK_MS: u64 = 2 * MS_PER_HOUR;
+    // Unix epoch 0 aligns with Sorrow (index 3 in `DUVIRI_SPIRALS`), matching DE / WFCD schedule.
+    const EPOCH_SPIRAL_OFFSET: usize = 3;
     let block_idx = (now_ms / BLOCK_MS) as usize;
-    let cur = DUVIRI_SPIRALS[block_idx % DUVIRI_SPIRALS.len()];
-    let next = DUVIRI_SPIRALS[(block_idx + 1) % DUVIRI_SPIRALS.len()];
+    let spiral_idx = (block_idx + EPOCH_SPIRAL_OFFSET) % DUVIRI_SPIRALS.len();
+    let cur = DUVIRI_SPIRALS[spiral_idx];
+    let next = DUVIRI_SPIRALS[(spiral_idx + 1) % DUVIRI_SPIRALS.len()];
     let expiry_ms = ((now_ms / BLOCK_MS) + 1) * BLOCK_MS;
     PlanetaryCycle {
         id: "duviri".to_owned(),
@@ -528,7 +596,6 @@ pub fn offline_world_state(now_ms: u64) -> WorldStateSnapshot {
         fetched_at_ms: now_ms,
         source: "offline-math".to_owned(),
         cycles: vec![
-            earth_cycle(now_ms),
             cetus,
             orb_vallis_cycle(now_ms),
             cambion,
@@ -656,7 +723,7 @@ mod tests {
     fn pure_math_cycles_always_expire_in_future() {
         let now = 1_765_000_000_000;
         let ws = offline_world_state(now);
-        assert_eq!(ws.cycles.len(), 5);
+        assert_eq!(ws.cycles.len(), 4);
         for c in &ws.cycles {
             assert!(c.expiry_ms > now, "cycle {} expired", c.id);
         }
@@ -702,5 +769,101 @@ mod tests {
         assert_eq!(stats[0].appearances, 2);
         assert_eq!(stats[0].median_interval_days, Some(14.0));
         assert!(stats[0].overdue);
+    }
+
+    #[test]
+    fn cetus_cycle_from_bounty_expiry_matches_day_night_and_rollover() {
+        // Real DE CetusSyndicate Expiry: 2026-12-21T16:01:39.967Z
+        let bounty_expiry = 1_797_868_899_967u64;
+        let night_start = bounty_expiry - CETUS_NIGHT_MS;
+
+        // 22 min into Day (128 min before bounty expiry): Day ending at `bounty_expiry - 50m`.
+        let day_now = 1_797_861_201_409u64;
+        let day = cetus_cycle_from_bounty_expiry(bounty_expiry, day_now);
+        assert_eq!(day.state, "Day");
+        assert_eq!(day.next_state, "Night");
+        assert!(day.is_day_or_warm);
+        assert_eq!(day.expiry_ms, night_start);
+
+        let cambion_day = cambion_drift_from_cetus(&day);
+        assert_eq!(cambion_day.state, "Fass");
+        assert_eq!(cambion_day.expiry_ms, night_start);
+
+        // Exactly at night start: Night ending at `bounty_expiry`.
+        let night = cetus_cycle_from_bounty_expiry(bounty_expiry, night_start);
+        assert_eq!(night.state, "Night");
+        assert_eq!(night.next_state, "Day");
+        assert!(!night.is_day_or_warm);
+        assert_eq!(night.expiry_ms, bounty_expiry);
+
+        // Stale payload past `bounty_expiry`: rolls cleanly into next Day.
+        let rolled = cetus_cycle_from_bounty_expiry(bounty_expiry, bounty_expiry + 10_000);
+        assert_eq!(rolled.state, "Day");
+        assert_eq!(rolled.expiry_ms, bounty_expiry + CETUS_DAY_MS);
+
+        // `projected_at` transitions Day -> Night -> Day without stalling at expiry.
+        let projected_night = day.projected_at(night_start + 5_000);
+        assert_eq!(projected_night.state, "Night");
+        assert_eq!(projected_night.expiry_ms, bounty_expiry);
+
+        let projected_next_day = projected_night.projected_at(bounty_expiry + 5_000);
+        assert_eq!(projected_next_day.state, "Day");
+        assert_eq!(projected_next_day.expiry_ms, bounty_expiry + CETUS_DAY_MS);
+    }
+
+    #[test]
+    fn duviri_and_vallis_cycles_match_live_warframe_schedule() {
+        // Verified against live Warframe API at 2026-12-21T13:55:02.323Z:
+        // Duviri = Joy (expiry 14:00:00Z), Orb Vallis = Cold (expiry 14:00:08Z).
+        let now = 1_797_861_302_323u64;
+        let duviri = duviri_mood_cycle(now);
+        assert_eq!(duviri.state, "Joy");
+        assert_eq!(duviri.next_state, "Anger");
+        assert!(duviri.is_day_or_warm);
+        assert_eq!(duviri.expiry_ms, 1_797_861_600_000);
+
+        let next_duviri = duviri.projected_at(duviri.expiry_ms);
+        assert_eq!(next_duviri.state, "Anger");
+        assert_eq!(next_duviri.next_state, "Envy");
+
+        let vallis = orb_vallis_cycle(now);
+        assert_eq!(vallis.state, "Cold");
+        assert_eq!(vallis.next_state, "Warm");
+        assert!(!vallis.is_day_or_warm);
+        assert_eq!(vallis.expiry_ms, 1_797_861_608_000);
+    }
+
+    #[test]
+    fn earth_uses_unified_cetus_day_night_cycle_since_update_38_5() {
+        // 2026-12-22T13:18:03Z: in-game Cetus & Earth Grineer Forest are Day (legacy 4h Earth was Night).
+        let now = 1_797_945_483_000u64;
+        let cetus = cetus_cycle_math(now);
+        let earth = earth_cycle(now);
+        assert_eq!(cetus.state, "Day");
+        assert_eq!(cetus.label, "Cetus / Earth");
+        assert_eq!(earth.state, cetus.state);
+        assert_eq!(earth.expiry_ms, cetus.expiry_ms);
+
+        let ws = offline_world_state(now);
+        assert_eq!(ws.cycles.len(), 4);
+        assert!(ws.cycles.iter().all(|c| c.id != "earth"));
+        assert!(
+            ws.cycles
+                .iter()
+                .any(|c| c.id == "cetus" && c.label == "Cetus / Earth")
+        );
+    }
+
+    #[test]
+    fn planetary_cycles_handle_epoch_zero_and_pre_anchor_timestamps() {
+        for ts in [0u64, 1_000, 1_000_000_000_000] {
+            let vallis = orb_vallis_cycle(ts);
+            assert!(vallis.expiry_ms > ts);
+            assert!(vallis.expiry_ms - ts <= 1_600 * MS_PER_SEC);
+
+            let cetus = cetus_cycle_math(ts);
+            assert!(cetus.expiry_ms > ts);
+            assert!(cetus.expiry_ms - ts <= CETUS_PERIOD_MS);
+        }
     }
 }

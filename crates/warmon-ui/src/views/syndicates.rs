@@ -80,6 +80,7 @@ fn render_syndicate_card(label: &str, rank: i32, standing: i64, theme: &WarMonTh
         .flex_col()
         .gap(px(6.0))
         .p(px(10.0))
+        .rounded(theme.radius_sm())
         .bg(theme.bg_deep().to_gpui_rgb())
         .border_1()
         .border_color(theme.hairline_border())

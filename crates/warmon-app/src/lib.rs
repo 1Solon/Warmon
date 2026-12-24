@@ -1,13 +1,15 @@
 //! Headless WarMon application runtime, Tokio orchestrator, and 3-primitive `AppHandle`.
 
-pub mod card_export;
+pub mod config_worker;
 pub mod diagnostics;
+pub mod icon_worker;
 pub mod importers;
-pub mod run_archive;
+pub mod inventory_sync;
+pub mod kim_worker;
 pub mod state;
+pub mod telemetry_loop;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -16,52 +18,56 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot, watch};
 use warmon_domain::{
-    AccountBinding, AppConfig, ArbiRun, BulkSellIntent, ChecklistUserPeriod, DailiesTrackerState,
-    GameEventKind, InventorySource, MarketAlertRule, MarketSlug, MarketVariant, MasteryUiPrefs,
-    MissionEndKind, MissionRun, MyMarketOrder, MyRivenContract, NormalizedInventory,
-    NotificationLogEntry, OverlayConfig, OverlayEffect, OverlayInput, OverlayOrchestrator,
-    OverlayRole, OverlaySnapshot, PresenceHold, PrivacyScrubber, ProfitTakerRun, SeedBundle,
+    AppConfig, BulkSellIntent, ChecklistUserPeriod, DailiesTrackerState, GameEventKind,
+    InventorySource, KimDialogueGraph, KimOptimizeMode, KimRomanceGroup, MarketAlertRule,
+    MarketSlug, MarketVariant, MasteryUiPrefs, MissionRun, MyMarketOrder, MyRivenContract,
+    NormalizedInventory, NotificationLogEntry, OverlayConfig, OverlayEffect, OverlayInput,
+    OverlayOrchestrator, OverlayRole, OverlaySnapshot, PresenceHold, PrivacyScrubber, SeedBundle,
     TelemetryInput, TelemetryReducer, TradeOrderMatch, TradeRecord, TriggerAction,
-    VendorWeaponOffering, WorkspacesConfig, WorldStateSnapshot, compute_baro_item_history,
-    decode_inventory_payload, diff_inventory_snapshots, evaluate_auto_dailies,
-    match_trade_to_orders, offline_world_state, parse_personal_profile_json,
-    reconcile_in_flight_intents,
+    VendorWeaponOffering, WindowPresentation, WorkspacesConfig, WorldStateSnapshot,
+    compute_baro_item_history, decode_inventory_payload, evaluate_auto_dailies,
+    extract_kim_account_state, match_trade_to_orders, offline_world_state,
+    parse_personal_profile_json, reconcile_in_flight_intents,
 };
 use warmon_network::{
-    CatalogSyncClient, Clock, ICON_CACHE_MAX_BYTES, IconFetcher, NetworkHealth,
-    OFFICIAL_WARFRAME_UI_ICONS, RequestPriority, SystemClock, WarframeApiClient, WfmClient,
-    WorldStateClient, compact_oversized_cached_icons, parse_wiki_baro_trades,
-    parse_wiki_vendor_weapons,
+    CatalogSyncClient, Clock, IconFetcher, KimClient, NetworkHealth, OFFICIAL_WARFRAME_UI_ICONS,
+    RequestPriority, SystemClock, WarframeApiClient, WfmClient, WorldStateClient,
+    compact_oversized_cached_icons, parse_wiki_baro_trades, parse_wiki_vendor_weapons,
 };
 use warmon_platform::ipc::{IpcCommand, IpcServerGuard, SingleInstanceAcquisition};
-use warmon_platform::{
-    FileLogWatcher, GameAuthToken, GameMemoryReader, GameProcessTracker, LogFileWatcher,
-    MemoryReadError,
-};
+use warmon_platform::{GameAuthToken, GameMemoryReader, GameProcessTracker};
 use warmon_storage::{
-    CacheDb, DataPaths, SyncMeta, UserDb, load_toml_or_default, save_toml_atomic,
+    CacheDb, CatalogReplacePolicy, DataPaths, SyncMeta, UserDb, load_toml_or_default,
 };
 
+use icon_worker::{IconWorkerDeps, preload_cached_icon_paths, spawn_icon_worker};
+use inventory_sync::{
+    PendingMissionMeta, PostEomValidation, acquire_inventory_payload, apply_post_eom_inventory,
+    commit_and_publish_inventory, is_fresher_inventory, perform_inventory_sync,
+    sync_kim_account_if_changed,
+};
+use telemetry_loop::{TelemetryLoopDeps, spawn_telemetry_loop};
+
 pub use state::{
-    AlertsState, CatalogState, ConfigState, InventoryState, MarketState, NotificationHealth,
-    OverlayHealth, RunsState, TelemetryHealth, TelemetryState, WikiSearchMode, WikiSearchResult,
-    WorldState,
+    AlertsState, CatalogState, ConfigState, InventoryState, KimOverlayState, MarketState,
+    NotificationHealth, OverlayHealth, RunsState, TelemetryHealth, TelemetryState, WikiSearchMode,
+    WikiSearchResult, WorldState,
 };
 
 const SYNTHETIC_SEED_FALLBACK: &str =
     include_str!("../../../tests/fixtures/seed/synthetic_seed.json");
 const WIKI_RESULT_CAP: usize = 200;
-const EE_LOG_POLL_MS: u64 = 500;
-const POST_EOM_SYNC_DELAY_MS: u64 = 3_000;
+pub(crate) const EE_LOG_POLL_MS: u64 = 100;
+pub(crate) const POST_EOM_SYNC_DELAY_MS: u64 = 3_000;
 const POST_EOM_HEAP_RETRY_GAP_MS: u64 = 1_000;
-const LOGIN_SYNC_DELAY_MS: u64 = 250;
+pub(crate) const LOGIN_SYNC_DELAY_MS: u64 = 250;
 const WORLD_REFRESH_ACTIVE_MS: u64 = 60_000;
 const WORLD_REFRESH_IDLE_MS: u64 = 300_000;
 const WORLD_REFRESH_EXPIRY_MIN_GAP_MS: u64 = 15_000;
-const ICON_FLUSH_BATCH_SIZE: usize = 6;
-const ICON_FLUSH_INTERVAL_MS: u64 = 150;
+pub(crate) const ICON_FLUSH_BATCH_SIZE: usize = 6;
+pub(crate) const ICON_FLUSH_INTERVAL_MS: u64 = 150;
 const LIVE_CATALOG_SYNC_KEY: &str = "live_catalog_sync";
-const LIVE_CATALOG_SCHEMA_VER: &str = "v2-customs-keys-recipes";
+const LIVE_CATALOG_SCHEMA_VER: &str = "v3-clean-live-replace";
 
 /// Application runtime error type.
 #[derive(Debug, Error)]
@@ -96,6 +102,19 @@ pub struct AppStatusSnapshot {
     pub last_trigger: Option<TriggerAction>,
 }
 
+/// Discrete KIM messenger telemetry events forwarded from `EE.log` / real-time debug stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KimTelemetryEvent {
+    MessengerOpened,
+    DialogueStarted { convo_id: String },
+    NodeVisited { node_id: usize, handle: String },
+    ChoicesPopulated,
+    DialogueSaved { convo_id: String },
+    DialogueClosed,
+    DialogueQueued { character: String, convo_id: String },
+    GameFocusChanged { focused: bool },
+}
+
 /// Typed intents dispatched from UI or IPC into `warmon-app`.
 #[derive(Debug)]
 pub enum AppCommand {
@@ -114,6 +133,11 @@ pub enum AppCommand {
         reply: oneshot::Sender<WikiSearchResult>,
     },
     UpdateConfig(Box<AppConfig>),
+    SetMainWindowBounds {
+        bounds: [i32; 4],
+        presentation: WindowPresentation,
+        display_uuid: Option<String>,
+    },
     SetInventorySource(InventorySource),
     SyncInventoryNow,
     HandleMissionEnded {
@@ -211,8 +235,29 @@ pub enum AppCommand {
     TriggerOverlayPlusRep {
         reply: oneshot::Sender<Option<String>>,
     },
-    RecordArbiRun(Box<ArbiRun>),
-    RecordPtRun(Box<ProfitTakerRun>),
+    HandleKimEvent(KimTelemetryEvent),
+    KimAssetsLoaded {
+        generation: u64,
+        file_stem: String,
+        en_dict: Option<Arc<HashMap<String, String>>>,
+        graph: Option<Arc<KimDialogueGraph>>,
+        error: Option<String>,
+    },
+    SetKimOptimizeMode(KimOptimizeMode),
+    SetKimRomanceTarget {
+        group: KimRomanceGroup,
+        target: Option<String>,
+    },
+    ToggleKimFlagOverride {
+        flag: String,
+    },
+    DismissKimOverlay,
+    AutoHideKimOverlay {
+        generation: u64,
+    },
+    PreviewKimOverlay {
+        convo_id: Option<String>,
+    },
     AppendNotification(NotificationLogEntry),
     MarkAllNotificationsRead,
     EnsureIcons(Vec<String>),
@@ -268,7 +313,10 @@ pub struct SliceWatches {
 pub struct AppHandle {
     runtime: Arc<tokio::runtime::Runtime>,
     cmd_tx: mpsc::UnboundedSender<AppCommand>,
+    config_tx: mpsc::UnboundedSender<config_worker::ConfigCommand>,
     icon_tx: mpsc::UnboundedSender<Vec<String>>,
+    kim_tx: mpsc::UnboundedSender<kim_worker::KimWorkerCommand>,
+    cache_db: Arc<CacheDb>,
     status_rx: watch::Receiver<Arc<AppStatusSnapshot>>,
     slices: SliceWatches,
     events_rx: async_channel::Receiver<AppEvent>,
@@ -332,7 +380,7 @@ impl AppHandle {
         let cache_db = Arc::new(CacheDb::open(paths.cache_db())?);
 
         // Load TOML configs (in `--safe-mode`, boot with clean defaults without overwriting files).
-        let (app_cfg, overlay_cfg, workspaces_cfg) = if boot_cfg.safe_mode {
+        let (mut app_cfg, mut overlay_cfg, workspaces_cfg) = if boot_cfg.safe_mode {
             (
                 AppConfig::default(),
                 OverlayConfig::default(),
@@ -344,13 +392,12 @@ impl AppHandle {
             let (w, _) = load_toml_or_default::<WorkspacesConfig>(&paths.workspaces_toml())?;
             (c, o, w)
         };
+        app_cfg.migrate_legacy_kim_romance_target();
+        overlay_cfg.ensure_all_roles();
 
         // Hydrate offline baseline seed immediately if `cache.db` was newly built/wiped.
-        let hydrated_from_seed = if cache_db.was_rebuilt() {
-            hydrate_initial_seed(&paths, &cache_db, &user_db)?
-        } else {
-            false
-        };
+        let hydrated_from_seed =
+            cache_db.was_rebuilt() && hydrate_initial_seed(&paths, &cache_db, &user_db)?;
 
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let now_ms = clock.now_ms();
@@ -493,6 +540,9 @@ impl AppHandle {
             auto_dailies: initial_auto_dailies,
         });
 
+        let initial_kim_account = initial_raw_inv
+            .as_ref()
+            .map_or_default(|(v, _)| extract_kim_account_state(v));
         let initial_telemetry = Arc::new(TelemetryState {
             telemetry_health: TelemetryHealth {
                 game_running: false,
@@ -510,13 +560,17 @@ impl AppHandle {
                 warnings: overlay_warnings,
             },
             overlay_snapshot: OverlaySnapshot::default(),
+            kim_overlay: KimOverlayState {
+                visible: false,
+                solution: None,
+                account_synced: initial_kim_account.is_synced(),
+                account_character_count: initial_kim_account.characters.len(),
+            },
             last_trigger: None,
         });
 
         let initial_runs = Arc::new(RunsState {
             mission_runs: user_db.load_mission_runs()?,
-            arbi_runs: user_db.load_arbi_runs()?,
-            pt_runs: user_db.load_pt_runs()?,
         });
 
         let icon_dir = paths.icon_cache_dir();
@@ -552,6 +606,7 @@ impl AppHandle {
             items: Arc::new(catalog_items),
             items_by_path: Arc::new(initial_catalog_index),
             icon_paths: initial_icon_paths,
+            icon_path_revisions: HashMap::new(),
             ui_icons: initial_ui_icons,
             relics: Arc::new(catalog_relics),
             recipes: Arc::new(catalog_recipes),
@@ -595,7 +650,7 @@ impl AppHandle {
         });
 
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<AppCommand>();
-        let (icon_tx, mut icon_rx) = mpsc::unbounded_channel::<Vec<String>>();
+        let (icon_tx, icon_rx) = mpsc::unbounded_channel::<Vec<String>>();
         let (status_tx, status_rx) = watch::channel(initial_status);
         let (inv_tx, inv_rx) = watch::channel(initial_inventory);
         let (mkt_tx, mkt_rx) = watch::channel(initial_market);
@@ -665,7 +720,59 @@ impl AppHandle {
         let world_last_degraded = Arc::new(AtomicBool::new(false));
         let last_world_refresh_ms = Arc::new(AtomicU64::new(0));
 
+        // Dedicated low-latency KIM worker isolated from sequential HTTP/memory-scan commands.
+        let initial_kim_account = initial_raw_inv
+            .as_ref()
+            .map_or_else(Default::default, |(v, _)| extract_kim_account_state(v));
+        let (initial_kim_mode, initial_kim_romance_targets) = {
+            let cfg_guard = cfg_tx.borrow();
+            (
+                cfg_guard.config.kim_optimize_mode,
+                cfg_guard.config.kim_romance_targets.clone(),
+            )
+        };
+        let initial_kim_queued_stems: Vec<String> = initial_kim_account
+            .characters
+            .iter()
+            .filter(|(_, ch)| !ch.queued_dialogues.is_empty())
+            .map(|(stem, _)| stem.clone())
+            .collect();
+        // Single ordered configuration persistence worker (`config.toml`, `overlay.toml`, `workspaces.toml`).
+        let (config_tx, config_rx) = mpsc::unbounded_channel::<config_worker::ConfigCommand>();
+
+        let kim_tx = kim_worker::spawn_kim_worker(
+            runtime.handle(),
+            kim_worker::KimWorkerDeps {
+                initial_mode: initial_kim_mode,
+                initial_romance_targets: initial_kim_romance_targets,
+                initial_account: initial_kim_account,
+                cache_db: Arc::clone(&cache_db),
+                kim_client: KimClient::default(),
+                cfg_tx: cfg_tx.clone(),
+                config_tx: config_tx.clone(),
+                tel_tx: tel_tx.clone(),
+                clock: Arc::clone(&clock),
+            },
+        );
+        config_worker::spawn_config_worker(
+            runtime.handle(),
+            config_rx,
+            config_worker::ConfigWorkerDeps {
+                cfg_tx: cfg_tx.clone(),
+                kim_tx: kim_tx.clone(),
+                events_tx: events_tx.clone(),
+                paths: paths.clone(),
+                safe_mode,
+            },
+        );
+
         if enable_live_loops {
+            // Pre-warm cached `en.json` into RAM at boot (cache-only: zero network if unused) so
+            // opening the first KIM conversation never waits on 4.5 MiB decompression + JSON parse.
+            let _ = kim_tx.send(kim_worker::KimWorkerCommand::PrewarmAssets {
+                file_stems: initial_kim_queued_stems,
+                cache_only_dict: true,
+            });
             let icon_dir_compact = paths.icon_cache_dir();
             runtime.spawn_blocking(move || {
                 let n = compact_oversized_cached_icons(&icon_dir_compact);
@@ -726,6 +833,7 @@ impl AppHandle {
             // Background process-presence, periodic World State refresh, and fallback inventory
             // sync ticker (every 5s).
             let cmd_tx_tick = cmd_tx.clone();
+            let kim_tx_tick = kim_tx.clone();
             let tel_tx_tick = tel_tx.clone();
             let cfg_rx_tick = cfg_tx.subscribe();
             let world_rx_tick = world_tx.subscribe();
@@ -755,25 +863,42 @@ impl AppHandle {
                     .unwrap_or((None, None));
 
                     let pid_changed = pid != last_pid;
+                    let game_exited = pid_changed && pid.is_none() && last_pid.is_some();
                     last_pid = pid;
-
-                    let mut tel = (**tel_tx_tick.borrow()).clone();
-                    let new_running = pid.is_some();
-                    let new_rt = if new_running {
-                        "GameRunning"
-                    } else {
-                        "IdleGameClosed"
-                    };
-                    if tel.telemetry_health.game_running != new_running
-                        || tel.telemetry_health.game_pid != pid
-                        || tel.telemetry_health.ee_log_path != ee_path
-                    {
-                        tel.telemetry_health.game_running = new_running;
-                        tel.telemetry_health.game_pid = pid;
-                        tel.telemetry_health.ee_log_path = ee_path;
-                        new_rt.clone_into(&mut tel.telemetry_health.real_time_status);
-                        let _ = tel_tx_tick.send(Arc::new(tel));
+                    if game_exited {
+                        let _ = kim_tx_tick.send(kim_worker::KimWorkerCommand::Telemetry(
+                            KimTelemetryEvent::DialogueClosed,
+                        ));
                     }
+
+                    let new_running = pid.is_some();
+                    tel_tx_tick.send_if_modified(|cur| {
+                        let next_rt = if !new_running {
+                            "IdleGameClosed"
+                        } else if cur.telemetry_health.real_time_status == "Active"
+                            || cur.telemetry_health.real_time_status
+                                == "UnavailableProtonLogMissing"
+                        {
+                            // Preserve real-time stream health published by the telemetry loop.
+                            cur.telemetry_health.real_time_status.as_str()
+                        } else {
+                            "GameRunning"
+                        };
+                        if cur.telemetry_health.game_running == new_running
+                            && cur.telemetry_health.game_pid == pid
+                            && cur.telemetry_health.ee_log_path == ee_path
+                            && cur.telemetry_health.real_time_status == next_rt
+                        {
+                            return false;
+                        }
+                        let mut next = (**cur).clone();
+                        next.telemetry_health.game_running = new_running;
+                        next.telemetry_health.game_pid = pid;
+                        next.telemetry_health.ee_log_path.clone_from(&ee_path);
+                        next_rt.clone_into(&mut next.telemetry_health.real_time_status);
+                        *cur = Arc::new(next);
+                        true
+                    });
 
                     let src = cfg_rx_tick.borrow().config.inventory_source;
                     ticks_since_sync = ticks_since_sync.saturating_add(1);
@@ -804,175 +929,66 @@ impl AppHandle {
                 }
             });
 
-            // Authoritative `EE.log` EOF tailer -> `TelemetryReducer` -> post-EoM inventory sync
-            // and login fast-retry (`04-inventory-and-telemetry.md §1 & §3`).
-            let cmd_tx_log = cmd_tx.clone();
-            let tel_rx_log = tel_tx.subscribe();
-            let clock_log = Arc::clone(&clock);
-            let rt_log = runtime.handle().clone();
-            runtime.spawn(async move {
-                let watcher = Arc::new(FileLogWatcher::new());
-                let mut reducer = TelemetryReducer::new();
-                let mut attached_path: Option<PathBuf> = None;
-                let mut next_deadline_ms: Option<u64> = None;
-                let mut interval =
-                    tokio::time::interval(std::time::Duration::from_millis(EE_LOG_POLL_MS));
-                loop {
-                    interval.tick().await;
-                    if cmd_tx_log.is_closed() {
-                        break;
-                    }
-                    let discovered = tel_rx_log
-                        .borrow()
-                        .telemetry_health
-                        .ee_log_path
-                        .as_ref()
-                        .map(PathBuf::from);
-                    let Some(ee_path) = discovered else {
-                        continue;
-                    };
-
-                    if attached_path.as_ref() != Some(&ee_path) {
-                        let w = Arc::clone(&watcher);
-                        let p = ee_path.clone();
-                        let boot_res =
-                            tokio::task::spawn_blocking(move || w.bootstrap_and_seek_eof(&p))
-                                .await
-                                .ok()
-                                .and_then(Result::ok);
-                        if let Some(ctx) = boot_res {
-                            attached_path = Some(ee_path);
-                            let out = reducer.step(TelemetryInput::BootstrapSnapshot {
-                                now_ms: clock_log.now_ms(),
-                                context: ctx,
-                            });
-                            next_deadline_ms = out.next_deadline_ms;
-                        }
-                        continue;
-                    }
-
-                    let w = Arc::clone(&watcher);
-                    let poll_res = tokio::task::spawn_blocking(move || w.poll_new_lines())
-                        .await
-                        .ok()
-                        .and_then(Result::ok);
-                    let Some((lines, truncated)) = poll_res else {
-                        continue;
-                    };
-
-                    let now_u64 = clock_log.now_ms();
-                    let mut events = Vec::new();
-                    if truncated {
-                        let out = reducer.step(TelemetryInput::FileReset { now_ms: now_u64 });
-                        next_deadline_ms = out.next_deadline_ms;
-                        events.extend(out.events);
-                    }
-                    for line in lines {
-                        let out = reducer.step(TelemetryInput::FileLine {
-                            now_ms: now_u64,
-                            line,
-                        });
-                        next_deadline_ms = out.next_deadline_ms;
-                        events.extend(out.events);
-                    }
-                    if next_deadline_ms.is_some_and(|dl| now_u64 >= dl) {
-                        let out = reducer.step(TelemetryInput::Tick { now_ms: now_u64 });
-                        next_deadline_ms = out.next_deadline_ms;
-                        events.extend(out.events);
-                    }
-
-                    for ev in events {
-                        match ev.event {
-                            GameEventKind::MissionEnded {
-                                end_kind: MissionEndKind::Completed,
-                                is_hub: false,
-                            } => {
-                                let ended_at = ev.observed_at_ms as i64;
-                                let tx = cmd_tx_log.clone();
-                                tracing::debug!(
-                                    mission_ended_at_ms = ended_at,
-                                    "EE.log EndOfMatch detected; scheduling post-EoM inventory sync"
-                                );
-                                rt_log.spawn(async move {
-                                    tokio::time::sleep(std::time::Duration::from_millis(
-                                        POST_EOM_SYNC_DELAY_MS,
-                                    ))
-                                    .await;
-                                    let _ = tx.send(AppCommand::HandleMissionEnded {
-                                        mission_ended_at_ms: ended_at,
-                                        mission_type: None,
-                                        location: None,
-                                    });
-                                });
-                            }
-                            GameEventKind::LoginCompleted => {
-                                let tx = cmd_tx_log.clone();
-                                tracing::debug!(
-                                    "EE.log LoginCompleted detected; scheduling fast inventory sync"
-                                );
-                                rt_log.spawn(async move {
-                                    tokio::time::sleep(std::time::Duration::from_millis(
-                                        LOGIN_SYNC_DELAY_MS,
-                                    ))
-                                    .await;
-                                    let _ = tx.send(AppCommand::HandleLoginCompleted);
-                                });
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            });
+            // Real-time `DebugStreamSource` (`PROTON_LOG=1` / Windows `DBWIN_BUFFER`) +
+            // authoritative `EE.log` EOF tailer -> `TelemetryReducer` -> dedicated KIM worker
+            // and post-EoM inventory sync (`04-inventory-and-telemetry.md §1 & §3`).
+            spawn_telemetry_loop(
+                runtime.handle(),
+                TelemetryLoopDeps {
+                    cmd_tx: cmd_tx.clone(),
+                    kim_tx: kim_tx.clone(),
+                    tel_tx: tel_tx.clone(),
+                    cfg_rx: cfg_tx.subscribe(),
+                    clock: Arc::clone(&clock),
+                },
+            );
         }
 
         // Dedicated item-icon hydration worker so `EnsureIcons` is never head-of-line blocked
         // behind startup `RefreshWorldState`, Wiki scrapes, `SyncInventoryNow`, or `RefreshCatalog`.
-        {
-            let icons_in_flight = Arc::new(tokio::sync::Mutex::new(HashSet::<String>::new()));
-            let cache_db_icons = Arc::clone(&cache_db);
-            let cat_tx_icons = cat_tx.clone();
-            let icon_fetcher_worker = icon_fetcher.clone();
-            let icon_dir_worker = icon_dir.clone();
-            let clock_icons = Arc::clone(&clock);
-            let rt_handle_icons = runtime.handle().clone();
-            runtime.spawn(async move {
-                while let Some(keys) = icon_rx.recv().await {
-                    process_ensure_icons_batch(
-                        keys,
-                        icon_fetcher_worker.as_ref(),
-                        &cache_db_icons,
-                        &cat_tx_icons,
-                        &icons_in_flight,
-                        &icon_dir_worker,
-                        clock_icons.now_ms() as i64,
-                        &rt_handle_icons,
-                    )
-                    .await;
-                }
-            });
-        }
+        spawn_icon_worker(
+            runtime.handle(),
+            icon_rx,
+            IconWorkerDeps {
+                cache_db: Arc::clone(&cache_db),
+                cat_tx: cat_tx.clone(),
+                icon_fetcher: icon_fetcher.clone(),
+                icon_dir: icon_dir.clone(),
+                clock: Arc::clone(&clock),
+            },
+        );
 
         // Core orchestrator loop.
         let icon_tx_orch = icon_tx.clone();
+        let kim_tx_orch = kim_tx.clone();
+        let config_tx_orch = config_tx.clone();
+        let cache_db_orch = Arc::clone(&cache_db);
         runtime.spawn(async move {
+            let cache_db = cache_db_orch;
             let mut latest_baseline: Option<NormalizedInventory> = initial_baseline;
             let mut latest_raw_inv: Option<(serde_json::Value, u64)> = initial_raw_inv;
+            let mut last_kim_inv_ts: Option<u64> = latest_raw_inv.as_ref().map(|(_, ts)| *ts);
             let mut cached_vendor_weapons: Option<Vec<VendorWeaponOffering>> = None;
             let mut overlay_orch = OverlayOrchestrator::new();
             // Strictly RAM-only PID-scoped Warframe auth token (never written to disk/keyring/logs).
             let mut cached_auth: Option<GameAuthToken> = None;
+            let mut pending_approximate_mission: Option<PendingMissionMeta> = None;
 
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
                     AppCommand::Trigger(action) => {
                         tracing::debug!(?action, "received trigger command");
-                        let mut next = (**status_tx.borrow()).clone();
-                        next.last_trigger = Some(action);
-                        let _ = status_tx.send(Arc::new(next));
+                        status_tx.send_modify(|arc| {
+                            let mut next = (**arc).clone();
+                            next.last_trigger = Some(action);
+                            *arc = Arc::new(next);
+                        });
 
-                        let mut next_tel = (**tel_tx.borrow()).clone();
-                        next_tel.last_trigger = Some(action);
-                        let _ = tel_tx.send(Arc::new(next_tel));
+                        tel_tx.send_modify(|arc| {
+                            let mut next_tel = (**arc).clone();
+                            next_tel.last_trigger = Some(action);
+                            *arc = Arc::new(next_tel);
+                        });
 
                         if action == TriggerAction::FocusMainWindow {
                             let _ = events_tx.try_send(AppEvent::FocusMainWindow);
@@ -981,6 +997,14 @@ impl AppHandle {
                         }
                     }
                     AppCommand::Ping { reply } => {
+                        let (ftx, frx) = oneshot::channel();
+                        if config_tx_orch
+                            .send(config_worker::ConfigCommand::Flush(ftx))
+                            .is_ok()
+                        {
+                            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), frx)
+                                .await;
+                        }
                         let _ = reply.send(true);
                     }
                     AppCommand::SetWorldPollingActive(active) => {
@@ -1062,37 +1086,45 @@ impl AppHandle {
                                     let degraded = snap.source != "de-worldstate";
                                     world_last_degraded.store(degraded, Ordering::Relaxed);
                                     last_world_refresh_ms.store(now_u64, Ordering::Relaxed);
-                                    let mut next = (**world_tx.borrow()).clone();
-                                    next.baro_history =
+                                    let baro_history =
                                         compute_baro_item_history(&baro_visits, now_u64 as i64);
-                                    next.snapshot = snap;
-                                    next.auto_dailies = evaluate_auto_dailies(
+                                    let auto_dailies = evaluate_auto_dailies(
                                         latest_raw_inv.as_ref().map(|(v, _)| v),
                                         latest_raw_inv.as_ref().map(|(_, ts)| *ts),
-                                        &next.snapshot,
+                                        &snap,
                                         now_u64,
                                     );
-                                    let live_ids = collect_live_dynamic_ids(&next.snapshot);
-                                    if next.dailies.prune_dynamic_progress(&live_ids) {
-                                        persist_dailies_state(
-                                            &user_db,
-                                            &next.dailies,
-                                            now_u64 as i64,
-                                        );
+                                    let live_ids = collect_live_dynamic_ids(&snap);
+                                    let mut pruned_dailies: Option<DailiesTrackerState> = None;
+                                    world_tx.send_modify(|arc| {
+                                        let mut next = (**arc).clone();
+                                        next.baro_history.clone_from(&baro_history);
+                                        next.snapshot = snap.clone();
+                                        next.auto_dailies = auto_dailies.clone();
+                                        if next.dailies.prune_dynamic_progress(&live_ids) {
+                                            pruned_dailies = Some(next.dailies.clone());
+                                        }
+                                        *arc = Arc::new(next);
+                                    });
+                                    if let Some(ref dailies) = pruned_dailies {
+                                        persist_dailies_state(&user_db, dailies, now_u64 as i64);
                                     }
-                                    let _ = world_tx.send(Arc::new(next));
 
-                                    let mut tel = (**tel_tx.borrow()).clone();
-                                    tel.network_health.offline = false;
-                                    let _ = tel_tx.send(Arc::new(tel));
+                                    tel_tx.send_modify(|arc| {
+                                        let mut tel = (**arc).clone();
+                                        tel.network_health.offline = false;
+                                        *arc = Arc::new(tel);
+                                    });
                                 }
                                 Err(err) => {
                                     tracing::warn!(error = %err, "world state refresh failed");
                                     world_last_degraded.store(true, Ordering::Relaxed);
                                     last_world_refresh_ms.store(clock.now_ms(), Ordering::Relaxed);
-                                    let mut tel = (**tel_tx.borrow()).clone();
-                                    tel.network_health.offline = true;
-                                    let _ = tel_tx.send(Arc::new(tel));
+                                    tel_tx.send_modify(|arc| {
+                                        let mut tel = (**arc).clone();
+                                        tel.network_health.offline = true;
+                                        *arc = Arc::new(tel);
+                                    });
                                 }
                             }
                         }
@@ -1106,36 +1138,52 @@ impl AppHandle {
                             });
 
                             let locale = cfg_tx.borrow().config.game_data_locale;
-                            let bundle = client.fetch_full_live_catalog(locale).await;
+                            let outcome = client.fetch_full_live_catalog_checked(locale).await;
+                            let fully_complete = outcome.is_fully_complete();
+                            let policy = CatalogReplacePolicy {
+                                replace_items: outcome.items_complete,
+                                replace_recipes: outcome.recipes_complete,
+                                replace_relics: outcome.relics_complete,
+                                replace_drops: false,
+                            };
+                            if !fully_complete {
+                                tracing::warn!(
+                                    failed_sources = ?outcome.failed_sources,
+                                    items_complete = outcome.items_complete,
+                                    recipes_complete = outcome.recipes_complete,
+                                    relics_complete = outcome.relics_complete,
+                                    "partial live catalog sync; preserving existing cached tables and keeping retry eligible"
+                                );
+                            }
 
                             let mut hydrated_ok = false;
-                            if !bundle.catalog_items.is_empty()
-                                || !bundle.catalog_relics.is_empty()
-                                || !bundle.arbi_schedule.is_empty()
+                            if !outcome.bundle.catalog_items.is_empty()
+                                || !outcome.bundle.catalog_relics.is_empty()
+                                || !outcome.bundle.arbi_schedule.is_empty()
                             {
+                                let now_i64 = clock.now_ms() as i64;
+                                let sync_meta = fully_complete.then(|| SyncMeta {
+                                    source_key: LIVE_CATALOG_SYNC_KEY.to_owned(),
+                                    etag: None,
+                                    version_hash: Some(LIVE_CATALOG_SCHEMA_VER.to_owned()),
+                                    last_fetched_at_ms: now_i64,
+                                    expires_at_ms: None,
+                                });
                                 let db = Arc::clone(&cache_db);
-                                let b = bundle.clone();
+                                let b = outcome.bundle.clone();
                                 hydrated_ok = tokio::task::spawn_blocking(move || {
-                                    db.hydrate_seed_bundle(&b).is_ok()
+                                    db.hydrate_seed_bundle_with_policy(
+                                        &b,
+                                        policy,
+                                        sync_meta.as_ref(),
+                                    )
+                                    .is_ok()
                                 })
                                 .await
                                 .unwrap_or(false);
                             }
 
                             if hydrated_ok {
-                                let now_i64 = clock.now_ms() as i64;
-                                let db_meta = Arc::clone(&cache_db);
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    db_meta.upsert_sync_meta(&SyncMeta {
-                                        source_key: LIVE_CATALOG_SYNC_KEY.to_owned(),
-                                        etag: None,
-                                        version_hash: Some(LIVE_CATALOG_SCHEMA_VER.to_owned()),
-                                        last_fetched_at_ms: now_i64,
-                                        expires_at_ms: None,
-                                    })
-                                })
-                                .await;
-
                                 let db = Arc::clone(&cache_db);
                                 if let Ok((items, relics, recipes, sched)) =
                                     tokio::task::spawn_blocking(move || {
@@ -1151,11 +1199,14 @@ impl AppHandle {
                                 {
                                     let index = CatalogState::build_index(&items);
                                     let recipe_index = CatalogState::build_recipe_index(&recipes);
+                                    let item_count = items.len();
+                                    let relic_count = relics.len();
+                                    let recipe_count = recipes.len();
                                     cat_tx.send_modify(|arc| {
                                         let mut next_cat = (**arc).clone();
-                                        next_cat.item_count = items.len();
-                                        next_cat.relic_count = relics.len();
-                                        next_cat.recipe_count = recipes.len();
+                                        next_cat.item_count = item_count;
+                                        next_cat.relic_count = relic_count;
+                                        next_cat.recipe_count = recipe_count;
                                         next_cat.syncing = false;
                                         next_cat.items = Arc::new(items);
                                         next_cat.items_by_path = Arc::new(index);
@@ -1166,18 +1217,21 @@ impl AppHandle {
                                     });
 
                                     if !sched.is_empty() {
-                                        let mut next_w = (**world_tx.borrow()).clone();
-                                        next_w.arbi_schedule = sched;
-                                        let _ = world_tx.send(Arc::new(next_w));
+                                        world_tx.send_modify(|arc| {
+                                            let mut next_w = (**arc).clone();
+                                            next_w.arbi_schedule = sched;
+                                            *arc = Arc::new(next_w);
+                                        });
                                     }
 
                                     let _ = events_tx.try_send(AppEvent::Toast {
-                                        title: "Catalog Synced".to_owned(),
+                                        title: if fully_complete {
+                                            "Catalog Synced".to_owned()
+                                        } else {
+                                            "Catalog Partially Synced".to_owned()
+                                        },
                                         body: format!(
-                                            "{} items · {} relics · {} recipes",
-                                            bundle.catalog_items.len(),
-                                            bundle.catalog_relics.len(),
-                                            bundle.catalog_recipes.len()
+                                            "{item_count} items · {relic_count} relics · {recipe_count} recipes"
                                         ),
                                     });
                                 }
@@ -1189,9 +1243,13 @@ impl AppHandle {
                                 });
                             }
 
-                            let mut tel = (**tel_tx.borrow()).clone();
-                            tel.network_health.last_catalog_sync_ms = Some(clock.now_ms());
-                            let _ = tel_tx.send(Arc::new(tel));
+                            if hydrated_ok && fully_complete {
+                                tel_tx.send_modify(|arc| {
+                                    let mut tel = (**arc).clone();
+                                    tel.network_health.last_catalog_sync_ms = Some(clock.now_ms());
+                                    *arc = Arc::new(tel);
+                                });
+                            }
 
                             // Also refresh challenge & dictionary metadata for Nightwave / 1999 Calendar.
                             if let Some(ref wc) = world_client
@@ -1212,10 +1270,13 @@ impl AppHandle {
                             if !parsed.is_empty() {
                                 let _ = user_db.upsert_baro_visits(&parsed);
                                 let all = user_db.load_baro_visits().unwrap_or_default();
-                                let mut next = (**world_tx.borrow()).clone();
-                                next.baro_history =
+                                let baro_history =
                                     compute_baro_item_history(&all, clock.now_ms() as i64);
-                                let _ = world_tx.send(Arc::new(next));
+                                world_tx.send_modify(|arc| {
+                                    let mut next = (**arc).clone();
+                                    next.baro_history.clone_from(&baro_history);
+                                    *arc = Arc::new(next);
+                                });
                             }
                         }
                     }
@@ -1241,27 +1302,35 @@ impl AppHandle {
                         let _ = reply.send(res);
                     }
                     AppCommand::UpdateConfig(new_cfg) => {
-                        if !safe_mode {
-                            let _ = save_toml_atomic(&paths.config_toml(), new_cfg.as_ref());
-                        }
-                        let mut next = (**cfg_tx.borrow()).clone();
-                        next.config = *new_cfg;
-                        let _ = cfg_tx.send(Arc::new(next));
+                        let _ =
+                            config_tx_orch.send(config_worker::ConfigCommand::ReplaceAppConfig(new_cfg));
+                    }
+                    AppCommand::SetMainWindowBounds {
+                        bounds,
+                        presentation,
+                        display_uuid,
+                    } => {
+                        let _ = config_tx_orch.send(
+                            config_worker::ConfigCommand::SetMainWindowBounds {
+                                bounds,
+                                presentation,
+                                display_uuid,
+                            },
+                        );
                     }
                     AppCommand::SetInventorySource(source) => {
-                        let mut next = (**cfg_tx.borrow()).clone();
-                        next.config.inventory_source = source;
-                        if !safe_mode {
-                            let _ = save_toml_atomic(&paths.config_toml(), &next.config);
-                        }
-                        let _ = cfg_tx.send(Arc::new(next));
+                        let mut cfg_snap = cfg_tx.borrow().config.clone();
+                        cfg_snap.inventory_source = source;
                         if source == InventorySource::None {
                             cached_auth = None;
-                            let mut tel = (**tel_tx.borrow()).clone();
-                            "OptedOut".clone_into(&mut tel.telemetry_health.memory_read_status);
-                            let _ = tel_tx.send(Arc::new(tel));
+                            pending_approximate_mission = None;
+                            tel_tx.send_modify(|arc| {
+                                let mut tel = (**arc).clone();
+                                "OptedOut"
+                                    .clone_into(&mut tel.telemetry_health.memory_read_status);
+                                *arc = Arc::new(tel);
+                            });
                         } else {
-                            let cfg_snap = cfg_tx.borrow().config.clone();
                             let outcome = perform_inventory_sync(
                                 &cfg_snap,
                                 &paths,
@@ -1272,12 +1341,19 @@ impl AppHandle {
                                 &mut cached_auth,
                                 &mut latest_baseline,
                                 &mut latest_raw_inv,
+                                &mut pending_approximate_mission,
                                 &inv_tx,
                                 &world_tx,
+                                &runs_tx,
                                 &tel_tx,
                                 clock.now_ms() as i64,
                             )
                             .await;
+                            sync_kim_account_if_changed(
+                                &kim_tx_orch,
+                                latest_raw_inv.as_ref(),
+                                &mut last_kim_inv_ts,
+                            );
                             let _ = events_tx.try_send(AppEvent::Toast {
                                 title: "Inventory Sync".to_owned(),
                                 body: outcome,
@@ -1296,12 +1372,19 @@ impl AppHandle {
                             &mut cached_auth,
                             &mut latest_baseline,
                             &mut latest_raw_inv,
+                            &mut pending_approximate_mission,
                             &inv_tx,
                             &world_tx,
+                            &runs_tx,
                             &tel_tx,
                             clock.now_ms() as i64,
                         )
                         .await;
+                        sync_kim_account_if_changed(
+                            &kim_tx_orch,
+                            latest_raw_inv.as_ref(),
+                            &mut last_kim_inv_ts,
+                        );
                         let _ = events_tx.try_send(AppEvent::Toast {
                             title: "Inventory Sync".to_owned(),
                             body: outcome,
@@ -1352,7 +1435,7 @@ impl AppHandle {
                                         )
                                     {
                                         let now = clock.now_ms() as i64;
-                                        let _ = apply_post_eom_inventory(
+                                        match apply_post_eom_inventory(
                                             &raw_utf8,
                                             next_inv,
                                             mission_ended_at_ms,
@@ -1366,52 +1449,122 @@ impl AppHandle {
                                             &world_tx,
                                             &runs_tx,
                                             now,
-                                        );
-                                        captured_via_heap = true;
-                                        break;
+                                        ) {
+                                            Ok(_) => {
+                                                captured_via_heap = true;
+                                                pending_approximate_mission = None;
+                                                break;
+                                            }
+                                            Err(reason) => {
+                                                tracing::warn!(
+                                                    reason,
+                                                    "rejected post-EoM heap snapshot; deferring attribution"
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
 
                         if !captured_via_heap {
-                            let prev_baseline = latest_baseline.clone();
-                            let now = clock.now_ms() as i64;
-                            let _outcome = perform_inventory_sync(
-                                &cfg_snap,
-                                &paths,
-                                &user_db,
-                                &process_tracker,
-                                &memory_reader,
-                                wf_api_client.as_deref(),
-                                &mut cached_auth,
-                                &mut latest_baseline,
-                                &mut latest_raw_inv,
-                                &inv_tx,
-                                &world_tx,
-                                &tel_tx,
-                                now,
-                            )
-                            .await;
-                            if let (Some(base), Some(next_inv)) =
-                                (prev_baseline.as_ref(), latest_baseline.as_ref())
-                                && is_fresher_inventory(Some(base), next_inv, mission_ended_at_ms)
-                                && let Some(mission_run) = diff_inventory_snapshots(
-                                    format!("mission-{mission_ended_at_ms}"),
-                                    base,
-                                    next_inv,
+                            if cfg_snap.inventory_source == InventorySource::LiveMemory {
+                                // Spec `04-inventory-and-telemetry.md §1`: Zero DE HTTP calls on EoM.
+                                // Defer approximate attribution cleanly until the next regular inventory sync.
+                                pending_approximate_mission = Some(PendingMissionMeta {
                                     mission_ended_at_ms,
                                     mission_type,
                                     location,
-                                    true,
+                                });
+                            } else {
+                                // Zero-HTTP local file sources (`InventoryFile` / `AlecaFrame`):
+                                // check the local file immediately and keep pending if not yet updated.
+                                let now = clock.now_ms() as i64;
+                                match acquire_inventory_payload(
+                                    &cfg_snap,
+                                    &paths,
+                                    &process_tracker,
+                                    &memory_reader,
+                                    None,
+                                    &mut cached_auth,
+                                    &tel_tx,
                                 )
-                            {
-                                let _ = user_db.insert_mission_run(&mission_run);
-                                let mut runs_snap = (**runs_tx.borrow()).clone();
-                                runs_snap.mission_runs.insert(0, mission_run);
-                                let _ = runs_tx.send(Arc::new(runs_snap));
+                                .await
+                                {
+                                    Ok(acquired) => {
+                                        match decode_inventory_payload(
+                                            &acquired.raw_bytes,
+                                            acquired.is_alecaframe,
+                                        ) {
+                                            Ok((raw_utf8, next_inv)) => {
+                                                if let Err(reason) = commit_and_publish_inventory(
+                                                    &raw_utf8,
+                                                    next_inv,
+                                                    acquired.source_label,
+                                                    acquired.fallback_account_id.as_deref(),
+                                                    false,
+                                                    false,
+                                                    Some(PostEomValidation {
+                                                        mission_ended_at_ms,
+                                                        mission_type: mission_type.clone(),
+                                                        location: location.clone(),
+                                                        is_approximate: true,
+                                                    }),
+                                                    &user_db,
+                                                    &mut latest_baseline,
+                                                    &mut latest_raw_inv,
+                                                    &inv_tx,
+                                                    &world_tx,
+                                                    Some(&runs_tx),
+                                                    now,
+                                                ) {
+                                                    tracing::warn!(
+                                                        reason,
+                                                        "rejected fallback post-EoM file snapshot; deferring attribution"
+                                                    );
+                                                    pending_approximate_mission =
+                                                        Some(PendingMissionMeta {
+                                                            mission_ended_at_ms,
+                                                            mission_type,
+                                                            location,
+                                                        });
+                                                } else {
+                                                    pending_approximate_mission = None;
+                                                }
+                                            }
+                                            Err(err) => {
+                                                tracing::warn!(
+                                                    error = %err,
+                                                    "fallback post-EoM file decode failed"
+                                                );
+                                                pending_approximate_mission =
+                                                    Some(PendingMissionMeta {
+                                                        mission_ended_at_ms,
+                                                        mission_type,
+                                                        location,
+                                                    });
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        tracing::debug!(
+                                            reason = %err,
+                                            "fallback post-EoM file acquisition deferred"
+                                        );
+                                        pending_approximate_mission = Some(PendingMissionMeta {
+                                            mission_ended_at_ms,
+                                            mission_type,
+                                            location,
+                                        });
+                                    }
+                                }
                             }
                         }
+                        sync_kim_account_if_changed(
+                            &kim_tx_orch,
+                            latest_raw_inv.as_ref(),
+                            &mut last_kim_inv_ts,
+                        );
                     }
                     AppCommand::HandleLoginCompleted => {
                         let cfg_snap = cfg_tx.borrow().config.clone();
@@ -1427,29 +1580,28 @@ impl AppHandle {
                                 &mut cached_auth,
                                 &mut latest_baseline,
                                 &mut latest_raw_inv,
+                                &mut pending_approximate_mission,
                                 &inv_tx,
                                 &world_tx,
+                                &runs_tx,
                                 &tel_tx,
                                 clock.now_ms() as i64,
                             )
                             .await;
+                            sync_kim_account_if_changed(
+                                &kim_tx_orch,
+                                latest_raw_inv.as_ref(),
+                                &mut last_kim_inv_ts,
+                            );
                         }
                     }
                     AppCommand::UpdateOverlayConfig(new_ov) => {
-                        if !safe_mode {
-                            let _ = save_toml_atomic(&paths.overlay_toml(), new_ov.as_ref());
-                        }
-                        let mut next = (**cfg_tx.borrow()).clone();
-                        next.overlay = *new_ov;
-                        let _ = cfg_tx.send(Arc::new(next));
+                        let _ = config_tx_orch
+                            .send(config_worker::ConfigCommand::UpdateOverlayConfig(new_ov));
                     }
                     AppCommand::UpdateWorkspaces(new_ws) => {
-                        if !safe_mode {
-                            let _ = save_toml_atomic(&paths.workspaces_toml(), new_ws.as_ref());
-                        }
-                        let mut next = (**cfg_tx.borrow()).clone();
-                        next.workspaces = *new_ws;
-                        let _ = cfg_tx.send(Arc::new(next));
+                        let _ = config_tx_orch
+                            .send(config_worker::ConfigCommand::UpdateWorkspaces(new_ws));
                     }
                     AppCommand::ToggleDailyPin { key, checked } => {
                         if checked {
@@ -1462,72 +1614,127 @@ impl AppHandle {
                         } else {
                             let _ = user_db.delete_pin("daily_checklist", &key);
                         }
-                        let mut next = (**world_tx.borrow()).clone();
-                        if checked {
-                            next.checked_dailies.insert(key);
-                        } else {
-                            next.checked_dailies.remove(&key);
-                        }
-                        let _ = world_tx.send(Arc::new(next));
+                        world_tx.send_modify(|arc| {
+                            let mut next = (**arc).clone();
+                            if checked {
+                                next.checked_dailies.insert(key.clone());
+                            } else {
+                                next.checked_dailies.remove(&key);
+                            }
+                            *arc = Arc::new(next);
+                        });
                     }
                     AppCommand::SetDailyCount {
                         id,
                         period_key,
                         count,
                     } => {
-                        let mut next = (**world_tx.borrow()).clone();
-                        next.dailies.set_count(&id, period_key.as_deref(), count);
-                        persist_dailies_state(&user_db, &next.dailies, clock.now_ms() as i64);
-                        let _ = world_tx.send(Arc::new(next));
+                        let mut updated = None;
+                        world_tx.send_modify(|arc| {
+                            let mut next = (**arc).clone();
+                            next.dailies.set_count(&id, period_key.as_deref(), count);
+                            updated = Some(next.dailies.clone());
+                            *arc = Arc::new(next);
+                        });
+                        if let Some(ref dailies) = updated {
+                            persist_dailies_state(&user_db, dailies, clock.now_ms() as i64);
+                        }
                     }
                     AppCommand::ToggleDailyHidden { id } => {
-                        let mut next = (**world_tx.borrow()).clone();
-                        next.dailies.toggle_hidden(&id);
-                        persist_dailies_state(&user_db, &next.dailies, clock.now_ms() as i64);
-                        let _ = world_tx.send(Arc::new(next));
+                        let mut updated = None;
+                        world_tx.send_modify(|arc| {
+                            let mut next = (**arc).clone();
+                            next.dailies.toggle_hidden(&id);
+                            updated = Some(next.dailies.clone());
+                            *arc = Arc::new(next);
+                        });
+                        if let Some(ref dailies) = updated {
+                            persist_dailies_state(&user_db, dailies, clock.now_ms() as i64);
+                        }
                     }
                     AppCommand::SetDailyPeriod { id, period } => {
-                        let mut next = (**world_tx.borrow()).clone();
-                        next.dailies.set_period(&id, period);
-                        persist_dailies_state(&user_db, &next.dailies, clock.now_ms() as i64);
-                        let _ = world_tx.send(Arc::new(next));
+                        let mut updated = None;
+                        world_tx.send_modify(|arc| {
+                            let mut next = (**arc).clone();
+                            next.dailies.set_period(&id, period);
+                            updated = Some(next.dailies.clone());
+                            *arc = Arc::new(next);
+                        });
+                        if let Some(ref dailies) = updated {
+                            persist_dailies_state(&user_db, dailies, clock.now_ms() as i64);
+                        }
                     }
                     AppCommand::SetDailyTarget { id, target } => {
-                        let mut next = (**world_tx.borrow()).clone();
-                        next.dailies.set_target(&id, target);
-                        persist_dailies_state(&user_db, &next.dailies, clock.now_ms() as i64);
-                        let _ = world_tx.send(Arc::new(next));
+                        let mut updated = None;
+                        world_tx.send_modify(|arc| {
+                            let mut next = (**arc).clone();
+                            next.dailies.set_target(&id, target);
+                            updated = Some(next.dailies.clone());
+                            *arc = Arc::new(next);
+                        });
+                        if let Some(ref dailies) = updated {
+                            persist_dailies_state(&user_db, dailies, clock.now_ms() as i64);
+                        }
                     }
                     AppCommand::AddCustomDaily { label, period } => {
-                        let mut next = (**world_tx.borrow()).clone();
-                        if next.dailies.add_custom(&label, period) {
-                            persist_dailies_state(&user_db, &next.dailies, clock.now_ms() as i64);
-                            let _ = world_tx.send(Arc::new(next));
+                        let mut updated = None;
+                        world_tx.send_if_modified(|arc| {
+                            let mut next = (**arc).clone();
+                            if next.dailies.add_custom(&label, period) {
+                                updated = Some(next.dailies.clone());
+                                *arc = Arc::new(next);
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        if let Some(ref dailies) = updated {
+                            persist_dailies_state(&user_db, dailies, clock.now_ms() as i64);
                         }
                     }
                     AppCommand::RemoveCustomDaily { id } => {
-                        let mut next = (**world_tx.borrow()).clone();
-                        if next.dailies.remove_custom(&id) {
-                            persist_dailies_state(&user_db, &next.dailies, clock.now_ms() as i64);
-                            let _ = world_tx.send(Arc::new(next));
+                        let mut updated = None;
+                        world_tx.send_if_modified(|arc| {
+                            let mut next = (**arc).clone();
+                            if next.dailies.remove_custom(&id) {
+                                updated = Some(next.dailies.clone());
+                                *arc = Arc::new(next);
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        if let Some(ref dailies) = updated {
+                            persist_dailies_state(&user_db, dailies, clock.now_ms() as i64);
                         }
                     }
                     AppCommand::ResetDailyCustomization => {
-                        let mut next = (**world_tx.borrow()).clone();
-                        next.dailies.reset_customization();
-                        persist_dailies_state(&user_db, &next.dailies, clock.now_ms() as i64);
-                        let _ = world_tx.send(Arc::new(next));
+                        let mut updated = None;
+                        world_tx.send_modify(|arc| {
+                            let mut next = (**arc).clone();
+                            next.dailies.reset_customization();
+                            updated = Some(next.dailies.clone());
+                            *arc = Arc::new(next);
+                        });
+                        if let Some(ref dailies) = updated {
+                            persist_dailies_state(&user_db, dailies, clock.now_ms() as i64);
+                        }
                     }
                     AppCommand::ToggleDailySectionCollapsed { section } => {
-                        let mut next = (**world_tx.borrow()).clone();
-                        next.dailies.toggle_collapsed(&section);
-                        persist_dailies_state(&user_db, &next.dailies, clock.now_ms() as i64);
-                        let _ = world_tx.send(Arc::new(next));
+                        let mut updated = None;
+                        world_tx.send_modify(|arc| {
+                            let mut next = (**arc).clone();
+                            next.dailies.toggle_collapsed(&section);
+                            updated = Some(next.dailies.clone());
+                            *arc = Arc::new(next);
+                        });
+                        if let Some(ref dailies) = updated {
+                            persist_dailies_state(&user_db, dailies, clock.now_ms() as i64);
+                        }
                     }
                     AppCommand::ToggleArbiFavorite { node_id } => {
-                        let mut next = (**world_tx.borrow()).clone();
-                        if next.favorite_arbi_nodes.contains(&node_id) {
-                            next.favorite_arbi_nodes.remove(&node_id);
+                        let already = world_tx.borrow().favorite_arbi_nodes.contains(&node_id);
+                        if already {
                             let _ = user_db.delete_pin("favorite_arbi_node", &node_id);
                         } else {
                             let _ = user_db.upsert_pin(
@@ -1536,9 +1743,16 @@ impl AppHandle {
                                 None,
                                 clock.now_ms() as i64,
                             );
-                            next.favorite_arbi_nodes.insert(node_id);
                         }
-                        let _ = world_tx.send(Arc::new(next));
+                        world_tx.send_modify(|arc| {
+                            let mut next = (**arc).clone();
+                            if already {
+                                next.favorite_arbi_nodes.remove(&node_id);
+                            } else {
+                                next.favorite_arbi_nodes.insert(node_id.clone());
+                            }
+                            *arc = Arc::new(next);
+                        });
                     }
                     AppCommand::SaveWikiSearch { query } => {
                         let trimmed = query.trim().to_owned();
@@ -1568,70 +1782,36 @@ impl AppHandle {
                         let res = match decode_inventory_payload(&bytes, is_alecaframe) {
                             Err(e) => Err(e.to_string()),
                             Ok((raw_utf8, normalized)) => {
-                                let existing_binding =
-                                    user_db.get_account_binding().ok().flatten();
-                                let mismatch = existing_binding.as_ref().is_some_and(|b| {
-                                    normalized
-                                        .account_id
-                                        .as_deref()
-                                        .is_some_and(|incoming| incoming != b.account_id)
-                                });
-                                if mismatch && !force_rebind {
-                                    Err("AccountId mismatch: pass force_rebind or use --data-dir for alt accounts".to_owned())
-                                } else {
-                                    let now = clock.now_ms() as i64;
-                                    if let Some(ref acct) = normalized.account_id {
-                                        let _ = user_db.upsert_account_binding(&AccountBinding {
-                                            account_id: acct.clone(),
-                                            display_name: normalized.display_name.clone(),
-                                            bound_at_ms: now,
-                                            updated_at_ms: now,
-                                        });
-                                    }
-                                    let _ = user_db.save_raw_inventory_snapshot(
-                                        &raw_utf8,
-                                        normalized.last_inventory_sync_oid.as_deref(),
-                                        normalized.sync_at_ms,
-                                        &source,
-                                        now,
-                                    );
-                                    let count = normalized.holdings.len();
-                                    let _ = user_db.replace_normalized_inventory(&normalized);
-                                    let prev_inv = (**inv_tx.borrow()).clone();
-                                    let next_inv = Arc::new(InventoryState {
-                                        account_binding: user_db
-                                            .get_account_binding()
-                                            .ok()
-                                            .flatten(),
-                                        last_sync_ms: Some(now),
-                                        holdings: normalized.holdings.clone(),
-                                        rivens: normalized.rivens.clone(),
-                                        pending_recipes: normalized.pending_recipes.clone(),
-                                        syndicates: normalized.syndicates.clone(),
-                                        mastery_xp: normalized.mastery_xp.clone(),
-                                        currencies: normalized.currencies.clone(),
-                                        mastery_extras: normalized.mastery_extras.clone(),
-                                        ..prev_inv
-                                    });
-                                    let sync_at = normalized.sync_at_ms;
-                                    latest_baseline = Some(normalized);
-                                    let _ = inv_tx.send(next_inv);
-                                    if let Ok(parsed_raw) =
-                                        serde_json::from_slice::<serde_json::Value>(&raw_utf8)
-                                    {
-                                        let freshness = if sync_at > 0 {
-                                            sync_at as u64
-                                        } else {
-                                            now.max(0) as u64
-                                        };
-                                        latest_raw_inv = Some((parsed_raw, freshness));
-                                        refresh_world_auto_dailies(
-                                            &world_tx,
+                                let now = clock.now_ms() as i64;
+                                let count = normalized.holdings.len();
+                                match commit_and_publish_inventory(
+                                    &raw_utf8,
+                                    normalized,
+                                    &source,
+                                    None,
+                                    force_rebind,
+                                    force_rebind,
+                                    None,
+                                    &user_db,
+                                    &mut latest_baseline,
+                                    &mut latest_raw_inv,
+                                    &inv_tx,
+                                    &world_tx,
+                                    None,
+                                    now,
+                                ) {
+                                    Ok(_) => {
+                                        if force_rebind {
+                                            pending_approximate_mission = None;
+                                        }
+                                        sync_kim_account_if_changed(
+                                            &kim_tx_orch,
                                             latest_raw_inv.as_ref(),
-                                            now.max(0) as u64,
+                                            &mut last_kim_inv_ts,
                                         );
+                                        Ok(count)
                                     }
-                                    Ok(count)
+                                    Err(err) => Err(err),
                                 }
                             }
                         };
@@ -1648,7 +1828,7 @@ impl AppHandle {
                             Err(e) => Err(e.to_string()),
                             Ok((raw_utf8, next_inv)) => {
                                 let now = clock.now_ms() as i64;
-                                let run = apply_post_eom_inventory(
+                                let applied = apply_post_eom_inventory(
                                     &raw_utf8,
                                     next_inv,
                                     mission_ended_at_ms,
@@ -1663,7 +1843,14 @@ impl AppHandle {
                                     &runs_tx,
                                     now,
                                 );
-                                Ok(run)
+                                if applied.is_ok() {
+                                    sync_kim_account_if_changed(
+                                        &kim_tx_orch,
+                                        latest_raw_inv.as_ref(),
+                                        &mut last_kim_inv_ts,
+                                    );
+                                }
+                                applied
                             }
                         };
                         let _ = reply.send(res);
@@ -1675,13 +1862,15 @@ impl AppHandle {
                         my_orders,
                         my_riven_contracts,
                     } => {
-                        let mut next = (**mkt_tx.borrow()).clone();
-                        next.authenticated = authenticated;
-                        next.market_slug = market_slug;
-                        next.presence = presence;
-                        next.my_orders = my_orders;
-                        next.my_riven_contracts = my_riven_contracts;
-                        let _ = mkt_tx.send(Arc::new(next));
+                        mkt_tx.send_modify(|arc| {
+                            let mut next = (**arc).clone();
+                            next.authenticated = authenticated;
+                            next.market_slug = market_slug;
+                            next.presence = presence;
+                            next.my_orders = my_orders;
+                            next.my_riven_contracts = my_riven_contracts;
+                            *arc = Arc::new(next);
+                        });
                     }
                     AppCommand::RecordCompletedTrade { trade, reply } => {
                         let res = if let Err(e) = user_db.insert_trade(&trade) {
@@ -1698,18 +1887,26 @@ impl AppHandle {
                             if let Some(ref m) = matched {
                                 let _ = user_db.record_trade_order_match(m);
                             }
-                            let mut next = (**mkt_tx.borrow()).clone();
-                            next.trades = user_db.load_trades().unwrap_or(next.trades);
-                            let _ = mkt_tx.send(Arc::new(next));
+                            let loaded_trades = user_db.load_trades().ok();
+                            mkt_tx.send_modify(|arc| {
+                                let mut next = (**arc).clone();
+                                if let Some(trades) = loaded_trades {
+                                    next.trades = trades;
+                                }
+                                *arc = Arc::new(next);
+                            });
 
                             let _ = overlay_orch.step(OverlayInput::EnqueueTradeNotification {
                                 trade,
                                 now_ms: clock.now_ms(),
                                 ttl_ms: 12_000,
                             });
-                            let mut tel = (**tel_tx.borrow()).clone();
-                            tel.overlay_snapshot = overlay_orch.snapshot();
-                            let _ = tel_tx.send(Arc::new(tel));
+                            let ov_snap = overlay_orch.snapshot();
+                            tel_tx.send_modify(|arc| {
+                                let mut tel = (**arc).clone();
+                                tel.overlay_snapshot = ov_snap.clone();
+                                *arc = Arc::new(tel);
+                            });
                             Ok(matched)
                         };
                         let _ = reply.send(res);
@@ -1724,11 +1921,17 @@ impl AppHandle {
                         let res = user_db
                             .create_bulk_sell_batch(&batch_id, created_at_ms, &intents)
                             .map(|()| {
-                                let mut next = (**mkt_tx.borrow()).clone();
-                                next.incomplete_bulk_intents = user_db
+                                let incomplete = user_db
                                     .load_incomplete_bulk_sell_intents()
-                                    .map_or(next.incomplete_bulk_intents, |v| v.len());
-                                let _ = mkt_tx.send(Arc::new(next));
+                                    .ok()
+                                    .map(|v| v.len());
+                                mkt_tx.send_modify(|arc| {
+                                    let mut next = (**arc).clone();
+                                    if let Some(n) = incomplete {
+                                        next.incomplete_bulk_intents = n;
+                                    }
+                                    *arc = Arc::new(next);
+                                });
                                 count
                             })
                             .map_err(|e| e.to_string());
@@ -1756,10 +1959,12 @@ impl AppHandle {
                                 let still_pending = user_db
                                     .load_incomplete_bulk_sell_intents()
                                     .map_or(0, |v| v.len());
-                                let mut next = (**mkt_tx.borrow()).clone();
-                                next.my_orders = remote_orders;
-                                next.incomplete_bulk_intents = still_pending;
-                                let _ = mkt_tx.send(Arc::new(next));
+                                mkt_tx.send_modify(|arc| {
+                                    let mut next = (**arc).clone();
+                                    next.my_orders.clone_from(&remote_orders);
+                                    next.incomplete_bulk_intents = still_pending;
+                                    *arc = Arc::new(next);
+                                });
                                 (reconciled, still_pending)
                             })
                             .map_err(|e| e.to_string());
@@ -1767,9 +1972,14 @@ impl AppHandle {
                     }
                     AppCommand::UpsertMarketAlertRule(rule) => {
                         if user_db.upsert_market_alert_rule(&rule).is_ok() {
-                            let mut next = (**alerts_tx.borrow()).clone();
-                            next.rules = user_db.list_market_alert_rules().unwrap_or(next.rules);
-                            let _ = alerts_tx.send(Arc::new(next));
+                            let loaded_rules = user_db.list_market_alert_rules().ok();
+                            alerts_tx.send_modify(|arc| {
+                                let mut next = (**arc).clone();
+                                if let Some(ref rules) = loaded_rules {
+                                    next.rules.clone_from(rules);
+                                }
+                                *arc = Arc::new(next);
+                            });
                         }
                     }
                     AppCommand::TriggerOverlayScan { role, reply } => {
@@ -1781,9 +1991,12 @@ impl AppHandle {
                             OverlayEffect::RequestCapture(r) => Some(r),
                             _ => None,
                         });
-                        let mut tel = (**tel_tx.borrow()).clone();
-                        tel.overlay_snapshot = overlay_orch.snapshot();
-                        let _ = tel_tx.send(Arc::new(tel));
+                        let ov_snap = overlay_orch.snapshot();
+                        tel_tx.send_modify(|arc| {
+                            let mut tel = (**arc).clone();
+                            tel.overlay_snapshot = ov_snap.clone();
+                            *arc = Arc::new(tel);
+                        });
                         let _ = reply.send(req);
                     }
                     AppCommand::CompleteOverlayCapture {
@@ -1798,18 +2011,23 @@ impl AppHandle {
                             summary,
                         });
                         let snap = overlay_orch.snapshot();
-                        let mut tel = (**tel_tx.borrow()).clone();
-                        tel.overlay_snapshot = snap.clone();
-                        let _ = tel_tx.send(Arc::new(tel));
+                        tel_tx.send_modify(|arc| {
+                            let mut tel = (**arc).clone();
+                            tel.overlay_snapshot = snap.clone();
+                            *arc = Arc::new(tel);
+                        });
                         let _ = reply.send(snap);
                     }
                     AppCommand::ToggleOverlayInteractive => {
                         let _ = overlay_orch.step(OverlayInput::ToggleInteractiveUnlock {
                             now_ms: clock.now_ms(),
                         });
-                        let mut tel = (**tel_tx.borrow()).clone();
-                        tel.overlay_snapshot = overlay_orch.snapshot();
-                        let _ = tel_tx.send(Arc::new(tel));
+                        let ov_snap = overlay_orch.snapshot();
+                        tel_tx.send_modify(|arc| {
+                            let mut tel = (**arc).clone();
+                            tel.overlay_snapshot = ov_snap.clone();
+                            *arc = Arc::new(tel);
+                        });
                     }
                     AppCommand::TriggerOverlayPlusRep { reply } => {
                         let effects = overlay_orch.step(OverlayInput::TriggerPlusRep {
@@ -1819,24 +2037,63 @@ impl AppHandle {
                             OverlayEffect::CopyPlusRepToClipboard { message, .. } => Some(message),
                             _ => None,
                         });
-                        let mut tel = (**tel_tx.borrow()).clone();
-                        tel.overlay_snapshot = overlay_orch.snapshot();
-                        let _ = tel_tx.send(Arc::new(tel));
+                        let ov_snap = overlay_orch.snapshot();
+                        tel_tx.send_modify(|arc| {
+                            let mut tel = (**arc).clone();
+                            tel.overlay_snapshot = ov_snap.clone();
+                            *arc = Arc::new(tel);
+                        });
                         let _ = reply.send(msg);
                     }
-                    AppCommand::RecordArbiRun(run) => {
-                        if user_db.upsert_arbi_run(&run).is_ok() {
-                            let mut next = (**runs_tx.borrow()).clone();
-                            next.arbi_runs = user_db.load_arbi_runs().unwrap_or(next.arbi_runs);
-                            let _ = runs_tx.send(Arc::new(next));
-                        }
+                    AppCommand::HandleKimEvent(ev) => {
+                        let _ = kim_tx_orch.send(kim_worker::KimWorkerCommand::Telemetry(ev));
                     }
-                    AppCommand::RecordPtRun(run) => {
-                        if user_db.upsert_pt_run(&run).is_ok() {
-                            let mut next = (**runs_tx.borrow()).clone();
-                            next.pt_runs = user_db.load_pt_runs().unwrap_or(next.pt_runs);
-                            let _ = runs_tx.send(Arc::new(next));
-                        }
+                    AppCommand::KimAssetsLoaded {
+                        generation,
+                        file_stem,
+                        en_dict,
+                        graph,
+                        error,
+                    } => {
+                        let dict_requested = en_dict.is_some();
+                        let (dict_error, graph_error) = match error {
+                            Some(err) if en_dict.is_none() && graph.is_some() => (Some(err), None),
+                            Some(err) => (None, Some(err)),
+                            None => (None, None),
+                        };
+                        let _ = kim_tx_orch.send(kim_worker::KimWorkerCommand::AssetsLoaded {
+                            generation: Some(generation),
+                            file_stem: Some(file_stem),
+                            dict_requested,
+                            en_dict,
+                            graph,
+                            dict_error,
+                            graph_error,
+                        });
+                    }
+                    AppCommand::SetKimOptimizeMode(mode) => {
+                        let _ =
+                            kim_tx_orch.send(kim_worker::KimWorkerCommand::SetOptimizeMode(mode));
+                    }
+                    AppCommand::SetKimRomanceTarget { group, target } => {
+                        let _ = kim_tx_orch.send(kim_worker::KimWorkerCommand::SetRomanceTarget {
+                            group,
+                            target,
+                        });
+                    }
+                    AppCommand::ToggleKimFlagOverride { flag } => {
+                        let _ = kim_tx_orch
+                            .send(kim_worker::KimWorkerCommand::ToggleFlagOverride { flag });
+                    }
+                    AppCommand::DismissKimOverlay => {
+                        let _ = kim_tx_orch.send(kim_worker::KimWorkerCommand::Dismiss);
+                    }
+                    AppCommand::AutoHideKimOverlay { generation } => {
+                        let _ =
+                            kim_tx_orch.send(kim_worker::KimWorkerCommand::AutoHide { generation });
+                    }
+                    AppCommand::PreviewKimOverlay { convo_id } => {
+                        let _ = kim_tx_orch.send(kim_worker::KimWorkerCommand::Preview { convo_id });
                     }
                     AppCommand::AppendNotification(entry) => {
                         if user_db
@@ -1852,30 +2109,37 @@ impl AppHandle {
                         {
                             let log = user_db.list_notifications().unwrap_or_default();
                             let unread = log.iter().filter(|n| !n.read).count();
-                            let mut next = (**alerts_tx.borrow()).clone();
-                            next.notification_log = log;
-                            next.unread_count = unread;
-                            let _ = alerts_tx.send(Arc::new(next));
+                            alerts_tx.send_modify(|arc| {
+                                let mut next = (**arc).clone();
+                                next.notification_log.clone_from(&log);
+                                next.unread_count = unread;
+                                *arc = Arc::new(next);
+                            });
                         }
                     }
                     AppCommand::MarkAllNotificationsRead => {
                         let _ = user_db.mark_all_notifications_read();
                         let log = user_db.list_notifications().unwrap_or_default();
-                        let mut next = (**alerts_tx.borrow()).clone();
-                        next.notification_log = log;
-                        next.unread_count = 0;
-                        let _ = alerts_tx.send(Arc::new(next));
+                        alerts_tx.send_modify(|arc| {
+                            let mut next = (**arc).clone();
+                            next.notification_log.clone_from(&log);
+                            next.unread_count = 0;
+                            *arc = Arc::new(next);
+                        });
                     }
                     AppCommand::EnsureIcons(keys) => {
                         let _ = icon_tx_orch.send(keys);
                     }
                     AppCommand::SetQuickSnoozeMinutes(mins) => {
-                        let mut next = (**alerts_tx.borrow()).clone();
-                        next.health.active_gate_state = mins.map_or_else(
+                        let gate_state = mins.map_or_else(
                             || "Active".to_owned(),
                             |m| format!("Quick Snooze ({m}m)"),
                         );
-                        let _ = alerts_tx.send(Arc::new(next));
+                        alerts_tx.send_modify(|arc| {
+                            let mut next = (**arc).clone();
+                            next.health.active_gate_state.clone_from(&gate_state);
+                            *arc = Arc::new(next);
+                        });
                     }
                     AppCommand::RefreshProfile => {
                         let acct = inv_tx
@@ -1951,16 +2215,14 @@ impl AppHandle {
                         keep_if_mastered,
                     } => {
                         let now = clock.now_ms() as i64;
-                        let mut next = (**inv_tx.borrow()).clone();
-                        if next.mastery_plan_pins.contains(&internal_path) {
-                            next.mastery_plan_pins.remove(&internal_path);
-                            next.mastery_plan_keep_mastered.remove(&internal_path);
+                        let already_pinned =
+                            inv_tx.borrow().mastery_plan_pins.contains(&internal_path);
+                        if already_pinned {
                             let _ = user_db.delete_pin("mastery_plan", &internal_path);
                             let _ =
                                 user_db.delete_pin("mastery_plan_keep_mastered", &internal_path);
                         } else {
                             let _ = user_db.upsert_pin("mastery_plan", &internal_path, None, now);
-                            next.mastery_plan_pins.insert(internal_path.clone());
                             if keep_if_mastered {
                                 let _ = user_db.upsert_pin(
                                     "mastery_plan_keep_mastered",
@@ -1968,33 +2230,52 @@ impl AppHandle {
                                     None,
                                     now,
                                 );
-                                next.mastery_plan_keep_mastered.insert(internal_path);
                             }
                         }
-                        let _ = inv_tx.send(Arc::new(next));
+                        inv_tx.send_modify(|arc| {
+                            let mut next = (**arc).clone();
+                            if already_pinned {
+                                next.mastery_plan_pins.remove(&internal_path);
+                                next.mastery_plan_keep_mastered.remove(&internal_path);
+                            } else {
+                                next.mastery_plan_pins.insert(internal_path.clone());
+                                if keep_if_mastered {
+                                    next.mastery_plan_keep_mastered.insert(internal_path);
+                                }
+                            }
+                            *arc = Arc::new(next);
+                        });
                     }
                     AppCommand::UnpinMasteryPlanItems(paths) => {
                         if !paths.is_empty() {
-                            let mut next = (**inv_tx.borrow()).clone();
-                            for p in paths {
-                                next.mastery_plan_pins.remove(&p);
-                                let _ = user_db.delete_pin("mastery_plan", &p);
+                            for p in &paths {
+                                let _ = user_db.delete_pin("mastery_plan", p);
                             }
-                            let _ = inv_tx.send(Arc::new(next));
+                            inv_tx.send_modify(|arc| {
+                                let mut next = (**arc).clone();
+                                for p in &paths {
+                                    next.mastery_plan_pins.remove(p);
+                                }
+                                *arc = Arc::new(next);
+                            });
                         }
                     }
                     AppCommand::RestoreMasteryPlanPins(paths) => {
                         if !paths.is_empty() {
                             let now = clock.now_ms() as i64;
-                            let mut next = (**inv_tx.borrow()).clone();
-                            for p in paths {
-                                let _ = user_db.upsert_pin("mastery_plan", &p, None, now);
+                            for p in &paths {
+                                let _ = user_db.upsert_pin("mastery_plan", p, None, now);
                                 let _ =
-                                    user_db.upsert_pin("mastery_plan_keep_mastered", &p, None, now);
-                                next.mastery_plan_pins.insert(p.clone());
-                                next.mastery_plan_keep_mastered.insert(p);
+                                    user_db.upsert_pin("mastery_plan_keep_mastered", p, None, now);
                             }
-                            let _ = inv_tx.send(Arc::new(next));
+                            inv_tx.send_modify(|arc| {
+                                let mut next = (**arc).clone();
+                                for p in paths {
+                                    next.mastery_plan_pins.insert(p.clone());
+                                    next.mastery_plan_keep_mastered.insert(p);
+                                }
+                                *arc = Arc::new(next);
+                            });
                         }
                     }
                     AppCommand::SaveMasteryUiPrefs(prefs) => {
@@ -2043,21 +2324,63 @@ impl AppHandle {
                         let market_tx_h = mkt_tx.clone();
                         let cache_db_h = Arc::clone(&cache_db);
                         tokio::spawn(async move {
-                            for (idx, slug_raw) in unique.into_iter().enumerate() {
-                                if let Ok(slug) = MarketSlug::new(&slug_raw) {
+                            const MARKET_HYDRATE_CONCURRENCY: usize = 3;
+                            const MARKET_FLUSH_BATCH_SIZE: usize = 6;
+                            let sem = Arc::new(tokio::sync::Semaphore::new(
+                                MARKET_HYDRATE_CONCURRENCY,
+                            ));
+                            let mut set = tokio::task::JoinSet::new();
+                            for slug_raw in unique {
+                                let c = Arc::clone(&client);
+                                let permit_sem = Arc::clone(&sem);
+                                set.spawn(async move {
+                                    let Ok(_permit) = permit_sem.acquire_owned().await else {
+                                        return None;
+                                    };
+                                    let Ok(slug) = MarketSlug::new(&slug_raw) else {
+                                        return None;
+                                    };
                                     let variant = MarketVariant::new(slug, None, None);
-                                    match client
+                                    match c
                                         .fetch_top_orders(
                                             &variant,
                                             RequestPriority::P2BackgroundTrickle,
                                         )
                                         .await
                                     {
-                                        Ok(snap) => {
-                                            let _ = cache_db_h.upsert_price_snapshot(&snap);
-                                            market_tx_h.send_modify(|arc| {
-                                                let mut next = (**arc).clone();
-                                                let mut map = (*next.price_snapshots).clone();
+                                        Ok(snap) => Some(snap),
+                                        Err(err) => {
+                                            tracing::debug!(slug = %slug_raw, %err, "mastery price hydration skipped");
+                                            None
+                                        }
+                                    }
+                                });
+                            }
+
+                            let mut done = 0usize;
+                            let mut pending_snaps: Vec<warmon_domain::PriceSnapshot> = Vec::new();
+                            let flush_interval = std::time::Duration::from_millis(250);
+                            let mut last_flush = tokio::time::Instant::now();
+
+                            let flush_batch = |db: &Arc<CacheDb>,
+                                               tx: &watch::Sender<Arc<MarketState>>,
+                                               snaps: Vec<warmon_domain::PriceSnapshot>,
+                                               done_count: usize| {
+                                let db_c = Arc::clone(db);
+                                let tx_c = tx.clone();
+                                async move {
+                                    if !snaps.is_empty() {
+                                        let db_snaps = snaps.clone();
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            db_c.upsert_price_snapshots_batch(&db_snaps)
+                                        })
+                                        .await;
+                                    }
+                                    tx_c.send_modify(|arc| {
+                                        let mut next = (**arc).clone();
+                                        if !snaps.is_empty() {
+                                            let mut map = (*next.price_snapshots).clone();
+                                            for snap in snaps {
                                                 map.insert(
                                                     (
                                                         snap.variant.market_slug.as_str().to_owned(),
@@ -2066,21 +2389,47 @@ impl AppHandle {
                                                     ),
                                                     snap,
                                                 );
-                                                next.price_snapshots = Arc::new(map);
-                                                next.hydrating_prices_done = idx + 1;
-                                                *arc = Arc::new(next);
-                                            });
+                                            }
+                                            next.price_snapshots = Arc::new(map);
                                         }
-                                        Err(err) => {
-                                            tracing::debug!(slug = %slug_raw, %err, "mastery price hydration skipped");
-                                            market_tx_h.send_modify(|arc| {
-                                                let mut next = (**arc).clone();
-                                                next.hydrating_prices_done = idx + 1;
-                                                *arc = Arc::new(next);
-                                            });
+                                        next.hydrating_prices_done = done_count;
+                                        *arc = Arc::new(next);
+                                    });
+                                }
+                            };
+
+                            loop {
+                                let next_joined = if pending_snaps.is_empty() {
+                                    set.join_next().await
+                                } else {
+                                    let rem = flush_interval.saturating_sub(last_flush.elapsed());
+                                    tokio::select! {
+                                        res = set.join_next() => res,
+                                        () = tokio::time::sleep(rem) => {
+                                            let batch = std::mem::take(&mut pending_snaps);
+                                            flush_batch(&cache_db_h, &market_tx_h, batch, done).await;
+                                            last_flush = tokio::time::Instant::now();
+                                            continue;
                                         }
                                     }
+                                };
+                                let Some(joined) = next_joined else {
+                                    break;
+                                };
+                                done += 1;
+                                if let Ok(Some(snap)) = joined {
+                                    pending_snaps.push(snap);
                                 }
+                                if pending_snaps.len() >= MARKET_FLUSH_BATCH_SIZE {
+                                    let batch = std::mem::take(&mut pending_snaps);
+                                    flush_batch(&cache_db_h, &market_tx_h, batch, done).await;
+                                    last_flush = tokio::time::Instant::now();
+                                }
+                            }
+
+                            if !pending_snaps.is_empty() || done > 0 {
+                                let batch = std::mem::take(&mut pending_snaps);
+                                flush_batch(&cache_db_h, &market_tx_h, batch, done).await;
                             }
                             market_tx_h.send_modify(|arc| {
                                 let mut next = (**arc).clone();
@@ -2090,6 +2439,30 @@ impl AppHandle {
                         });
                     }
                     AppCommand::Shutdown => {
+                        let (ftx, frx) = oneshot::channel();
+                        if config_tx_orch
+                            .send(config_worker::ConfigCommand::Flush(ftx))
+                            .is_ok()
+                        {
+                            match tokio::time::timeout(std::time::Duration::from_secs(2), frx).await
+                            {
+                                Ok(Ok(Ok(()))) => {}
+                                Ok(Ok(Err(err))) => {
+                                    tracing::warn!(
+                                        error = %err,
+                                        "configuration persistence failed before shutdown"
+                                    );
+                                }
+                                Ok(Err(_)) => {
+                                    tracing::warn!(
+                                        "configuration worker exited before shutdown flush"
+                                    );
+                                }
+                                Err(_) => {
+                                    tracing::warn!("configuration flush timed out during shutdown");
+                                }
+                            }
+                        }
                         let _ = user_db.checkpoint_truncate();
                         break;
                     }
@@ -2100,7 +2473,10 @@ impl AppHandle {
         Ok(Self {
             runtime,
             cmd_tx,
+            config_tx,
             icon_tx,
+            kim_tx,
+            cache_db,
             status_rx,
             slices,
             events_rx,
@@ -2110,11 +2486,187 @@ impl AppHandle {
 
     /// Primitive 1: Dispatch a typed intent into the background Tokio runtime.
     pub fn dispatch(&self, cmd: AppCommand) {
-        if let AppCommand::EnsureIcons(keys) = cmd {
-            let _ = self.icon_tx.send(keys);
-            return;
+        match cmd {
+            AppCommand::EnsureIcons(keys) => {
+                let _ = self.icon_tx.send(keys);
+            }
+            AppCommand::UpdateConfig(new_cfg) => {
+                let _ = self
+                    .config_tx
+                    .send(config_worker::ConfigCommand::ReplaceAppConfig(new_cfg));
+            }
+            AppCommand::SetMainWindowBounds {
+                bounds,
+                presentation,
+                display_uuid,
+            } => {
+                let _ = self
+                    .config_tx
+                    .send(config_worker::ConfigCommand::SetMainWindowBounds {
+                        bounds,
+                        presentation,
+                        display_uuid,
+                    });
+            }
+            AppCommand::UpdateOverlayConfig(new_ov) => {
+                let _ = self
+                    .config_tx
+                    .send(config_worker::ConfigCommand::UpdateOverlayConfig(new_ov));
+            }
+            AppCommand::UpdateWorkspaces(new_ws) => {
+                let _ = self
+                    .config_tx
+                    .send(config_worker::ConfigCommand::UpdateWorkspaces(new_ws));
+            }
+            AppCommand::SetInventorySource(source) => {
+                // Enqueue the config mutation directly to the ordered config worker so a shutdown
+                // flush never overtakes an inventory-source change queued behind slow network work.
+                let _ = self
+                    .config_tx
+                    .send(config_worker::ConfigCommand::PatchAppConfig(Box::new(
+                        move |cfg| cfg.inventory_source = source,
+                    )));
+                let _ = self.cmd_tx.send(AppCommand::SetInventorySource(source));
+            }
+            AppCommand::HandleKimEvent(ev) => {
+                let _ = self
+                    .kim_tx
+                    .send(kim_worker::KimWorkerCommand::Telemetry(ev));
+            }
+            AppCommand::KimAssetsLoaded {
+                generation,
+                file_stem,
+                en_dict,
+                graph,
+                error,
+            } => {
+                let dict_requested = en_dict.is_some();
+                let (dict_error, graph_error) = match error {
+                    Some(err) if en_dict.is_none() && graph.is_some() => (Some(err), None),
+                    Some(err) => (None, Some(err)),
+                    None => (None, None),
+                };
+                let _ = self
+                    .kim_tx
+                    .send(kim_worker::KimWorkerCommand::AssetsLoaded {
+                        generation: Some(generation),
+                        file_stem: Some(file_stem),
+                        dict_requested,
+                        en_dict,
+                        graph,
+                        dict_error,
+                        graph_error,
+                    });
+            }
+            AppCommand::SetKimOptimizeMode(mode) => {
+                let _ = self
+                    .config_tx
+                    .send(config_worker::ConfigCommand::SetKimOptimizeMode(mode));
+            }
+            AppCommand::SetKimRomanceTarget { group, target } => {
+                let _ = self
+                    .config_tx
+                    .send(config_worker::ConfigCommand::SetKimRomanceTarget { group, target });
+            }
+            AppCommand::ToggleKimFlagOverride { flag } => {
+                let _ = self
+                    .kim_tx
+                    .send(kim_worker::KimWorkerCommand::ToggleFlagOverride { flag });
+            }
+            AppCommand::DismissKimOverlay => {
+                let _ = self.kim_tx.send(kim_worker::KimWorkerCommand::Dismiss);
+            }
+            AppCommand::AutoHideKimOverlay { generation } => {
+                let _ = self
+                    .kim_tx
+                    .send(kim_worker::KimWorkerCommand::AutoHide { generation });
+            }
+            AppCommand::PreviewKimOverlay { convo_id } => {
+                let _ = self
+                    .kim_tx
+                    .send(kim_worker::KimWorkerCommand::Preview { convo_id });
+            }
+            other => {
+                let _ = self.cmd_tx.send(other);
+            }
         }
-        let _ = self.cmd_tx.send(cmd);
+    }
+
+    /// Apply a field-level `AppConfig` patch sequentially through the single configuration writer
+    /// so UI toggles never revert concurrent KIM or main-window-bounds updates.
+    pub fn patch_config(&self, patch: impl FnOnce(&mut AppConfig) + Send + 'static) {
+        let _ = self
+            .config_tx
+            .send(config_worker::ConfigCommand::PatchAppConfig(Box::new(
+                patch,
+            )));
+    }
+
+    /// Apply a field-level `OverlayConfig` patch sequentially through the single configuration
+    /// writer so concurrent overlay edits never overwrite one another with stale snapshots.
+    pub fn patch_overlay_config(&self, patch: impl FnOnce(&mut OverlayConfig) + Send + 'static) {
+        let _ = self
+            .config_tx
+            .send(config_worker::ConfigCommand::PatchOverlayConfig(Box::new(
+                patch,
+            )));
+    }
+
+    /// Apply a field-level `WorkspacesConfig` patch sequentially through the single configuration
+    /// writer so sidebar/workspace changes never clobber concurrent updates.
+    pub fn patch_workspaces(&self, patch: impl FnOnce(&mut WorkspacesConfig) + Send + 'static) {
+        let _ = self
+            .config_tx
+            .send(config_worker::ConfigCommand::PatchWorkspaces(Box::new(
+                patch,
+            )));
+    }
+
+    /// Asynchronously wait (bounded by `timeout`) for all pending configuration mutations to
+    /// persist to disk without blocking the GPUI UI thread, surfacing any write or timeout error.
+    pub fn flush_config_async(
+        &self,
+        timeout: std::time::Duration,
+    ) -> async_channel::Receiver<Result<(), String>> {
+        let (out_tx, out_rx) = async_channel::bounded(1);
+        let (tx, rx) = oneshot::channel();
+        if self
+            .config_tx
+            .send(config_worker::ConfigCommand::Flush(tx))
+            .is_err()
+        {
+            let _ = out_tx.try_send(Err("configuration worker unavailable".to_owned()));
+            return out_rx;
+        }
+        self.runtime.spawn(async move {
+            let outcome = match tokio::time::timeout(timeout, rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => Err("configuration worker exited before flush".to_owned()),
+                Err(_) => Err("configuration flush timed out".to_owned()),
+            };
+            let _ = out_tx.try_send(outcome);
+        });
+        out_rx
+    }
+
+    /// Synchronously wait (up to 2 s) for all pending configuration mutations to persist to disk,
+    /// returning the actual persistence error if any write since the previous flush failed.
+    pub fn flush_config_sync(&self) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .config_tx
+            .send(config_worker::ConfigCommand::Flush(tx))
+            .is_err()
+        {
+            return Err("configuration worker unavailable".to_owned());
+        }
+        self.runtime.block_on(async move {
+            match tokio::time::timeout(std::time::Duration::from_secs(2), rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => Err("configuration worker exited before flush".to_owned()),
+                Err(_) => Err("configuration flush timed out".to_owned()),
+            }
+        })
     }
 
     /// Primitive 2a: Subscribe to all 8 domain slice snapshots.
@@ -2149,8 +2701,8 @@ impl AppHandle {
         self.events_rx.clone()
     }
 
-    /// Execute an off-thread offline `FTS5` Wiki search and deliver the result over a runtime-agnostic
-    /// `async_channel::Receiver` so `warmon-ui` stays 100% Tokio-free (`ADR-0001`).
+    /// Execute an off-thread offline `FTS5` Wiki search directly on the blocking pool (never
+    /// head-of-line blocked behind network refreshes) and deliver via a runtime-agnostic channel.
     pub fn search_wiki_async(
         &self,
         mode: WikiSearchMode,
@@ -2159,16 +2711,13 @@ impl AppHandle {
         hide_vaulted: bool,
     ) -> async_channel::Receiver<WikiSearchResult> {
         let (out_tx, out_rx) = async_channel::bounded(1);
-        let (reply_tx, reply_rx) = oneshot::channel();
-        let _ = self.cmd_tx.send(AppCommand::SearchWiki {
-            mode,
-            query,
-            source_kind,
-            hide_vaulted,
-            reply: reply_tx,
-        });
+        let cache = Arc::clone(&self.cache_db);
         self.runtime.spawn(async move {
-            let res = reply_rx.await.unwrap_or_default();
+            let res = tokio::task::spawn_blocking(move || {
+                execute_wiki_search(&cache, mode, &query, source_kind.as_deref(), hide_vaulted)
+            })
+            .await
+            .unwrap_or_default();
             let _ = out_tx.send(res).await;
         });
         out_rx
@@ -2199,267 +2748,6 @@ fn default_memory_reader() -> Arc<dyn GameMemoryReader> {
     #[cfg(target_os = "linux")]
     {
         Arc::new(warmon_platform::linux::LinuxMemoryReader)
-    }
-}
-
-fn discover_alecaframe_dat(override_path: Option<&str>) -> Option<PathBuf> {
-    if let Some(p) = override_path {
-        let pb = PathBuf::from(p);
-        if pb.exists() {
-            return Some(pb);
-        }
-    }
-    let mut candidates = Vec::new();
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let base = PathBuf::from(local);
-        candidates.push(base.join("AlecaFrame").join("lastData.dat"));
-        candidates.push(
-            base.join("Overwolf")
-                .join("AlecaFrame")
-                .join("lastData.dat"),
-        );
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        let h = PathBuf::from(home);
-        candidates.push(h.join(".local/share/AlecaFrame/lastData.dat"));
-    }
-    candidates.into_iter().find(|p| p.exists())
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn perform_inventory_sync(
-    cfg: &AppConfig,
-    paths: &DataPaths,
-    user_db: &Arc<UserDb>,
-    process_tracker: &Arc<dyn GameProcessTracker>,
-    memory_reader: &Arc<dyn GameMemoryReader>,
-    wf_api_client: Option<&WarframeApiClient>,
-    cached_auth: &mut Option<GameAuthToken>,
-    latest_baseline: &mut Option<warmon_domain::NormalizedInventory>,
-    latest_raw_inv: &mut Option<(serde_json::Value, u64)>,
-    inv_tx: &watch::Sender<Arc<InventoryState>>,
-    world_tx: &watch::Sender<Arc<WorldState>>,
-    tel_tx: &watch::Sender<Arc<TelemetryState>>,
-    now_ms: i64,
-) -> String {
-    let set_status = |msg: &str| {
-        let mut tel = (**tel_tx.borrow()).clone();
-        msg.clone_into(&mut tel.telemetry_health.memory_read_status);
-        let _ = tel_tx.send(Arc::new(tel));
-    };
-
-    let (raw_bytes, is_alecaframe, source_label): (Vec<u8>, bool, &str) = match cfg.inventory_source
-    {
-        InventorySource::None => {
-            set_status("OptedOut (select a source to enable inventory sync)");
-            return "Inventory source is None (choose Live Memory, AlecaFrame, or File)".to_owned();
-        }
-        InventorySource::AlecaFrame => {
-            let Some(dat_path) = discover_alecaframe_dat(cfg.alecaframe_file_path.as_deref())
-            else {
-                set_status("AlecaFrame lastData.dat not found");
-                return "AlecaFrame lastData.dat not found in %LOCALAPPDATA%\\AlecaFrame"
-                    .to_owned();
-            };
-            match std::fs::read(&dat_path) {
-                Ok(b) => (b, true, "alecaframe_file"),
-                Err(e) => {
-                    let msg = format!("Failed to read AlecaFrame file: {e}");
-                    set_status(&msg);
-                    return msg;
-                }
-            }
-        }
-        InventorySource::InventoryFile => {
-            let path = cfg
-                .inventory_file_path
-                .as_deref()
-                .map_or_else(|| paths.root().join("inventory.json"), PathBuf::from);
-            match std::fs::read(&path) {
-                Ok(b) => (b, false, "inventory_file"),
-                Err(e) => {
-                    let msg = format!("Inventory file not found ({}): {e}", path.display());
-                    set_status(&msg);
-                    return msg;
-                }
-            }
-        }
-        InventorySource::LiveMemory => {
-            set_status("Scanning Warframe.x64.exe...");
-            let tracker = Arc::clone(process_tracker);
-            let pid_opt = tokio::task::spawn_blocking(move || tracker.find_warframe_pid())
-                .await
-                .ok()
-                .flatten();
-            let Some(pid) = pid_opt else {
-                *cached_auth = None;
-                set_status("Waiting for Warframe.x64.exe");
-                return "Warframe is not running — launch Warframe and log in to sync".to_owned();
-            };
-            {
-                let mut tel = (**tel_tx.borrow()).clone();
-                tel.telemetry_health.game_running = true;
-                tel.telemetry_health.game_pid = Some(pid);
-                "GameRunning".clone_into(&mut tel.telemetry_health.real_time_status);
-                let _ = tel_tx.send(Arc::new(tel));
-            }
-
-            if cached_auth.as_ref().is_some_and(|a| a.pid != pid) {
-                *cached_auth = None;
-            }
-
-            // 1. Obtain RAM-only PID-scoped (accountId, nonce) via strictly read-only memory scan.
-            let auth_res = if let Some(ref tok) = *cached_auth {
-                Ok(tok.clone())
-            } else {
-                let reader = Arc::clone(memory_reader);
-                match tokio::task::spawn_blocking(move || reader.read_authz(pid)).await {
-                    Ok(Ok(tok)) => {
-                        *cached_auth = Some(tok.clone());
-                        Ok(tok)
-                    }
-                    Ok(Err(e)) => Err(e),
-                    Err(e) => Err(MemoryReadError::Other(e.to_string())),
-                }
-            };
-
-            match auth_res {
-                Ok(tok) => {
-                    let Some(api) = wf_api_client else {
-                        set_status("WarframeApiClient unavailable");
-                        return "WarframeApiClient unavailable".to_owned();
-                    };
-                    match api.fetch_inventory(&tok.account_id, &tok.nonce).await {
-                        Ok(bytes) => (bytes, false, "live_memory"),
-                        Err(warmon_network::NetworkError::Upstream {
-                            status: 401 | 403, ..
-                        }) => {
-                            // Nonce rotated — clear RAM cache and rescan once.
-                            *cached_auth = None;
-                            let reader = Arc::clone(memory_reader);
-                            let retry_tok =
-                                tokio::task::spawn_blocking(move || reader.read_authz(pid))
-                                    .await
-                                    .ok()
-                                    .and_then(Result::ok);
-                            if let Some(fresh) = retry_tok {
-                                *cached_auth = Some(fresh.clone());
-                                match api.fetch_inventory(&fresh.account_id, &fresh.nonce).await {
-                                    Ok(bytes) => (bytes, false, "live_memory"),
-                                    Err(e) => {
-                                        let msg = format!("DE inventory.php error: {e}");
-                                        set_status(&msg);
-                                        return msg;
-                                    }
-                                }
-                            } else {
-                                set_status("Session nonce expired — waiting for in-game activity");
-                                return "Session nonce expired — open Inventory or Arsenal in Warframe and retry"
-                                    .to_owned();
-                            }
-                        }
-                        Err(e) => {
-                            let msg = format!("DE inventory.php fetch failed: {e}");
-                            set_status(&msg);
-                            return msg;
-                        }
-                    }
-                }
-                Err(auth_err) => {
-                    // Fallback: read-only resident heap JSON snapshot scan.
-                    let reader = Arc::clone(memory_reader);
-                    let heap_res =
-                        tokio::task::spawn_blocking(move || reader.read_resident_inventory(pid))
-                            .await
-                            .ok()
-                            .and_then(Result::ok);
-                    if let Some(bytes) = heap_res {
-                        (bytes, false, "resident_heap")
-                    } else {
-                        let msg = match auth_err {
-                            MemoryReadError::AccessDeniedElevated => {
-                                "Access denied: Warframe may be running as Administrator".to_owned()
-                            }
-                            MemoryReadError::TokenNotFound | MemoryReadError::NotLoggedIn => {
-                                "Warframe detected, waiting for login / in-game network sync"
-                                    .to_owned()
-                            }
-                            other => format!("Memory scan: {other}"),
-                        };
-                        set_status(&msg);
-                        return msg;
-                    }
-                }
-            }
-        }
-    };
-
-    match decode_inventory_payload(&raw_bytes, is_alecaframe) {
-        Err(e) => {
-            let msg = format!("Inventory decode failed: {e}");
-            set_status(&msg);
-            msg
-        }
-        Ok((raw_utf8, normalized)) => {
-            let existing_binding = user_db.get_account_binding().ok().flatten();
-            let mismatch = existing_binding.as_ref().is_some_and(|b| {
-                normalized
-                    .account_id
-                    .as_deref()
-                    .is_some_and(|incoming| incoming != b.account_id)
-            });
-            if mismatch {
-                let msg = "AccountId mismatch (use --data-dir for alt accounts)".to_owned();
-                set_status(&msg);
-                return msg;
-            }
-            if let Some(ref acct) = normalized.account_id {
-                let _ = user_db.upsert_account_binding(&AccountBinding {
-                    account_id: acct.clone(),
-                    display_name: normalized.display_name.clone(),
-                    bound_at_ms: now_ms,
-                    updated_at_ms: now_ms,
-                });
-            }
-            let _ = user_db.save_raw_inventory_snapshot(
-                &raw_utf8,
-                normalized.last_inventory_sync_oid.as_deref(),
-                normalized.sync_at_ms,
-                source_label,
-                now_ms,
-            );
-            let holdings_count = normalized.holdings.len();
-            let plat = normalized.currencies.platinum;
-            let _ = user_db.replace_normalized_inventory(&normalized);
-            let prev_inv = (**inv_tx.borrow()).clone();
-            let next_inv = Arc::new(InventoryState {
-                account_binding: user_db.get_account_binding().ok().flatten(),
-                last_sync_ms: Some(now_ms),
-                holdings: normalized.holdings.clone(),
-                rivens: normalized.rivens.clone(),
-                pending_recipes: normalized.pending_recipes.clone(),
-                syndicates: normalized.syndicates.clone(),
-                mastery_xp: normalized.mastery_xp.clone(),
-                currencies: normalized.currencies.clone(),
-                mastery_extras: normalized.mastery_extras.clone(),
-                ..prev_inv
-            });
-            let sync_at = normalized.sync_at_ms;
-            *latest_baseline = Some(normalized);
-            let _ = inv_tx.send(next_inv);
-            if let Ok(parsed_raw) = serde_json::from_slice::<serde_json::Value>(&raw_utf8) {
-                let freshness = if sync_at > 0 {
-                    sync_at as u64
-                } else {
-                    now_ms.max(0) as u64
-                };
-                *latest_raw_inv = Some((parsed_raw, freshness));
-                refresh_world_auto_dailies(world_tx, latest_raw_inv.as_ref(), now_ms.max(0) as u64);
-            }
-            let ok_msg = format!("Synced ({holdings_count} holdings · {plat}p)");
-            set_status(&ok_msg);
-            ok_msg
-        }
     }
 }
 
@@ -2499,38 +2787,6 @@ fn collect_live_dynamic_ids(snap: &WorldStateSnapshot) -> BTreeSet<String> {
     ids
 }
 
-fn refresh_world_auto_dailies(
-    world_tx: &watch::Sender<Arc<WorldState>>,
-    latest_raw_inv: Option<&(serde_json::Value, u64)>,
-    now_ms: u64,
-) {
-    let mut next = (**world_tx.borrow()).clone();
-    next.auto_dailies = evaluate_auto_dailies(
-        latest_raw_inv.map(|(v, _)| v),
-        latest_raw_inv.map(|(_, ts)| *ts),
-        &next.snapshot,
-        now_ms,
-    );
-    let _ = world_tx.send(Arc::new(next));
-}
-
-/// Pure freshness check for post-EoM inventory snapshots (`04-inventory-and-telemetry.md §1`).
-fn is_fresher_inventory(
-    prev: Option<&NormalizedInventory>,
-    next: &NormalizedInventory,
-    mission_ended_at_ms: i64,
-) -> bool {
-    match prev {
-        Some(base) => {
-            let oid_changed = next.last_inventory_sync_oid.is_some()
-                && next.last_inventory_sync_oid != base.last_inventory_sync_oid;
-            let time_advanced = next.sync_at_ms > base.sync_at_ms;
-            oid_changed || time_advanced
-        }
-        None => next.sync_at_ms == 0 || next.sync_at_ms >= mission_ended_at_ms - 30_000,
-    }
-}
-
 /// Pure cadence check for periodic `RefreshWorldState` scheduling.
 ///
 /// Refreshes every 60 s when World/Dailies views are active or the last fetch was degraded/failed,
@@ -2545,6 +2801,10 @@ fn world_refresh_due(
 ) -> bool {
     let expired_boundary = (snap.daily_reset_ms > 0 && now_ms >= snap.daily_reset_ms)
         || (snap.weekly_reset_ms > 0 && now_ms >= snap.weekly_reset_ms)
+        || snap
+            .cycles
+            .iter()
+            .any(|c| c.expiry_ms > 0 && now_ms >= c.expiry_ms)
         || snap
             .sortie
             .as_ref()
@@ -2562,79 +2822,6 @@ fn world_refresh_due(
         WORLD_REFRESH_IDLE_MS
     };
     elapsed_ms >= interval_ms
-}
-
-#[allow(clippy::too_many_arguments)]
-fn apply_post_eom_inventory(
-    raw_utf8: &[u8],
-    next_inv: NormalizedInventory,
-    mission_ended_at_ms: i64,
-    mission_type: Option<String>,
-    location: Option<String>,
-    is_approximate: bool,
-    user_db: &UserDb,
-    latest_baseline: &mut Option<NormalizedInventory>,
-    latest_raw_inv: &mut Option<(serde_json::Value, u64)>,
-    inv_tx: &watch::Sender<Arc<InventoryState>>,
-    world_tx: &watch::Sender<Arc<WorldState>>,
-    runs_tx: &watch::Sender<Arc<RunsState>>,
-    now_ms: i64,
-) -> Option<MissionRun> {
-    let run = latest_baseline.as_ref().and_then(|base| {
-        diff_inventory_snapshots(
-            format!("mission-{mission_ended_at_ms}"),
-            base,
-            &next_inv,
-            mission_ended_at_ms,
-            mission_type,
-            location,
-            is_approximate,
-        )
-    });
-
-    let _ = user_db.save_raw_inventory_snapshot(
-        raw_utf8,
-        next_inv.last_inventory_sync_oid.as_deref(),
-        next_inv.sync_at_ms,
-        "resident_heap",
-        now_ms,
-    );
-    let _ = user_db.replace_normalized_inventory(&next_inv);
-
-    let prev_inv = (**inv_tx.borrow()).clone();
-    let inv_state = Arc::new(InventoryState {
-        account_binding: user_db.get_account_binding().ok().flatten(),
-        last_sync_ms: Some(now_ms),
-        holdings: next_inv.holdings.clone(),
-        rivens: next_inv.rivens.clone(),
-        pending_recipes: next_inv.pending_recipes.clone(),
-        syndicates: next_inv.syndicates.clone(),
-        mastery_xp: next_inv.mastery_xp.clone(),
-        currencies: next_inv.currencies.clone(),
-        mastery_extras: next_inv.mastery_extras.clone(),
-        ..prev_inv
-    });
-    let _ = inv_tx.send(inv_state);
-
-    let sync_at = next_inv.sync_at_ms;
-    *latest_baseline = Some(next_inv);
-    if let Ok(parsed_raw) = serde_json::from_slice::<serde_json::Value>(raw_utf8) {
-        let freshness = if sync_at > 0 {
-            sync_at as u64
-        } else {
-            now_ms.max(0) as u64
-        };
-        *latest_raw_inv = Some((parsed_raw, freshness));
-        refresh_world_auto_dailies(world_tx, latest_raw_inv.as_ref(), now_ms.max(0) as u64);
-    }
-
-    if let Some(ref mission_run) = run {
-        let _ = user_db.insert_mission_run(mission_run);
-        let mut runs_snap = (**runs_tx.borrow()).clone();
-        runs_snap.mission_runs.insert(0, mission_run.clone());
-        let _ = runs_tx.send(Arc::new(runs_snap));
-    }
-    run
 }
 
 fn enrich_world_state_names(snap: &mut WorldStateSnapshot, catalog: &CatalogState) {
@@ -2796,234 +2983,6 @@ fn execute_wiki_search(
     }
 }
 
-/// Preload all indexed icon cache entries whose files currently exist in `icon_dir` using a
-/// single `read_dir` scan + single SQLite query so cached item icons render on frame 1.
-fn preload_cached_icon_paths(cache_db: &CacheDb, icon_dir: &Path) -> HashMap<String, PathBuf> {
-    let Ok(rows) = cache_db.load_all_cached_icons() else {
-        return HashMap::new();
-    };
-    if rows.is_empty() {
-        return HashMap::new();
-    }
-    let existing_files: HashSet<OsString> = std::fs::read_dir(icon_dir)
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|ft| ft.is_file()))
-        .map(|e| e.file_name())
-        .collect();
-    if existing_files.is_empty() {
-        return HashMap::new();
-    }
-
-    let mut out = HashMap::with_capacity(rows.len());
-    for (source_key, sha, ext) in rows {
-        let file_name = format!("{sha}.{ext}");
-        if existing_files.contains(std::ffi::OsStr::new(&file_name)) {
-            out.insert(source_key, icon_dir.join(file_name));
-        }
-    }
-    out
-}
-
-/// Atomically merge a batch of resolved icon paths into `CatalogState` via `watch::Sender::send_modify`
-/// so concurrent catalog / UI-icon / item-icon updates never overwrite each other.
-fn publish_icon_paths(
-    cat_tx: &watch::Sender<Arc<CatalogState>>,
-    resolved: &mut Vec<(String, PathBuf)>,
-) {
-    if resolved.is_empty() {
-        return;
-    }
-    let batch = std::mem::take(resolved);
-    cat_tx.send_modify(|arc| {
-        let mut next_cat = (**arc).clone();
-        for (k, p) in batch {
-            next_cat.icon_paths.insert(k, p);
-        }
-        *arc = Arc::new(next_cat);
-    });
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn process_ensure_icons_batch(
-    keys: Vec<String>,
-    icon_fetcher: Option<&IconFetcher>,
-    cache_db: &Arc<CacheDb>,
-    cat_tx: &watch::Sender<Arc<CatalogState>>,
-    icons_in_flight: &Arc<tokio::sync::Mutex<HashSet<String>>>,
-    icon_dir: &Path,
-    now_ms: i64,
-    rt_handle: &tokio::runtime::Handle,
-) {
-    let Some(fetcher) = icon_fetcher else {
-        return;
-    };
-
-    let cat_snap = Arc::clone(&*cat_tx.borrow());
-    let mut seen_in_batch = HashSet::with_capacity(keys.len());
-    let candidate_keys: Vec<String> = {
-        let in_flight = icons_in_flight.lock().await;
-        keys.into_iter()
-            .filter(|k| {
-                seen_in_batch.insert(k.clone())
-                    && !cat_snap.icon_paths.contains_key(k)
-                    && !in_flight.contains(k)
-            })
-            .collect()
-    };
-    if candidate_keys.is_empty() {
-        return;
-    }
-
-    // Batch-check SQLite in a single transaction on the blocking pool.
-    let db_lookup = Arc::clone(cache_db);
-    let lookup_keys = candidate_keys.clone();
-    let db_hits = tokio::task::spawn_blocking(move || {
-        db_lookup
-            .lookup_icons_batch(&lookup_keys, now_ms)
-            .unwrap_or_default()
-    })
-    .await
-    .unwrap_or_default();
-
-    let mut found_cached: Vec<(String, PathBuf)> = Vec::new();
-    let mut hit_keys: HashSet<String> = HashSet::with_capacity(db_hits.len());
-    for (key, sha, ext) in db_hits {
-        let candidate = icon_dir.join(format!("{sha}.{ext}"));
-        if candidate.exists() {
-            hit_keys.insert(key.clone());
-            found_cached.push((key, candidate));
-        }
-    }
-
-    if !found_cached.is_empty() {
-        publish_icon_paths(cat_tx, &mut found_cached);
-    }
-
-    let mut to_fetch: Vec<(String, Option<String>, Option<String>)> = Vec::new();
-    {
-        let mut in_flight = icons_in_flight.lock().await;
-        for key in candidate_keys {
-            if hit_keys.contains(&key) || in_flight.contains(&key) {
-                continue;
-            }
-            let (tex, thumb) = cat_snap.lookup_icon_sources(&key);
-            if tex.is_some() || thumb.is_some() {
-                in_flight.insert(key.clone());
-                to_fetch.push((key, tex, thumb));
-            }
-        }
-    }
-
-    if to_fetch.is_empty() {
-        return;
-    }
-
-    let fetcher = fetcher.clone();
-    let db = Arc::clone(cache_db);
-    let cat_tx_icons = cat_tx.clone();
-    let in_flight_ref = Arc::clone(icons_in_flight);
-    let icon_dir_batch = icon_dir.to_path_buf();
-
-    rt_handle.spawn(async move {
-        let mut set = tokio::task::JoinSet::new();
-        for (key, tex, thumb) in to_fetch {
-            let f = fetcher.clone();
-            let dir = icon_dir_batch.clone();
-            set.spawn(async move {
-                let res = f
-                    .fetch_icon_with_wfm(&dir, tex.as_deref(), None, None, thumb.as_deref())
-                    .await
-                    .ok()
-                    .flatten();
-                (key, res)
-            });
-        }
-
-        let mut pending_publish: Vec<(String, PathBuf)> = Vec::new();
-        let mut pending_in_flight_clear: Vec<String> = Vec::new();
-        let flush_interval = std::time::Duration::from_millis(ICON_FLUSH_INTERVAL_MS);
-        let mut last_flush = tokio::time::Instant::now();
-
-        loop {
-            let next_joined = if pending_publish.is_empty() {
-                set.join_next().await
-            } else {
-                let remaining = flush_interval.saturating_sub(last_flush.elapsed());
-                tokio::select! {
-                    res = set.join_next() => res,
-                    () = tokio::time::sleep(remaining) => {
-                        publish_icon_paths(&cat_tx_icons, &mut pending_publish);
-                        let mut guard = in_flight_ref.lock().await;
-                        for k in pending_in_flight_clear.drain(..) {
-                            guard.remove(&k);
-                        }
-                        last_flush = tokio::time::Instant::now();
-                        continue;
-                    }
-                }
-            };
-
-            let Some(joined) = next_joined else {
-                break;
-            };
-            let Ok((key, fetched)) = joined else {
-                continue;
-            };
-
-            if let Some(icon) = fetched {
-                let db_rec = Arc::clone(&db);
-                let dir_rec = icon_dir_batch.clone();
-                let key_rec = key.clone();
-                let sha_rec = icon.sha256.clone();
-                let ext_rec = icon.ext;
-                let byte_size = icon.byte_size;
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(evicted) = db_rec.record_icon_and_evict(
-                        &key_rec,
-                        &sha_rec,
-                        ext_rec,
-                        byte_size,
-                        now_ms,
-                        ICON_CACHE_MAX_BYTES,
-                    ) {
-                        for (sha, ext) in evicted {
-                            let _ = std::fs::remove_file(dir_rec.join(format!("{sha}.{ext}")));
-                        }
-                    }
-                })
-                .await;
-
-                pending_publish.push((key.clone(), icon.path));
-                pending_in_flight_clear.push(key);
-
-                if pending_publish.len() >= ICON_FLUSH_BATCH_SIZE {
-                    publish_icon_paths(&cat_tx_icons, &mut pending_publish);
-                    let mut guard = in_flight_ref.lock().await;
-                    for k in pending_in_flight_clear.drain(..) {
-                        guard.remove(&k);
-                    }
-                    last_flush = tokio::time::Instant::now();
-                }
-            } else {
-                in_flight_ref.lock().await.remove(&key);
-            }
-        }
-
-        if !pending_publish.is_empty() {
-            publish_icon_paths(&cat_tx_icons, &mut pending_publish);
-        }
-        if !pending_in_flight_clear.is_empty() {
-            let mut guard = in_flight_ref.lock().await;
-            for k in pending_in_flight_clear.drain(..) {
-                guard.remove(&k);
-            }
-        }
-    });
-}
-
 fn check_ocr_assets_present() -> bool {
     if std::env::var_os("ORT_DYLIB_PATH").is_some() {
         return true;
@@ -3088,59 +3047,152 @@ pub struct ReplaySummary {
     pub events: Vec<warmon_domain::GameEvent>,
 }
 
-/// Headlessly replay a `.log` or `.log.gz` file through `TelemetryReducer` before GPUI init.
-pub fn replay_file(path: &Path) -> Result<ReplaySummary, AppError> {
-    use std::io::Read as _;
-    use warmon_domain::{TelemetryInput, TelemetryReducer};
+/// Parse the leading `<seconds>.<millis>` timestamp from a Warframe `EE.log` line.
+fn parse_ee_log_timestamp_ms(line: &str) -> Option<u64> {
+    let token = line.split_whitespace().next()?;
+    let (secs_s, frac_s) = token.split_once('.')?;
+    if secs_s.is_empty() || !secs_s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let secs: u64 = secs_s.parse().ok()?;
+    let mut frac_ms: u64 = 0;
+    for (i, b) in frac_s.bytes().take(3).enumerate() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        let mult = match i {
+            0 => 100,
+            1 => 10,
+            _ => 1,
+        };
+        frac_ms += u64::from(b - b'0') * mult;
+    }
+    secs.checked_mul(1_000)?.checked_add(frac_ms)
+}
 
-    let bytes = std::fs::read(path)?;
-    let raw = if path.extension().and_then(|e| e.to_str()) == Some("gz")
-        || (bytes.len() >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B)
-    {
-        let mut decoder = flate2::read::GzDecoder::new(bytes.as_slice());
-        let mut out = String::new();
-        decoder.read_to_string(&mut out)?;
-        out
-    } else {
-        String::from_utf8_lossy(&bytes).into_owned()
-    };
+/// Redact player/partner identifiers on structured `GameEvent` values before CLI serialization.
+fn redact_replay_event(mut ev: warmon_domain::GameEvent) -> warmon_domain::GameEvent {
+    match &mut ev.event {
+        GameEventKind::WhisperReceived { sender } => {
+            "<PLAYER>".clone_into(sender);
+        }
+        GameEventKind::TradePartnerDetected { partner } => {
+            "<PLAYER>".clone_into(partner);
+        }
+        GameEventKind::TradeCompleted(trade) if trade.partner.is_some() => {
+            trade.partner = Some("<PLAYER>".to_owned());
+        }
+        _ => {}
+    }
+    ev
+}
 
+fn replay_from_reader<R: std::io::Read>(
+    reader: R,
+    max_bytes: u64,
+    display_path: &Path,
+) -> Result<ReplaySummary, AppError> {
+    use std::io::{BufRead as _, BufReader};
+
+    let mut limited = BufReader::new(reader.take(max_bytes.saturating_add(1)));
     let mut reducer = TelemetryReducer::new();
     let mut events = Vec::new();
     let mut lines_read = 0usize;
+    let mut bytes_read = 0u64;
     let mut virtual_ms: u64 = 1_000;
+    let mut pending_deadline: Option<u64> = None;
+    let mut buf = Vec::with_capacity(4096);
 
-    for line in raw.split('\n') {
+    loop {
+        buf.clear();
+        let n = limited.read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        bytes_read = bytes_read.saturating_add(n as u64);
+        if bytes_read > max_bytes {
+            return Err(AppError::Runtime(format!(
+                "replay input exceeded {max_bytes}-byte limit (possible gzip bomb)"
+            )));
+        }
         lines_read += 1;
-        let clean = line.strip_suffix('\r').unwrap_or(line);
+        let line = String::from_utf8_lossy(&buf);
+        let clean = line.trim_end_matches(['\r', '\n']);
+
+        if let Some(ts_ms) = parse_ee_log_timestamp_ms(clean) {
+            virtual_ms = virtual_ms.max(ts_ms.max(1_000));
+        } else {
+            virtual_ms = virtual_ms.saturating_add(100);
+        }
+
+        // Only advance timers whose deadline occurred on or before the current line's timestamp.
+        while let Some(deadline) = pending_deadline
+            && deadline <= virtual_ms
+        {
+            let tick_out = reducer.step(TelemetryInput::Tick { now_ms: deadline });
+            events.extend(tick_out.events.into_iter().map(redact_replay_event));
+            pending_deadline = tick_out.next_deadline_ms.filter(|&d| d > deadline);
+        }
+
         let out = reducer.step(TelemetryInput::FileLine {
             now_ms: virtual_ms,
             line: clean.to_owned(),
         });
-        events.extend(out.events);
-        if let Some(deadline) = out.next_deadline_ms {
-            virtual_ms = virtual_ms.max(deadline);
-            events.extend(
-                reducer
-                    .step(TelemetryInput::Tick { now_ms: virtual_ms })
-                    .events,
-            );
-        }
-        virtual_ms += 100;
+        events.extend(out.events.into_iter().map(redact_replay_event));
+        pending_deadline = out.next_deadline_ms;
+    }
+
+    // Flush any remaining deadline at EOF.
+    let mut flush_guard = 0usize;
+    while let Some(deadline) = pending_deadline
+        && flush_guard < 16
+    {
+        flush_guard += 1;
+        let tick_ms = virtual_ms.max(deadline);
+        let tick_out = reducer.step(TelemetryInput::Tick { now_ms: tick_ms });
+        events.extend(tick_out.events.into_iter().map(redact_replay_event));
+        pending_deadline = tick_out.next_deadline_ms.filter(|&d| d > tick_ms);
     }
 
     let scrubber = PrivacyScrubber::default();
     Ok(ReplaySummary {
-        path: scrubber.scrub(&path.to_string_lossy()),
+        path: scrubber.scrub(&display_path.to_string_lossy()),
         lines_read,
         events_emitted: events.len(),
         events,
     })
 }
 
+/// Headlessly replay a `.log` or `.log.gz` file through `TelemetryReducer` before GPUI init.
+/// Streams bounded decompressed bytes (256 MiB cap), advances deadlines by recorded timestamps,
+/// and redacts player/partner PII before returning.
+pub fn replay_file(path: &Path) -> Result<ReplaySummary, AppError> {
+    use std::fs::File;
+    use std::io::Read as _;
+
+    let mut magic = [0u8; 2];
+    let mut peek = File::open(path)?;
+    let is_gz = path.extension().and_then(|e| e.to_str()) == Some("gz")
+        || (peek.read(&mut magic).unwrap_or(0) == 2 && magic == [0x1F, 0x8B]);
+    let file = File::open(path)?;
+    if is_gz {
+        replay_from_reader(
+            flate2::read::GzDecoder::new(file),
+            importers::MAX_EE_LOG_IMPORT_BYTES,
+            path,
+        )
+    } else {
+        replay_from_reader(file, importers::MAX_EE_LOG_IMPORT_BYTES, path)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::icon_worker::{process_ensure_icons_batch, publish_and_prune_icon_paths};
+    use warmon_domain::MissionEndKind;
+    use warmon_network::ICON_CACHE_MAX_BYTES;
+    use warmon_platform::{FileLogWatcher, LogFileWatcher};
 
     #[test]
     fn headless_boot_hydrates_seed_searches_wiki_and_persists_pins() {
@@ -3154,7 +3206,7 @@ mod tests {
         let slices = app.slices();
         assert!(slices.catalog.borrow().hydrated_from_seed);
         assert!(slices.catalog.borrow().item_count >= 15);
-        assert_eq!(slices.world.borrow().snapshot.cycles.len(), 5);
+        assert_eq!(slices.world.borrow().snapshot.cycles.len(), 4);
         assert_eq!(slices.world.borrow().baro_history.len(), 1);
 
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -3577,12 +3629,23 @@ mod tests {
         let past_expiry = snap.archon_hunt.as_ref().expect("archon").expiry_ms + 1_000;
         assert!(!world_refresh_due(10_000, 0, false, &snap, past_expiry));
         assert!(world_refresh_due(15_000, 0, false, &snap, past_expiry));
+
+        // Planetary cycle boundary crossed: refreshes promptly after 15 s guard.
+        let past_cycle = snap
+            .cycles
+            .iter()
+            .map(|c| c.expiry_ms)
+            .min()
+            .expect("cycles")
+            + 1_000;
+        assert!(!world_refresh_due(10_000, 0, false, &snap, past_cycle));
+        assert!(world_refresh_due(15_000, 0, false, &snap, past_cycle));
     }
 
     #[test]
     fn is_fresher_inventory_detects_sync_oid_or_timestamp_advance() {
         let base = NormalizedInventory {
-            last_inventory_sync_oid: Some("oid_a".into()),
+            last_inventory_sync_oid: Some("65f00000000000000000000a".into()),
             sync_at_ms: 1_000_000,
             ..Default::default()
         };
@@ -3590,14 +3653,14 @@ mod tests {
         assert!(!is_fresher_inventory(Some(&base), &same, 1_005_000));
 
         let newer_oid = NormalizedInventory {
-            last_inventory_sync_oid: Some("oid_b".into()),
+            last_inventory_sync_oid: Some("65f00000000000000000000b".into()),
             sync_at_ms: 1_000_000,
             ..Default::default()
         };
         assert!(is_fresher_inventory(Some(&base), &newer_oid, 1_005_000));
 
         let newer_ts = NormalizedInventory {
-            last_inventory_sync_oid: Some("oid_a".into()),
+            last_inventory_sync_oid: Some("65f00000000000000000000a".into()),
             sync_at_ms: 1_001_000,
             ..Default::default()
         };
@@ -3658,6 +3721,7 @@ mod tests {
         cfg.inventory_source = InventorySource::InventoryFile;
         cfg.inventory_file_path = Some(inv_file.to_string_lossy().into_owned());
         app.dispatch(AppCommand::UpdateConfig(Box::new(cfg)));
+        assert!(app.flush_config_sync().is_ok());
         app.dispatch(AppCommand::SyncInventoryNow);
 
         let (ptx, prx) = oneshot::channel();
@@ -4016,5 +4080,453 @@ mod tests {
             )
         );
         assert_eq!(cat.local_icon_for(bp), Some(&result_icon));
+    }
+
+    #[test]
+    fn set_main_window_bounds_persists_across_restarts_and_respects_safe_mode() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_dir = tmp.path().to_path_buf();
+
+        let app = AppHandle::boot_headless(&AppBootConfig {
+            data_dir: data_dir.clone(),
+            safe_mode: false,
+        })
+        .expect("boot headless");
+        app.dispatch(AppCommand::SetMainWindowBounds {
+            bounds: [220, 140, 1440, 900],
+            presentation: WindowPresentation::Maximized,
+            display_uuid: Some("display-uuid-2".to_owned()),
+        });
+        assert!(app.flush_config_sync().is_ok());
+        let (ptx, prx) = oneshot::channel();
+        app.dispatch(AppCommand::Ping { reply: ptx });
+        assert!(app.tokio_handle().block_on(prx).expect("ping after save"));
+        let snap = app.slices().config.borrow().clone();
+        assert_eq!(snap.config.main_window_bounds, Some([220, 140, 1440, 900]));
+        assert_eq!(
+            snap.config.main_window_presentation,
+            WindowPresentation::Maximized
+        );
+        assert_eq!(
+            snap.config.main_window_display_uuid.as_deref(),
+            Some("display-uuid-2")
+        );
+        app.dispatch(AppCommand::Shutdown);
+        drop(app);
+
+        // Rebooting into the same data_dir restores the saved window geometry from config.toml.
+        let rebooted = AppHandle::boot_headless(&AppBootConfig {
+            data_dir: data_dir.clone(),
+            safe_mode: false,
+        })
+        .expect("reboot headless");
+        let loaded = rebooted.slices().config.borrow().clone();
+        assert_eq!(
+            loaded.config.main_window_bounds,
+            Some([220, 140, 1440, 900])
+        );
+        assert_eq!(
+            loaded.config.main_window_presentation,
+            WindowPresentation::Maximized
+        );
+        assert_eq!(
+            loaded.config.main_window_display_uuid.as_deref(),
+            Some("display-uuid-2")
+        );
+        rebooted.dispatch(AppCommand::Shutdown);
+        drop(rebooted);
+
+        // `--safe-mode` opens with default bounds and never overwrites persisted config.toml.
+        let safe = AppHandle::boot_headless(&AppBootConfig {
+            data_dir: data_dir.clone(),
+            safe_mode: true,
+        })
+        .expect("boot safe mode");
+        assert_eq!(
+            safe.slices().config.borrow().config.main_window_bounds,
+            None
+        );
+        safe.dispatch(AppCommand::SetMainWindowBounds {
+            bounds: [10, 20, 800, 600],
+            presentation: WindowPresentation::Windowed,
+            display_uuid: None,
+        });
+        assert!(safe.flush_config_sync().is_ok());
+        let (ptx, prx) = oneshot::channel();
+        safe.dispatch(AppCommand::Ping { reply: ptx });
+        assert!(safe.tokio_handle().block_on(prx).expect("ping safe mode"));
+        safe.dispatch(AppCommand::Shutdown);
+        drop(safe);
+
+        let (on_disk, err) =
+            load_toml_or_default::<AppConfig>(&DataPaths::new(&data_dir).config_toml())
+                .expect("read config.toml");
+        assert!(err.is_none());
+        assert_eq!(on_disk.main_window_bounds, Some([220, 140, 1440, 900]));
+        assert_eq!(
+            on_disk.main_window_presentation,
+            WindowPresentation::Maximized
+        );
+        assert_eq!(
+            on_disk.main_window_display_uuid.as_deref(),
+            Some("display-uuid-2")
+        );
+    }
+
+    #[test]
+    fn monotonic_freshness_rejects_older_sync_timestamp_and_older_oid() {
+        let base = NormalizedInventory {
+            last_inventory_sync_oid: Some("65f000000000000000000010".into()),
+            sync_at_ms: 2_000_000,
+            ..Default::default()
+        };
+        let older_time_different_oid = NormalizedInventory {
+            last_inventory_sync_oid: Some("65f000000000000000000005".into()),
+            sync_at_ms: 1_900_000,
+            ..Default::default()
+        };
+        assert!(!is_fresher_inventory(
+            Some(&base),
+            &older_time_different_oid,
+            2_000_000
+        ));
+
+        let same_time_older_oid = NormalizedInventory {
+            last_inventory_sync_oid: Some("65f000000000000000000009".into()),
+            sync_at_ms: 2_000_000,
+            ..Default::default()
+        };
+        assert!(!is_fresher_inventory(
+            Some(&base),
+            &same_time_older_oid,
+            2_000_000
+        ));
+
+        let newer_oid = NormalizedInventory {
+            last_inventory_sync_oid: Some("65f000000000000000000011".into()),
+            sync_at_ms: 2_000_000,
+            ..Default::default()
+        };
+        assert!(is_fresher_inventory(Some(&base), &newer_oid, 2_000_000));
+
+        // Malformed non-24-hex ObjectIds (e.g. `"zzzz"`) must NEVER bypass freshness via string comparison.
+        let malformed_oid = NormalizedInventory {
+            last_inventory_sync_oid: Some("zzzz".into()),
+            sync_at_ms: 0,
+            ..Default::default()
+        };
+        assert!(!is_fresher_inventory(
+            Some(&base),
+            &malformed_oid,
+            2_000_000
+        ));
+        assert!(!is_fresher_inventory(None, &malformed_oid, 2_000_000));
+    }
+
+    #[test]
+    fn replay_redacts_player_names_and_respects_log_timestamps() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let log_path = tmp.path().join("ee_replay.log");
+        std::fs::write(
+            &log_path,
+            "10.000 Script [Info]: Whisper from SecretTenno: WTB Ash Prime\n\
+             11.000 Script [Info]: TradeDialog: partner=TradePartnerXYZ\n\
+             12.500 Script [Info]: Are you sure you want to accept this trade?\rYou will receive:\r50 Platinum\rYou will give:\rAsh Prime Blueprint\n\
+             14.000 Script [Info]: Trade confirmed\n",
+        )
+        .expect("write log");
+
+        let summary = replay_file(&log_path).expect("replay");
+        let json = serde_json::to_string(&summary).expect("serialize");
+        assert!(!json.contains("SecretTenno"), "whisper sender leaked");
+        assert!(!json.contains("TradePartnerXYZ"), "trade partner leaked");
+        assert!(
+            summary
+                .events
+                .iter()
+                .any(|e| matches!(e.event, GameEventKind::TradeCompleted(_))),
+            "trade must complete cleanly without premature deadline expiry between 12.5s and 14.0s"
+        );
+    }
+
+    #[test]
+    fn flush_config_sync_persists_concurrent_patch_and_window_bounds() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let app = AppHandle::boot_headless(&AppBootConfig {
+            data_dir: tmp.path().to_path_buf(),
+            safe_mode: false,
+        })
+        .expect("boot");
+
+        app.patch_config(|cfg| {
+            cfg.ui_scale = 1.15;
+            cfg.setup_completed = true;
+        });
+        app.patch_config(|cfg| {
+            cfg.close_to_tray = true;
+        });
+        app.patch_overlay_config(|ov| {
+            if let Some(role) = ov.roles.get_mut(&warmon_domain::OverlayRole::KimGuide) {
+                role.enabled = false;
+            }
+        });
+        app.patch_workspaces(|ws| {
+            ws.active_mut().sidebar_collapsed = true;
+        });
+        app.dispatch(AppCommand::SetMainWindowBounds {
+            bounds: [100, 120, 1300, 820],
+            presentation: WindowPresentation::Windowed,
+            display_uuid: Some("disp-1".into()),
+        });
+        app.dispatch(AppCommand::SetKimOptimizeMode(
+            KimOptimizeMode::RomanceAndTrust,
+        ));
+        assert!(app.flush_config_sync().is_ok());
+
+        let paths = DataPaths::new(tmp.path());
+        let (on_disk, err) =
+            load_toml_or_default::<AppConfig>(&paths.config_toml()).expect("read config.toml");
+        assert!(err.is_none());
+        assert!((on_disk.ui_scale - 1.15).abs() < 1e-4);
+        assert!(on_disk.setup_completed);
+        assert!(on_disk.close_to_tray);
+        assert_eq!(on_disk.main_window_bounds, Some([100, 120, 1300, 820]));
+        assert_eq!(on_disk.kim_optimize_mode, KimOptimizeMode::RomanceAndTrust);
+
+        let (ov_disk, ov_err) = load_toml_or_default::<OverlayConfig>(&paths.overlay_toml())
+            .expect("read overlay.toml");
+        assert!(ov_err.is_none());
+        assert!(
+            !ov_disk
+                .roles
+                .get(&warmon_domain::OverlayRole::KimGuide)
+                .expect("kim role")
+                .enabled
+        );
+
+        let (ws_disk, ws_err) = load_toml_or_default::<WorkspacesConfig>(&paths.workspaces_toml())
+            .expect("read workspaces.toml");
+        assert!(ws_err.is_none());
+        assert!(ws_disk.active().sidebar_collapsed);
+        app.dispatch(AppCommand::Shutdown);
+    }
+
+    #[test]
+    fn flush_config_sync_surfaces_persistence_failure() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let app = AppHandle::boot_headless(&AppBootConfig {
+            data_dir: tmp.path().to_path_buf(),
+            safe_mode: false,
+        })
+        .expect("boot");
+
+        // Replace config.toml with a directory so atomic rename cannot succeed.
+        let cfg_path = DataPaths::new(tmp.path()).config_toml();
+        let _ = std::fs::remove_file(&cfg_path);
+        std::fs::create_dir_all(&cfg_path).expect("dir blocking config.toml");
+
+        app.patch_config(|cfg| {
+            cfg.ui_scale = 1.25;
+        });
+        let err = app
+            .flush_config_sync()
+            .expect_err("flush must propagate persistence failure");
+        assert!(err.contains("config.toml"));
+        app.dispatch(AppCommand::Shutdown);
+    }
+
+    #[test]
+    fn fallback_post_eom_rejects_stale_snapshot_and_mismatched_account_without_leaking_ids() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let inv_file = tmp.path().join("inventory.json");
+        let acct_a = "507f1f77bcf86cd799439011";
+        let acct_b = "607f1f77bcf86cd799439099";
+
+        let base_json = serde_json::json!({
+            "AccountId": acct_a,
+            "LastInventorySync": { "$oid": "6b1f2dfe7de1d337aaf80010" },
+            "RegularCredits": 100_000,
+            "Suits": []
+        })
+        .to_string();
+        std::fs::write(&inv_file, &base_json).expect("write base");
+
+        let app = AppHandle::boot_headless(&AppBootConfig {
+            data_dir: tmp.path().to_path_buf(),
+            safe_mode: false,
+        })
+        .expect("boot");
+
+        let inv_file_str = inv_file.to_string_lossy().into_owned();
+        app.patch_config(move |cfg| {
+            cfg.inventory_source = InventorySource::InventoryFile;
+            cfg.inventory_file_path = Some(inv_file_str);
+            cfg.post_eom_heap_diff_enabled = false;
+        });
+        assert!(app.flush_config_sync().is_ok());
+
+        app.dispatch(AppCommand::SyncInventoryNow);
+        let (ptx, prx) = oneshot::channel();
+        app.dispatch(AppCommand::Ping { reply: ptx });
+        assert!(app.tokio_handle().block_on(prx).expect("pong"));
+        assert_eq!(
+            app.slices().inventory.borrow().currencies.regular_credits,
+            100_000
+        );
+
+        // Stale snapshot on disk (older OID + different credits): fallback EoM must reject it
+        // BEFORE committing to SQLite or publishing mission runs.
+        let stale_json = serde_json::json!({
+            "AccountId": acct_a,
+            "LastInventorySync": { "$oid": "6b1f2dfe7de1d337aaf80005" },
+            "RegularCredits": 25_000,
+            "Suits": []
+        })
+        .to_string();
+        std::fs::write(&inv_file, &stale_json).expect("write stale");
+
+        app.dispatch(AppCommand::HandleMissionEnded {
+            mission_ended_at_ms: 1_900_000_000_000,
+            mission_type: Some("Capture".into()),
+            location: Some("Void/Ukko".into()),
+        });
+        let (ptx2, prx2) = oneshot::channel();
+        app.dispatch(AppCommand::Ping { reply: ptx2 });
+        assert!(app.tokio_handle().block_on(prx2).expect("pong"));
+        assert_eq!(
+            app.slices().inventory.borrow().currencies.regular_credits,
+            100_000,
+            "stale fallback snapshot must not overwrite committed inventory"
+        );
+        assert_eq!(
+            app.slices().runs.borrow().mission_runs.len(),
+            0,
+            "stale fallback snapshot must not record a mission run"
+        );
+
+        // Foreign post-EoM snapshot must be rejected and error message must not leak either AccountId.
+        let foreign_json = serde_json::json!({
+            "AccountId": acct_b,
+            "LastInventorySync": { "$oid": "6b1f2dfe7de1d337aaf80020" },
+            "RegularCredits": 500_000,
+            "Suits": []
+        })
+        .to_string();
+        let (rtx, rrx) = oneshot::channel();
+        app.dispatch(AppCommand::RecordPostEomHeapSnapshot {
+            raw_json: foreign_json.into_bytes(),
+            mission_ended_at_ms: 1_900_000_000_000,
+            mission_type: Some("Capture".into()),
+            location: Some("Void/Ukko".into()),
+            reply: rtx,
+        });
+        let err = app
+            .tokio_handle()
+            .block_on(rrx)
+            .expect("recv")
+            .expect_err("foreign account must be rejected");
+        assert!(
+            !err.contains(acct_a) && !err.contains(acct_b),
+            "account mismatch error leaked raw account ID: {err}"
+        );
+        assert_eq!(
+            app.slices().inventory.borrow().currencies.regular_credits,
+            100_000
+        );
+
+        // Unidentified import on bound profile is rejected unless force_rebind = true.
+        let anon_json = br#"{"RegularCredits":777,"Suits":[]}"#;
+        let (atx, arx) = oneshot::channel();
+        app.dispatch(AppCommand::ImportInventoryRaw {
+            bytes: anon_json.to_vec(),
+            is_alecaframe: false,
+            source: "inventory_file".into(),
+            force_rebind: false,
+            reply: atx,
+        });
+        assert!(
+            app.tokio_handle().block_on(arx).expect("recv").is_err(),
+            "unidentified snapshot must be rejected on bound profile without force_rebind"
+        );
+
+        // An intervening regular `SyncInventoryNow` while the stale 25,000-credit file is still on
+        // disk MUST NOT overwrite the 100,000-credit baseline while a mission is pending.
+        app.dispatch(AppCommand::SyncInventoryNow);
+        let (ptx_stale, prx_stale) = oneshot::channel();
+        app.dispatch(AppCommand::Ping { reply: ptx_stale });
+        assert!(app.tokio_handle().block_on(prx_stale).expect("pong"));
+        assert_eq!(
+            app.slices().inventory.borrow().currencies.regular_credits,
+            100_000,
+            "stale regular sync must not corrupt pending mission baseline"
+        );
+        assert_eq!(app.slices().runs.borrow().mission_runs.len(), 0);
+
+        // Deferred approximate mission attribution: after the stale EoM file was rejected above,
+        // a subsequent fresher regular `SyncInventoryNow` must attribute the deferred mission run
+        // atomically with `is_approximate = true` against the preserved 100,000 baseline (75,000 gain).
+        let fresh_json = serde_json::json!({
+            "AccountId": acct_a,
+            "LastInventorySync": { "$oid": "6b1f2dfe7de1d337aaf80030" },
+            "RegularCredits": 175_000,
+            "Suits": []
+        })
+        .to_string();
+        std::fs::write(&inv_file, &fresh_json).expect("write fresh");
+        app.dispatch(AppCommand::SyncInventoryNow);
+        let (ptx3, prx3) = oneshot::channel();
+        app.dispatch(AppCommand::Ping { reply: ptx3 });
+        assert!(app.tokio_handle().block_on(prx3).expect("pong"));
+        assert_eq!(
+            app.slices().inventory.borrow().currencies.regular_credits,
+            175_000
+        );
+        let runs_snap = app.slices().runs.borrow().clone();
+        assert_eq!(runs_snap.mission_runs.len(), 1);
+        assert!(runs_snap.mission_runs[0].is_approximate);
+        assert_eq!(runs_snap.mission_runs[0].credits_gained, 75_000);
+
+        // M6: `SetInventorySource` routes its config mutation directly to `config_worker` so
+        // `flush_config_sync` persists it immediately without waiting on orchestrator work.
+        app.dispatch(AppCommand::SetInventorySource(InventorySource::None));
+        assert!(app.flush_config_sync().is_ok());
+        let (cfg_disk, cfg_err) =
+            load_toml_or_default::<AppConfig>(&DataPaths::new(tmp.path()).config_toml())
+                .expect("read config");
+        assert!(cfg_err.is_none());
+        assert_eq!(cfg_disk.inventory_source, InventorySource::None);
+
+        app.dispatch(AppCommand::Shutdown);
+    }
+
+    #[test]
+    fn out_of_order_icon_batch_publication_cannot_reinsert_evicted_path() {
+        let (cat_tx, cat_rx) = watch::channel(Arc::new(CatalogState::default()));
+
+        // Simulate Batch B (revision 2, evicting `key_a` and publishing `key_b`) reaching the watch
+        // BEFORE delayed Batch A (revision 1, publishing `key_a`).
+        let mut batch_b = vec![("/Lotus/B".to_owned(), PathBuf::from("/icons/b.png"))];
+        publish_and_prune_icon_paths(&cat_tx, 2, &mut batch_b, &["/Lotus/A".to_owned()]);
+
+        let mut delayed_batch_a = vec![("/Lotus/A".to_owned(), PathBuf::from("/icons/a.png"))];
+        publish_and_prune_icon_paths(&cat_tx, 1, &mut delayed_batch_a, &[]);
+
+        let state = cat_rx.borrow().clone();
+        assert!(
+            !state.icon_paths.contains_key("/Lotus/A"),
+            "delayed older batch must not reinsert an already-evicted icon path"
+        );
+        assert_eq!(
+            state.icon_paths.get("/Lotus/B"),
+            Some(&PathBuf::from("/icons/b.png"))
+        );
+
+        // A genuinely newer re-fetch (revision 3) IS allowed to publish `/Lotus/A` again.
+        let mut refetch_a = vec![("/Lotus/A".to_owned(), PathBuf::from("/icons/a2.png"))];
+        publish_and_prune_icon_paths(&cat_tx, 3, &mut refetch_a, &[]);
+        assert_eq!(
+            cat_rx.borrow().icon_paths.get("/Lotus/A"),
+            Some(&PathBuf::from("/icons/a2.png"))
+        );
     }
 }

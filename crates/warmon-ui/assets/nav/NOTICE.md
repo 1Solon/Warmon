@@ -1,6 +1,6 @@
 # Sidebar nav icons
 
-Eleven icons are derived from WFHelper v2.1.1 (`assets/icons/`), https://github.com/WFHelper/wfhelper,
+Ten icons are derived from WFHelper v2.1.1 (`assets/icons/`), https://github.com/WFHelper/wfhelper,
 MIT License, Copyright (c) 2026 WFHelper. Four additional icons (`dashboard.png`, `wiki.png`,
 `syndicates.png`, and `missions.png`) are sourced directly from Digital Extremes' extracted Warframe
 interface art via https://browse.wf and https://wiki.warframe.com.
@@ -27,6 +27,5 @@ WarMon is an unofficial fan project, not affiliated with or endorsed by Digital 
 | relics.png | WFHelper: `IconRelic256.png` |
 | wiki.png | `browse.wf`: `Lotus/Interface/Icons/Categories/GrimoireModIcon.png` |
 | rivens.png | WFHelper: `Rivens.png` |
-| run_analysis.png | WFHelper: `ArbiAnalyze.png` (WebP data, converted to PNG) |
 | missions.png | Warframe Wiki: `IconMissionMarkerAttack(xWhite).png` |
 | settings.png | WFHelper: `Settings.png` |

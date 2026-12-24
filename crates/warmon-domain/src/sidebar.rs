@@ -15,14 +15,13 @@ pub enum NavEntry {
     Relics,
     Wiki,
     Rivens,
-    RunAnalysis,
     Missions,
     Settings,
 }
 
 impl NavEntry {
     /// Every **Nav Entry**, listable ones first in default order, then Settings.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 14] = [
         Self::Dashboard,
         Self::Inventory,
         Self::Foundry,
@@ -35,7 +34,6 @@ impl NavEntry {
         Self::Relics,
         Self::Wiki,
         Self::Rivens,
-        Self::RunAnalysis,
         Self::Missions,
         Self::Settings,
     ];
@@ -55,7 +53,6 @@ impl NavEntry {
             Self::Relics => "relics",
             Self::Wiki => "wiki",
             Self::Rivens => "rivens",
-            Self::RunAnalysis => "run_analysis",
             Self::Missions => "missions",
             Self::Settings => "settings",
         }

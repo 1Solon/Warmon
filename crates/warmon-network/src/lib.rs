@@ -3,6 +3,7 @@
 
 pub mod catalog_sync;
 pub mod icon_cache;
+pub mod kim_client;
 pub mod warframe_api;
 pub mod webhook;
 pub mod wfm_client;
@@ -15,14 +16,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 pub use catalog_sync::{
-    CatalogEndpoints, CatalogSyncClient, decompress_de_lzma, parse_arbi_schedule_txt,
-    parse_wfcd_relics, parse_wiki_baro_trades, parse_wiki_vendor_weapons, scrub_de_control_chars,
+    CatalogEndpoints, CatalogSyncClient, LiveCatalogFetchOutcome, decompress_de_lzma,
+    parse_arbi_schedule_txt, parse_wfcd_relics, parse_wiki_baro_trades, parse_wiki_vendor_weapons,
+    scrub_de_control_chars,
 };
 pub use icon_cache::{
-    FetchedIcon, ICON_CACHE_MAX_BYTES, IconCdnEndpoints, IconFetcher, MAX_ICON_THUMB_DIM,
-    OFFICIAL_WARFRAME_UI_ICONS, compact_oversized_cached_icons, detect_image_ext,
-    downscale_png_if_oversized,
+    FetchedIcon, ICON_CACHE_MAX_BYTES, IconCdnEndpoints, IconFetcher, MAX_ICON_HTTP_BYTES,
+    MAX_ICON_RAW_DIM, MAX_ICON_THUMB_DIM, OFFICIAL_WARFRAME_UI_ICONS,
+    compact_oversized_cached_icons, detect_image_ext, downscale_png_if_oversized,
 };
+pub use kim_client::{KIM_CACHE_TTL_MS, KIM_DEFAULT_BASE_URL, KimClient, KimEndpoints};
 pub use warframe_api::{
     InventoryPollFailure, MAX_INVENTORY_HTTP_BYTES, MAX_PROFILE_HTTP_BYTES,
     PROFILE_MIN_INTERVAL_MS, WarframeApiClient, WarframeApiEndpoints, inventory_poll_backoff_ms,
@@ -106,6 +109,58 @@ pub enum NetworkError {
     Upstream { status: u16, message: String },
     #[error("ssrf policy rejected url: {0}")]
     SsrfRejected(String),
+}
+
+/// Stream an HTTP response body into memory while enforcing a hard decoded byte cap
+/// incrementally before full allocation (protecting against chunked or compressed bombs).
+pub async fn read_response_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, NetworkError> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(NetworkError::Upstream {
+            status: 413,
+            message: format!("{label} Content-Length {len} exceeded {max_bytes} byte cap"),
+        });
+    }
+    let initial_cap = resp
+        .content_length()
+        .and_then(|l| usize::try_from(l).ok())
+        .map_or(0, |l| l.min(max_bytes).min(1024 * 1024));
+    let mut out = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp.chunk().await? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(NetworkError::Upstream {
+                status: 413,
+                message: format!("{label} response exceeded {max_bytes} byte cap"),
+            });
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// Stream a UTF-8 HTTP response body into memory with an explicit hard byte limit.
+pub async fn read_text_bounded(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<String, NetworkError> {
+    let bytes = read_response_bounded(resp, max_bytes, label).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Stream and parse a JSON HTTP response body with an explicit hard byte limit.
+pub async fn read_json_bounded<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<T, NetworkError> {
+    let bytes = read_response_bounded(resp, max_bytes, label).await?;
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 /// Live connectivity and rate-budget telemetry snapshot published to UI.
@@ -335,7 +390,15 @@ mod tests {
             .expect("compress");
         compressed[5..13].fill(0xAA);
 
-        let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0];
+        let mut png_buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            4,
+            4,
+            image::Rgba([212, 168, 67, 255]),
+        ))
+        .write_to(&mut png_buf, image::ImageFormat::Png)
+        .expect("encode test png");
+        let png_bytes = png_buf.into_inner();
         let mut routes = HashMap::new();
         routes.insert(
             "/de/index_en.txt.lzma".to_owned(),

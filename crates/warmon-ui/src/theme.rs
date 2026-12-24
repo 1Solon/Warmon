@@ -5,8 +5,15 @@
 
 use std::collections::BTreeMap;
 
-use gpui::{App, Global, Hsla, Rgba, rgb};
+use gpui::{App, Global, Hsla, Pixels, Rgba, px, rgb};
 use serde::{Deserialize, Serialize};
+
+/// Subtle corner radius scale (`pip`/`xs`/`sm`/`md`/`lg`) shared across `warmon-ui`.
+pub const RADIUS_PIP: f32 = 2.0;
+pub const RADIUS_XS: f32 = 3.0;
+pub const RADIUS_SM: f32 = 5.0;
+pub const RADIUS_MD: f32 = 7.0;
+pub const RADIUS_LG: f32 = 8.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HexColor(pub u32);
@@ -296,6 +303,31 @@ impl WarMonTheme {
         HexColor(0x00FF_FFFF)
     }
 
+    /// Subtle corner radius for tiny status pips, dots, and evolution bars (`2px`–`6px` markers).
+    pub fn radius_pip(&self) -> Pixels {
+        px(RADIUS_PIP)
+    }
+
+    /// Subtle corner radius for tags, checkboxes, progress bars, scrollbar thumbs, and tiny pips.
+    pub fn radius_xs(&self) -> Pixels {
+        px(RADIUS_XS)
+    }
+
+    /// Subtle corner radius for compact controls, icon/artwork wells, and nested recessed tiles.
+    pub fn radius_sm(&self) -> Pixels {
+        px(RADIUS_SM)
+    }
+
+    /// Subtle corner radius for standard buttons, tabs, inputs, sidebar rows, and grid cards.
+    pub fn radius_md(&self) -> Pixels {
+        px(RADIUS_MD)
+    }
+
+    /// Subtle corner radius for section panels, floating popovers, modals, drawers, and window frame.
+    pub fn radius_lg(&self) -> Pixels {
+        px(RADIUS_LG)
+    }
+
     pub fn is_light(&self) -> bool {
         relative_luminance(self.palette.background) > 0.4
     }
@@ -310,6 +342,10 @@ impl WarMonTheme {
         };
         gpui_kit::component::Theme::change(mode, None, cx);
         let kit_theme = gpui_kit::component::Theme::global_mut(cx);
+        kit_theme.radius = self.radius_md();
+        kit_theme.radius_lg = self.radius_lg();
+        kit_theme.window_radius = self.radius_lg();
+        kit_theme.colors.window_border = self.hairline_border();
         kit_theme.colors.background = self.palette.background.to_hsla();
         kit_theme.colors.foreground = self.palette.foreground.to_hsla();
         kit_theme.colors.muted = self.palette.elevated.to_hsla();

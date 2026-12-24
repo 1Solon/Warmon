@@ -17,7 +17,6 @@ const TRADE_DIALOG_TIMEOUT_MS: u64 = 60_000;
 const ABORT_EOM_JOIN_MS: u64 = 15_000;
 const RIVEN_IDLE_CAP_MS: u64 = 10 * 60 * 1_000;
 const RIVEN_HARD_CAP_MS: u64 = 30 * 60 * 1_000;
-const ARBI_INACTIVITY_TIMEOUT_MS: u64 = 10 * 60 * 1_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -33,19 +32,6 @@ pub enum TelemetrySource {
 pub enum MissionEndKind {
     Completed,
     Aborted,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RunKind {
-    Arbi,
-    ProfitTaker,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RunUnavailableReason {
-    ClientNotHost,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,7 +67,7 @@ pub struct ParsedTrade {
     pub log_stamp: Option<String>,
 }
 
-/// Complete 5-group `GameEvent` catalog (`04-inventory-and-telemetry.md §3`).
+/// Complete 4-group `GameEvent` catalog (`04-inventory-and-telemetry.md §3`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GameEventKind {
@@ -105,6 +91,26 @@ pub enum GameEventKind {
         tag: Option<String>,
     },
     RivenSession(RivenSessionEvent),
+    KimMessengerOpened,
+    KimDialogueStarted {
+        convo_id: String,
+    },
+    KimDialogueNodeVisited {
+        node_id: usize,
+        handle: String,
+    },
+    KimChoicesPopulated,
+    KimDialogueSaved {
+        convo_id: String,
+    },
+    KimDialogueClosed,
+    KimDialogueQueued {
+        character: String,
+        convo_id: String,
+    },
+    GameWindowFocusChanged {
+        focused: bool,
+    },
     // 3. Social & Trade
     WhisperReceived {
         sender: String,
@@ -122,31 +128,6 @@ pub enum GameEventKind {
         end_kind: MissionEndKind,
         is_hub: bool,
     },
-    // 5. Host Run Trackers (File-only)
-    ArbiRunUpdated {
-        node_id: String,
-        rotations: i32,
-        drones_killed: i32,
-    },
-    ArbiRunFinalized {
-        node_id: String,
-        rotations: i32,
-        drones_killed: i32,
-        valid_enemies_killed: i32,
-    },
-    ProfitTakerRunUpdated {
-        phases_completed: usize,
-    },
-    ProfitTakerRunFinalized {
-        phases_completed: usize,
-        total_ms: i64,
-        bugged: bool,
-        host_migration: bool,
-    },
-    RunTelemetryUnavailable {
-        run_kind: RunKind,
-        reason: RunUnavailableReason,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -162,7 +143,6 @@ pub struct BootstrapContext {
     pub logged_in: bool,
     pub active_fissure_tag: Option<String>,
     pub ui_scale: Option<f32>,
-    pub active_arbi_node: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -174,6 +154,11 @@ pub enum TelemetryInput {
     RealTimeLine {
         now_ms: u64,
         line: String,
+    },
+    /// Notifies the reducer when the real-time debug stream (`DBWIN` / Proton log) transitions
+    /// between active and unavailable/disabled so file-based telemetry resumes cleanly.
+    RealTimeStatusChanged {
+        active: bool,
     },
     FileLine {
         now_ms: u64,
@@ -232,6 +217,12 @@ pub fn passes_debug_line_gate(line: &str) -> bool {
         "Whisper from ",
         "activeMissionTag",
         "VoidT",
+        "Starting dialogue ",
+        "RetroMessenger.lua",
+        "Populating player choices",
+        "Dialogue: Saving ",
+        "Temporarily saving choices",
+        "WM_ACTIVATEAPP ",
     ];
     NEEDLES.iter().any(|n| line.contains(n))
 }
@@ -294,26 +285,6 @@ struct PendingTradeDialog {
     log_stamp: Option<String>,
 }
 
-#[derive(Debug, Default)]
-struct ActiveArbiTracker {
-    node_id: String,
-    host_telemetry: bool,
-    rotations: i32,
-    drones_killed: i32,
-    valid_enemies_killed: i32,
-    last_activity_ms: u64,
-}
-
-#[derive(Debug, Default)]
-struct ActivePtTracker {
-    confirmed: bool,
-    host_telemetry: bool,
-    started_at_ms: u64,
-    phases_completed: usize,
-    bugged: bool,
-    host_migration: bool,
-}
-
 /// Single pure deterministic telemetry reducer (`step(input) -> ReducerOutput`).
 #[derive(Debug, Default)]
 pub struct TelemetryReducer {
@@ -339,9 +310,6 @@ pub struct TelemetryReducer {
     // Riven session caps.
     riven_session_started_ms: Option<u64>,
     riven_last_activity_ms: Option<u64>,
-    // File-only host run trackers.
-    active_arbi: Option<ActiveArbiTracker>,
-    active_pt: Option<ActivePtTracker>,
 }
 
 impl TelemetryReducer {
@@ -371,14 +339,6 @@ impl TelemetryReducer {
                         GameEventKind::UiScaleChanged { scale: Some(scale) },
                     ));
                 }
-                if let Some(node) = context.active_arbi_node {
-                    self.active_arbi = Some(ActiveArbiTracker {
-                        node_id: node,
-                        host_telemetry: true,
-                        last_activity_ms: now_ms,
-                        ..Default::default()
-                    });
-                }
             }
             TelemetryInput::ProcessStarted { now_ms, pid } => {
                 self.active_pid = Some(pid);
@@ -396,7 +356,6 @@ impl TelemetryReducer {
                 self.riven_session_started_ms = None;
                 self.riven_last_activity_ms = None;
                 self.pending_trade = None;
-                self.finalize_active_runs_on_exit(now_ms, &mut events);
                 events.push(make_event(
                     now_ms,
                     TelemetrySource::System,
@@ -426,6 +385,9 @@ impl TelemetryReducer {
                 self.realtime_active = true;
                 self.last_realtime_ms = Some(now_ms);
                 self.process_line(now_ms, TelemetrySource::RealTime, &line, &mut events);
+            }
+            TelemetryInput::RealTimeStatusChanged { active } => {
+                self.realtime_active = active;
             }
             TelemetryInput::FileLine { now_ms, line } => {
                 self.process_line(now_ms, TelemetrySource::File, &line, &mut events);
@@ -582,6 +544,9 @@ impl TelemetryReducer {
         // ---- 4. Riven Log State Machine ----
         self.process_riven_line(now_ms, source, staleness_ms, line, events);
 
+        // ---- 4b. 1999 / The Old Peace KIM Messenger Events ----
+        self.process_kim_line(now_ms, source, staleness_ms, stamp.as_deref(), line, events);
+
         // ---- 5. Whispers & Bare-`\r` Multi-Item Trade Dialogs ----
         self.process_social_and_trade_line(
             now_ms,
@@ -620,11 +585,6 @@ impl TelemetryReducer {
                     },
                 ));
             }
-        }
-
-        // ---- 7. File-Only Host Run Trackers (Arbitration & Profit-Taker) ----
-        if source == TelemetrySource::File {
-            self.process_host_run_file_line(now_ms, line, events);
         }
     }
 
@@ -810,122 +770,147 @@ impl TelemetryReducer {
         }
     }
 
-    fn process_host_run_file_line(&mut self, now_ms: u64, line: &str, events: &mut Vec<GameEvent>) {
-        if line.contains("ArbitrationStart:") {
-            let node_id = line
-                .split("ArbitrationStart:")
-                .nth(1)
-                .and_then(|s| s.split_whitespace().next())
-                .unwrap_or("SolNode0")
-                .to_owned();
-            let host = !line.contains("client=true");
-            if !host {
-                events.push(make_event(
-                    now_ms,
-                    TelemetrySource::File,
-                    0,
-                    GameEventKind::RunTelemetryUnavailable {
-                        run_kind: RunKind::Arbi,
-                        reason: RunUnavailableReason::ClientNotHost,
-                    },
-                ));
-                return;
-            }
-            self.active_arbi = Some(ActiveArbiTracker {
-                node_id,
-                host_telemetry: true,
-                last_activity_ms: now_ms,
-                ..Default::default()
-            });
-        } else if let Some(arbi) = self.active_arbi.as_mut() {
-            if line.contains("Camper->") || line.contains("ArbiDroneKilled") {
-                arbi.drones_killed += 1;
-                arbi.last_activity_ms = now_ms;
-            } else if line.contains("ArbiEnemyKilled") {
-                arbi.valid_enemies_killed += 1;
-                arbi.last_activity_ms = now_ms;
-            } else if line.contains("ArbiRotationComplete") {
-                arbi.rotations += 1;
-                arbi.last_activity_ms = now_ms;
-                events.push(make_event(
-                    now_ms,
-                    TelemetrySource::File,
-                    0,
-                    GameEventKind::ArbiRunUpdated {
-                        node_id: arbi.node_id.clone(),
-                        rotations: arbi.rotations,
-                        drones_killed: arbi.drones_killed,
-                    },
-                ));
-            } else if line.contains("EndOfMatch") || line.contains("ArbitrationEnd") {
-                let finished = self.active_arbi.take().expect("active arbi");
-                if finished.host_telemetry && finished.rotations >= 2 {
+    fn process_kim_line(
+        &mut self,
+        now_ms: u64,
+        source: TelemetrySource,
+        staleness_ms: u64,
+        stamp: Option<&str>,
+        line: &str,
+        events: &mut Vec<GameEvent>,
+    ) {
+        if let Some(rest) = line.split("WM_ACTIVATEAPP ").nth(1) {
+            let token = rest.split_whitespace().next().unwrap_or("");
+            if token == "0" || token == "1" {
+                let focused = token == "1";
+                let dedup = format!("wm_activate:{token}:{}", stamp.unwrap_or(""));
+                if !self.is_echo_dup(&dedup, now_ms) {
                     events.push(make_event(
                         now_ms,
-                        TelemetrySource::File,
-                        0,
-                        GameEventKind::ArbiRunFinalized {
-                            node_id: finished.node_id,
-                            rotations: finished.rotations,
-                            drones_killed: finished.drones_killed,
-                            valid_enemies_killed: finished.valid_enemies_killed,
+                        source,
+                        staleness_ms,
+                        GameEventKind::GameWindowFocusChanged { focused },
+                    ));
+                }
+            }
+            return;
+        }
+
+        if line.contains("RetroMessenger.lua: DBG: HudVis 1") {
+            let dedup = format!("kim_hud_open:{}", stamp.unwrap_or(""));
+            if !self.is_echo_dup(&dedup, now_ms) {
+                events.push(make_event(
+                    now_ms,
+                    source,
+                    staleness_ms,
+                    GameEventKind::KimMessengerOpened,
+                ));
+            }
+            return;
+        }
+
+        if line.contains("Dialogue: Populating player choices") {
+            let dedup = format!("kim_choices:{}", stamp.unwrap_or(""));
+            if !self.is_echo_dup(&dedup, now_ms) {
+                events.push(make_event(
+                    now_ms,
+                    source,
+                    staleness_ms,
+                    GameEventKind::KimChoicesPopulated,
+                ));
+            }
+            return;
+        }
+
+        if line.contains("Dialogue: Temporarily saving choices")
+            || line.contains("RetroMessenger.lua: DBG: HudVis 0")
+        {
+            let dedup = format!("kim_close:{}", stamp.unwrap_or(""));
+            if !self.is_echo_dup(&dedup, now_ms) {
+                events.push(make_event(
+                    now_ms,
+                    source,
+                    staleness_ms,
+                    GameEventKind::KimDialogueClosed,
+                ));
+            }
+            return;
+        }
+
+        if let Some(rest) = line.split("Starting dialogue ").nth(1) {
+            let convo_id = rest.split_whitespace().next().unwrap_or("").trim();
+            if !convo_id.is_empty() {
+                let dedup = format!("kim_start:{convo_id}:{}", stamp.unwrap_or(""));
+                if !self.is_echo_dup(&dedup, now_ms) {
+                    events.push(make_event(
+                        now_ms,
+                        source,
+                        staleness_ms,
+                        GameEventKind::KimDialogueStarted {
+                            convo_id: convo_id.to_owned(),
                         },
                     ));
                 }
             }
+            return;
         }
 
-        if line.contains("ProfitTakerStart") {
-            let host = !line.contains("client=true");
-            if !host {
-                events.push(make_event(
-                    now_ms,
-                    TelemetrySource::File,
-                    0,
-                    GameEventKind::RunTelemetryUnavailable {
-                        run_kind: RunKind::ProfitTaker,
-                        reason: RunUnavailableReason::ClientNotHost,
-                    },
-                ));
-                return;
-            }
-            self.active_pt = Some(ActivePtTracker {
-                confirmed: true,
-                host_telemetry: true,
-                started_at_ms: now_ms,
-                phases_completed: 0,
-                bugged: false,
-                host_migration: false,
-            });
-        } else if let Some(pt) = self.active_pt.as_mut() {
-            if line.contains("ProfitTakerPhaseComplete") {
-                pt.phases_completed += 1;
-                events.push(make_event(
-                    now_ms,
-                    TelemetrySource::File,
-                    0,
-                    GameEventKind::ProfitTakerRunUpdated {
-                        phases_completed: pt.phases_completed,
-                    },
-                ));
-            } else if line.contains("HostMigration") {
-                pt.host_migration = true;
-            } else if line.contains("ProfitTakerBugged") {
-                pt.bugged = true;
-            } else if line.contains("ProfitTakerEnd") {
-                let finished = self.active_pt.take().expect("active pt");
-                if finished.confirmed && finished.host_telemetry && finished.phases_completed > 0 {
+        if let Some(rest) = line.split("Dialogue: Saving ").nth(1) {
+            let convo_id = rest.split_whitespace().next().unwrap_or("").trim();
+            if !convo_id.is_empty() {
+                let dedup = format!("kim_save:{convo_id}:{}", stamp.unwrap_or(""));
+                if !self.is_echo_dup(&dedup, now_ms) {
                     events.push(make_event(
                         now_ms,
-                        TelemetrySource::File,
-                        0,
-                        GameEventKind::ProfitTakerRunFinalized {
-                            phases_completed: finished.phases_completed,
-                            total_ms: now_ms.saturating_sub(finished.started_at_ms) as i64,
-                            bugged: finished.bugged,
-                            host_migration: finished.host_migration,
+                        source,
+                        staleness_ms,
+                        GameEventKind::KimDialogueSaved {
+                            convo_id: convo_id.to_owned(),
                         },
                     ));
+                }
+            }
+            return;
+        }
+
+        if let Some(rest) = line.split("RetroMessenger.lua: Dialogue: ").nth(1) {
+            if let Some(after_node) = rest.strip_prefix("Node ") {
+                // Format: "Node 2, Delay 1.940000057220459 KOLTrial_5115"
+                if let Some((num_part, after_comma)) = after_node.split_once(',')
+                    && let Ok(node_id) = num_part.trim().parse::<usize>()
+                {
+                    let handle = after_comma
+                        .trim()
+                        .strip_prefix("Delay ")
+                        .and_then(|s| s.split_once(' '))
+                        .map_or("", |(_, h)| h.trim())
+                        .to_owned();
+                    let dedup = format!("kim_node:{node_id}:{handle}:{}", stamp.unwrap_or(""));
+                    if !self.is_echo_dup(&dedup, now_ms) {
+                        events.push(make_event(
+                            now_ms,
+                            source,
+                            staleness_ms,
+                            GameEventKind::KimDialogueNodeVisited { node_id, handle },
+                        ));
+                    }
+                }
+            } else if let Some((char_part, convo_part)) = rest.split_once(" has queued ") {
+                let character = char_part.trim();
+                let convo_id = convo_part.split_whitespace().next().unwrap_or("").trim();
+                if !character.is_empty() && !convo_id.is_empty() {
+                    let dedup = format!("kim_queue:{character}:{convo_id}:{}", stamp.unwrap_or(""));
+                    if !self.is_echo_dup(&dedup, now_ms) {
+                        events.push(make_event(
+                            now_ms,
+                            source,
+                            staleness_ms,
+                            GameEventKind::KimDialogueQueued {
+                                character: character.to_owned(),
+                                convo_id: convo_id.to_owned(),
+                            },
+                        ));
+                    }
                 }
             }
         }
@@ -965,61 +950,6 @@ impl TelemetryReducer {
                 GameEventKind::RivenSession(RivenSessionEvent::Closed),
             ));
         }
-
-        if let Some(ref arbi) = self.active_arbi
-            && now_ms.saturating_sub(arbi.last_activity_ms) >= ARBI_INACTIVITY_TIMEOUT_MS
-        {
-            let finished = self.active_arbi.take().expect("active arbi");
-            if finished.host_telemetry && finished.rotations >= 2 {
-                events.push(make_event(
-                    now_ms,
-                    TelemetrySource::File,
-                    0,
-                    GameEventKind::ArbiRunFinalized {
-                        node_id: finished.node_id,
-                        rotations: finished.rotations,
-                        drones_killed: finished.drones_killed,
-                        valid_enemies_killed: finished.valid_enemies_killed,
-                    },
-                ));
-            }
-        }
-    }
-
-    fn finalize_active_runs_on_exit(&mut self, now_ms: u64, events: &mut Vec<GameEvent>) {
-        if let Some(finished) = self.active_arbi.take()
-            && finished.host_telemetry
-            && finished.rotations >= 2
-        {
-            events.push(make_event(
-                now_ms,
-                TelemetrySource::File,
-                0,
-                GameEventKind::ArbiRunFinalized {
-                    node_id: finished.node_id,
-                    rotations: finished.rotations,
-                    drones_killed: finished.drones_killed,
-                    valid_enemies_killed: finished.valid_enemies_killed,
-                },
-            ));
-        }
-        if let Some(finished) = self.active_pt.take()
-            && finished.confirmed
-            && finished.host_telemetry
-            && finished.phases_completed > 0
-        {
-            events.push(make_event(
-                now_ms,
-                TelemetrySource::File,
-                0,
-                GameEventKind::ProfitTakerRunFinalized {
-                    phases_completed: finished.phases_completed,
-                    total_ms: now_ms.saturating_sub(finished.started_at_ms) as i64,
-                    bugged: finished.bugged,
-                    host_migration: finished.host_migration,
-                },
-            ));
-        }
     }
 
     fn compute_next_deadline(&self) -> Option<u64> {
@@ -1032,9 +962,6 @@ impl TelemetryReducer {
         }
         if let (Some(s), Some(l)) = (self.riven_session_started_ms, self.riven_last_activity_ms) {
             deadlines.push((l + RIVEN_IDLE_CAP_MS).min(s + RIVEN_HARD_CAP_MS));
-        }
-        if let Some(ref arbi) = self.active_arbi {
-            deadlines.push(arbi.last_activity_ms + ARBI_INACTIVITY_TIMEOUT_MS);
         }
         deadlines.into_iter().min()
     }
@@ -1208,15 +1135,6 @@ mod tests {
         all_events.extend(out.events);
         all_events.extend(r.step(TelemetryInput::Tick { now_ms: 12_250 }).events);
 
-        // Client-side Arbitration emits RunTelemetryUnavailable { ClientNotHost }.
-        all_events.extend(
-            r.step(TelemetryInput::FileLine {
-                now_ms: 15_000,
-                line: "40.000 Game [Info]: ArbitrationStart:SolNode181 client=true".into(),
-            })
-            .events,
-        );
-
         // Verify counts + golden JSON shape via insta inline snapshot.
         let whispers: Vec<_> = all_events
             .iter()
@@ -1318,16 +1236,6 @@ mod tests {
             "event": {
               "kind": "relic_reward_screen_opened"
             }
-          },
-          {
-            "observed_at_ms": 15000,
-            "source": "file",
-            "staleness_ms": 0,
-            "event": {
-              "kind": "run_telemetry_unavailable",
-              "run_kind": "arbi",
-              "reason": "client_not_host"
-            }
           }
         ]
         "#);
@@ -1339,5 +1247,131 @@ mod tests {
         assert_eq!(parse_ee_cfg_ui_scale(custom), Some(0.75));
         let full = "FlashDrawScaleMode=DSM_FULL\nFlashDrawScale=0.75\n";
         assert_eq!(parse_ee_cfg_ui_scale(full), None);
+    }
+
+    #[test]
+    fn parses_kim_retro_messenger_lines_and_dedups_realtime_echo() {
+        let mut reducer = TelemetryReducer::new();
+        let lines = [
+            "24120.000 Script [Info]: RetroMessenger.lua: DBG: HudVis 1",
+            "24129.959 Sys [Info]: Starting dialogue KayaRank1Convo1",
+            "24129.960 Sys [Info]: Dialogue: Populating player choices",
+            "24209.791 Script [Info]: RetroMessenger.lua: Dialogue: Node 2, Delay 1.940000057220459 KOLTrial_5115",
+            "24220.248 Script [Info]: RetroMessenger.lua: Dialogue: Node 6, Delay 4.139999866485596 KOLTrial_5115",
+            "24225.000 Sys [Info]: Dialogue: Populating player choices",
+            "24234.301 Sys [Info]: Dialogue: Saving KayaRank1Convo1",
+            "24234.541 Script [Info]: RetroMessenger.lua: Dialogue: Kaya has queued KayaRank1Convo2",
+            "25830.066 Sys [Info]: Dialogue: Temporarily saving choices",
+            "25830.865 Script [Info]: RetroMessenger.lua: DBG: HudVis 0",
+            "25897.797 Sys [Info]: WM_ACTIVATEAPP 0",
+            "25900.100 Sys [Info]: WM_ACTIVATEAPP 1",
+        ];
+        for line in lines {
+            assert!(passes_debug_line_gate(line), "line rejected: {line}");
+        }
+
+        let mut emitted = Vec::new();
+        for (idx, line) in lines.iter().enumerate() {
+            let t = 1_000 + (idx as u64) * 100;
+            // RealTime arrives first (instant), then File echo arrives 5s later.
+            emitted.extend(
+                reducer
+                    .step(TelemetryInput::RealTimeLine {
+                        now_ms: t,
+                        line: (*line).to_owned(),
+                    })
+                    .events,
+            );
+            emitted.extend(
+                reducer
+                    .step(TelemetryInput::FileLine {
+                        now_ms: t + 5_000,
+                        line: (*line).to_owned(),
+                    })
+                    .events,
+            );
+        }
+
+        assert_eq!(emitted.len(), 12);
+        assert_eq!(emitted[0].event, GameEventKind::KimMessengerOpened);
+        assert_eq!(
+            emitted[1].event,
+            GameEventKind::KimDialogueStarted {
+                convo_id: "KayaRank1Convo1".into()
+            }
+        );
+        assert_eq!(emitted[2].event, GameEventKind::KimChoicesPopulated);
+        assert_eq!(
+            emitted[3].event,
+            GameEventKind::KimDialogueNodeVisited {
+                node_id: 2,
+                handle: "KOLTrial_5115".into()
+            }
+        );
+        assert_eq!(
+            emitted[4].event,
+            GameEventKind::KimDialogueNodeVisited {
+                node_id: 6,
+                handle: "KOLTrial_5115".into()
+            }
+        );
+        assert_eq!(emitted[5].event, GameEventKind::KimChoicesPopulated);
+        assert_eq!(
+            emitted[6].event,
+            GameEventKind::KimDialogueSaved {
+                convo_id: "KayaRank1Convo1".into()
+            }
+        );
+        assert_eq!(
+            emitted[7].event,
+            GameEventKind::KimDialogueQueued {
+                character: "Kaya".into(),
+                convo_id: "KayaRank1Convo2".into()
+            }
+        );
+        assert_eq!(emitted[8].event, GameEventKind::KimDialogueClosed);
+        assert_eq!(emitted[9].event, GameEventKind::KimDialogueClosed);
+        assert_eq!(
+            emitted[10].event,
+            GameEventKind::GameWindowFocusChanged { focused: false }
+        );
+        assert_eq!(
+            emitted[11].event,
+            GameEventKind::GameWindowFocusChanged { focused: true }
+        );
+    }
+
+    #[test]
+    fn disabling_realtime_stream_reenables_file_relic_selection() {
+        let mut r = TelemetryReducer::new();
+        // Activate real-time stream.
+        let _ = r.step(TelemetryInput::RealTimeLine {
+            now_ms: 1_000,
+            line: "1.000 Sys [Info]: Logged in Tenno".into(),
+        });
+        // While real-time is active, FileLine RelicSelection Open is suppressed.
+        let suppressed = r.step(TelemetryInput::FileLine {
+            now_ms: 2_000,
+            line: "2.000 Script [Info]: RelicSelection Open".into(),
+        });
+        assert!(
+            !suppressed
+                .events
+                .iter()
+                .any(|e| matches!(e.event, GameEventKind::RelicPickerOpened))
+        );
+
+        // Once real-time stream stops/disables, FileLine RelicSelection Open resumes immediately.
+        let _ = r.step(TelemetryInput::RealTimeStatusChanged { active: false });
+        let resumed = r.step(TelemetryInput::FileLine {
+            now_ms: 3_000,
+            line: "3.000 Script [Info]: RelicSelection Open".into(),
+        });
+        assert!(
+            resumed
+                .events
+                .iter()
+                .any(|e| matches!(e.event, GameEventKind::RelicPickerOpened))
+        );
     }
 }

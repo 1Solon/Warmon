@@ -448,6 +448,7 @@ pub fn render_rivens_view(
                                         .w_full()
                                         .h(px(214.0))
                                         .min_w_0()
+                                        .rounded(theme.radius_md())
                                         .bg(theme.palette.surface.to_gpui_rgb())
                                         .border_1()
                                         .border_color(theme.hairline_border())
@@ -530,6 +531,7 @@ pub fn render_rivens_view(
                                                                             .items_center()
                                                                             .justify_center()
                                                                             .size(px(18.0))
+                                                                            .rounded(theme.radius_xs())
                                                                             .bg(theme
                                                                                 .palette
                                                                                 .surface
@@ -615,7 +617,7 @@ pub fn render_rivens_view(
                         rendered_rows
                     }),
                 );
-                virtual_scroll_viewport(list, &scroll_handle, &sb_theme, true).into_any_element()
+                virtual_scroll_viewport(list, &scroll_handle, &sb_theme, false).into_any_element()
             }
         }
         1 => {

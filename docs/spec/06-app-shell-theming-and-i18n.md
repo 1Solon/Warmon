@@ -1,28 +1,28 @@
-# GPUI Main App Shell, 17-View Navigation, Theming & Fluent i18n
+# GPUI Main App Shell, 16-View Navigation, Theming & Fluent i18n
 
 Architectural rationale is permanently recorded in [ADR-0006: GPUI Reactive App Shell, Native Two-Layer TOML Theming, and Compile-Time Fluent i18n](../adr/0006-gpui-reactive-shell-native-theming-and-fluent-i18n.md).
 
-## 1. Main Window Chrome, 17-View Navigation & Workspace Layouts
+## 1. Main Window Chrome, 16-View Navigation & Workspace Layouts
 
 - **Custom GPUI Titlebar:** Frameless window controls paired with a compact status strip surfacing:
   1. `warframe.market` presence selector pill (`Ingame` / `Online` / `Invisible` + hold timer),
   2. Live Inventory / `TelemetryHealth` / `NetworkHealth` / `Overlay Health` status indicator pill (opening `Settings → About` System Health on click),
   3. Global quick-search / Command Palette trigger (`Ctrl+K`),
   4. In-app **Notification History** bell (backed by `user.db::notification_log`).
-- **17-View Topology (15 Sidebar Views + 1 Embedded + 1 First-Run Wizard):**
-  - Collapsible (icon-only **Rail**), drag-resizable, user-reorderable/hideable/renameable left **Sidebar**: one flat list of **Nav Entries** (no group headings), by default in the order `Dashboard`, `Inventory` (embedding `Resources` as a sub-tab and `Everything` chip), `Foundry`, `Mastery`, `Stats`, `World`, `Syndicates`, `Market`, `Market Analysis`, `Relics`, `Wiki`, `Rivens`, `Run Analysis` (Arbitrations + Profit-Taker), `Missions`.
+- **16-View Topology (14 Sidebar Views + 1 Embedded + 1 First-Run Wizard):**
+  - Collapsible (icon-only **Rail**), drag-resizable, user-reorderable/hideable/renameable left **Sidebar**: one flat list of **Nav Entries** (no group headings), by default in the order `Dashboard`, `Inventory` (embedding `Resources` as a sub-tab and `Everything` chip), `Foundry`, `Mastery`, `Stats`, `World`, `Syndicates`, `Market`, `Market Analysis`, `Relics`, `Wiki`, `Rivens`, `Missions` *(the legacy `Run Analysis` view has been retired)*.
     - *Footer-pinned:* `Settings` and the collapse control.
   - `Setup` runs as a full-window first-run onboarding wizard (not a sidebar item; re-launchable non-destructively from Settings).
 - **Smart Landing Route & Navigation History:**
   - First launch opens `Setup`; subsequent launches open `Inventory` when an `InventorySource` is configured, or `World` when `InventorySource::None` (overrideable in Settings to `Dashboard` or *Last Active View*).
-  - Typed `Route` enum supports deep-link payloads (e.g., `Route::RunAnalysis { tab, run_id, node_filter }`, or cross-view jumps from detail Sheets to `Foundry` / `Relics` / `Market Browse`) with browser-style `Alt+Left` / `Alt+Right` (and mouse back/forward) route history.
+  - Typed `Route` enum supports deep-link payloads (e.g., cross-view jumps from detail Sheets to `Foundry` / `Relics` / `Market Browse`) with browser-style `Alt+Left` / `Alt+Right` (and mouse back/forward) route history.
 - **Structured Layouts & Workspaces (`workspaces.toml`):**
   - Multi-section views (`Dashboard`, `World`, `Market Analysis`) expose user-toggleable/reorderable sections and views with side panels (`Inventory` + `OrderBookPanel`, `Market` + `OrderBookPanel`) expose resizable splitters (no free-form 2D pixel grid).
   - Ships an implicit `Default` **Workspace** plus up to 20 named user **Workspaces** in `workspaces.toml` capturing sidebar order/visibility/collapse, section order/visibility, active filter presets, and open popouts (with a `restore_popouts_on_switch` toggle, default `true`).
 
 ## 2. View Mounting Lifecycle & Unified Inspector Host
 
-- **Lazy Mount & Retain:** Each of the 15 main views is lazily constructed on first visit and retained as a GPUI `Entity` across route switches — preserving scroll positions, search text, active sub-tabs, and multi-selection state — while releasing heavy transient payloads (modal crafting trees, Wiki `FTS5` query batches) when closed.
+- **Lazy Mount & Retain:** Each of the 14 main sidebar views is lazily constructed on first visit and retained as a GPUI `Entity` across route switches — preserving scroll positions, search text, active sub-tabs, and multi-selection state — while releasing heavy transient payloads (modal crafting trees, Wiki `FTS5` query batches) when closed.
 - **Unified Root-Level `Sheet` / `Dialog` Host (`gpui-kit::component::Root`):**
   - Right-hand slide-over **`Sheet`** for cross-view read/inspect workflows (`ItemDetail`, `RelicDetail`, `EnemyDetail`, `RivenDetail`) callable identically from any view or popout.
   - Centered **`Dialog`** for transactional/multi-step workflows (`OrderEditor`, `BulkSellWorkbench`, `RepriceOrders`, `OverlayPlacement`).
@@ -37,7 +37,7 @@ Architectural rationale is permanently recorded in [ADR-0006: GPUI Reactive App 
 ## 4. Popout Windows, System Tray, Single-Instance IPC & Safe Mode
 
 - **Whole-View & Curated Section Popouts:** First-class `gpui_kit::open_window` windows (wrapped in `Root`, observing the exact same `UiStore` entities) supporting:
-  - *Whole views* (`720×520` min): `World`, `Run Analysis`, `Market Alerts`.
+  - *Whole views* (`720×520` min): `World`, `Missions`, `Market Alerts`.
   - *Curated sections* (`360×280` min): Cycles, Fissures, Fissure Alerts, Invasions, Baro, Arbi Schedule, Dailies, Market Pulse / Analytics Charts, Stats Charts, Dashboard popoutable widgets.
 - **Minimal Popout Chrome & Platform-Honest Bounds:** Compact custom titlebar (target title, always-on-top pin toggle, "Jump to Main Window", close) with no sidebar/status bar. Restored main-window and popout bounds are clamped against currently connected monitors. Always-on-top pinning uses native `HWND_TOPMOST` (Windows) and `_NET_WM_STATE_ABOVE` (X11); on standard Wayland `xdg_toplevel` popouts, the pin toggle is disabled with an explanatory tooltip rather than silently faked.
 - **System Tray & `QuitMode::Explicit`:** Construct `tray-icon 0.28` (`ksni` backend on Linux, Win32 main-thread loop on Windows) at startup when supported (graceful no-op if a Linux DE lacks `StatusNotifierWatcher`). Default `close_to_tray = false`; when enabled, closing the main window hides/closes it while keeping overlays, telemetry, and WFM presence alive. Tray menu: *Show WarMon*, *WFM Presence* submenu, *Pause/Resume Overlays*, *Snooze Alerts*, *Quit* (`cx.quit()`).

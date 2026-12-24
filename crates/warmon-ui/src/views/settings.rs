@@ -1,13 +1,17 @@
 //! 6-category interactive `Settings` view (`General`, `Notifications`, `Inventory`, `Overlay`,
 //! `Appearance` with 1-click theme switcher & swatches, and `About` System Health matrix).
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    AnyElement, ClipboardItem, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, div, px,
 };
 use gpui_kit::assets::IconName;
 use warmon_app::{AlertsState, AppCommand, ConfigState, TelemetryState};
-use warmon_domain::{ContentDensity, GameDataLocale, InventorySource};
+use warmon_domain::{
+    AnchorCorner, ContentDensity, GameDataLocale, InventorySource, KIM_CHARACTERS, KimOptimizeMode,
+    KimRomanceGroup, OverlayRole,
+};
 
 use crate::components::{
     ButtonVariant, action_button, filter_chip, section_panel, status_pill,
@@ -299,6 +303,12 @@ pub fn render_settings_view(
         ))
         .into_any_element(),
         SettingsCategory::Overlay => {
+            let kim_role = cfg.overlay.roles.get(&OverlayRole::KimGuide);
+            let kim_enabled = kim_role.is_none_or(|r| r.enabled);
+            let kim_anchor = kim_role.map_or(AnchorCorner::TopRight, |r| r.anchor.corner);
+            let kim_visible = tel.kim_overlay.visible;
+            let kim_mode = cfg.config.kim_optimize_mode;
+
             let mut panel = section_panel(
                 theme,
                 IconName::Layers,
@@ -328,8 +338,373 @@ pub fn render_settings_view(
                     .child(status_pill(
                         format!("{} Overlay Roles", cfg.overlay.roles.len()),
                         theme.palette.muted,
-                    )),
+                    ))
+                    .child(if tel.kim_overlay.account_synced {
+                        let count = tel.kim_overlay.account_character_count.to_string();
+                        status_pill(
+                            i18n.tf(MsgKey::KimFlagsSynced, &[("count", &count)]),
+                            theme.palette.success,
+                        )
+                    } else {
+                        status_pill(
+                            i18n.t(MsgKey::KimFlagsSyncInventory).to_owned(),
+                            theme.palette.warning,
+                        )
+                    }),
             )
+            .child(toggle_row(
+                "set-kim-overlay-enabled",
+                i18n.t(MsgKey::KimSettingsTitle),
+                i18n.t(MsgKey::KimSettingsDesc),
+                kim_enabled,
+                true,
+                theme,
+                |this, cx| {
+                    this.update_overlay_config(
+                        |ov| {
+                            if let Some(role) = ov.roles.get_mut(&OverlayRole::KimGuide) {
+                                role.enabled = !role.enabled;
+                            }
+                        },
+                        cx,
+                    );
+                },
+                cx,
+            ))
+            .child({
+                let selected_targets = cfg.config.kim_romance_targets.clone();
+                let mut rom_panel = div()
+                    .p(px(14.0))
+                    .border_b_1()
+                    .border_color(theme.hairline_border())
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.palette.foreground.to_gpui_rgb())
+                                    .child(i18n.t(MsgKey::KimSettingsRomanceTargets).to_owned()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.palette.muted.to_gpui_rgb())
+                                    .child("Select up to one Protoframe per group (you can romance one Hex member and one Devil's Triad member concurrently). Prioritizes dating/flirt/polyamory paths for your target and keeps other members of the same group platonic."),
+                            ),
+                    );
+
+                for group in KimRomanceGroup::ALL {
+                    let group_selected = selected_targets.get(&group).cloned();
+                    let mut group_row = div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .w(px(160.0))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.palette.muted.to_gpui_rgb())
+                                .child(group.label()),
+                        )
+                        .child(
+                            filter_chip(
+                                format!("kim-romance-{}-none", group.short_label()),
+                                "None",
+                                None,
+                                group_selected.is_none(),
+                                theme,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.dispatch_app_command(
+                                    AppCommand::SetKimRomanceTarget {
+                                        group,
+                                        target: None,
+                                    },
+                                    cx,
+                                );
+                            })),
+                        );
+
+                    for meta in KIM_CHARACTERS
+                        .iter()
+                        .filter(|m| m.romance_group == Some(group))
+                    {
+                        let active = group_selected
+                            .as_deref()
+                            .is_some_and(|t| t.eq_ignore_ascii_case(meta.file_stem));
+                        let stem = meta.file_stem.to_owned();
+                        group_row = group_row.child(
+                            filter_chip(
+                                format!("kim-romance-{}", meta.file_stem),
+                                meta.display_name,
+                                None,
+                                active,
+                                theme,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.dispatch_app_command(
+                                    AppCommand::SetKimRomanceTarget {
+                                        group,
+                                        target: Some(stem.clone()),
+                                    },
+                                    cx,
+                                );
+                            })),
+                        );
+                    }
+
+                    rom_panel = rom_panel.child(group_row);
+                }
+
+                rom_panel
+            })
+            .child({
+                let next_mode = kim_mode.toggle();
+                toggle_row(
+                    "set-kim-romance-mode",
+                    "KIM Romance & Trust Tie-Breaker (Fallback)",
+                    "When no single Romance Target is selected, prefer trust/repair flags on Chemistry ties.",
+                    kim_mode == KimOptimizeMode::RomanceAndTrust,
+                    true,
+                    theme,
+                    move |this, cx| {
+                        this.dispatch_app_command(AppCommand::SetKimOptimizeMode(next_mode), cx);
+                    },
+                    cx,
+                )
+            })
+            .child({
+                let mut anchor_row = div()
+                    .p(px(14.0))
+                    .border_b_1()
+                    .border_color(theme.hairline_border())
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0));
+
+                let mut chips = div().flex().flex_row().flex_wrap().items_center().gap(px(6.0));
+                chips = chips.child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.palette.muted.to_gpui_rgb())
+                        .mr(px(4.0))
+                        .child("KIM Overlay Corner:"),
+                );
+                for (id, label, corner) in [
+                    ("kim-anchor-tr", "Top Right", AnchorCorner::TopRight),
+                    ("kim-anchor-tl", "Top Left", AnchorCorner::TopLeft),
+                    ("kim-anchor-br", "Bottom Right", AnchorCorner::BottomRight),
+                    ("kim-anchor-bl", "Bottom Left", AnchorCorner::BottomLeft),
+                ] {
+                    chips = chips.child(
+                        filter_chip(id, label, None, kim_anchor == corner, theme).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.update_overlay_config(
+                                    move |ov| {
+                                        if let Some(role) = ov.roles.get_mut(&OverlayRole::KimGuide)
+                                        {
+                                            role.anchor.corner = corner;
+                                        }
+                                    },
+                                    cx,
+                                );
+                            }),
+                        ),
+                    );
+                }
+
+                let test_btn = action_button(
+                    "set-kim-overlay-preview",
+                    if kim_visible {
+                        i18n.t(MsgKey::KimSettingsHidePreview)
+                    } else {
+                        i18n.t(MsgKey::KimSettingsPreview)
+                    },
+                    Some(if kim_visible {
+                        ui_icon(IconName::X, 13.0, theme.palette.foreground)
+                    } else {
+                        ui_icon(IconName::Sparkles, 13.0, theme.palette.background)
+                    }),
+                    if kim_visible {
+                        ButtonVariant::Secondary
+                    } else {
+                        ButtonVariant::Primary
+                    },
+                    theme,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if kim_visible {
+                        this.dispatch_app_command(AppCommand::DismissKimOverlay, cx);
+                    } else {
+                        this.dispatch_app_command(
+                            AppCommand::PreviewKimOverlay { convo_id: None },
+                            cx,
+                        );
+                    }
+                }));
+
+                anchor_row = anchor_row.child(chips).child(test_btn);
+                anchor_row
+            })
+            .child({
+                let selected_uuid = kim_role.and_then(|r| r.display_uuid.clone());
+                let displays = crate::kim_overlay::list_connected_displays(cx);
+                let mut mon_row = div()
+                    .p(px(14.0))
+                    .border_b_1()
+                    .border_color(theme.hairline_border())
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.palette.muted.to_gpui_rgb())
+                            .mr(px(4.0))
+                            .child("KIM Overlay Monitor:"),
+                    )
+                    .child(
+                        filter_chip(
+                            "kim-monitor-auto",
+                            "Auto (Primary)",
+                            None,
+                            selected_uuid.is_none(),
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.update_overlay_config(
+                                |ov| {
+                                    if let Some(role) = ov.roles.get_mut(&OverlayRole::KimGuide) {
+                                        role.display_uuid = None;
+                                    }
+                                },
+                                cx,
+                            );
+                        })),
+                    );
+                for (idx, disp) in displays.into_iter().enumerate() {
+                    let active = selected_uuid.as_deref() == Some(disp.uuid.as_str());
+                    let uuid_click = disp.uuid.clone();
+                    mon_row = mon_row.child(
+                        filter_chip(
+                            format!("kim-monitor-{idx}"),
+                            disp.label,
+                            None,
+                            active,
+                            theme,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let target_uuid = uuid_click.clone();
+                            this.update_overlay_config(
+                                move |ov| {
+                                    if let Some(role) = ov.roles.get_mut(&OverlayRole::KimGuide) {
+                                        role.display_uuid = Some(target_uuid);
+                                    }
+                                },
+                                cx,
+                            );
+                        })),
+                    );
+                }
+                mon_row
+            })
+            .when(cfg!(target_os = "linux"), |el| {
+                let rt_active = tel.telemetry_health.real_time_status == "Active";
+                let launch_opts = "PROTON_LOG=1 WINEDEBUG=-all,+debugstr %command%";
+                el.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .border_b_1()
+                        .border_color(theme.palette.border.to_gpui_rgb())
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.palette.foreground.to_gpui_rgb())
+                                                .child("Real-Time Telemetry (Proton)"),
+                                        )
+                                        .child(status_pill(
+                                            if rt_active {
+                                                "Instant (PROTON_LOG)".to_owned()
+                                            } else {
+                                                "Buffered EE.log (5–20s delay)".to_owned()
+                                            },
+                                            if rt_active {
+                                                theme.palette.success
+                                            } else {
+                                                theme.palette.warning
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.palette.muted.to_gpui_rgb())
+                                        .child(if rt_active {
+                                            "Streaming live OutputDebugString lines from steam-230410.log."
+                                        } else {
+                                            "Warframe buffers EE.log on disk. For instant overlay opens & steps, set Steam Launch Options to: PROTON_LOG=1 WINEDEBUG=-all,+debugstr %command%"
+                                        }),
+                                ),
+                        )
+                        .when(!rt_active, |row| {
+                            row.child(
+                                action_button(
+                                    "copy-proton-launch-opts",
+                                    "Copy Launch Options",
+                                    None,
+                                    ButtonVariant::Secondary,
+                                    theme,
+                                )
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            launch_opts.to_owned(),
+                                        ));
+                                        this.show_toast(
+                                            format!("Copied Steam Launch Options: {launch_opts}"),
+                                            cx,
+                                        );
+                                    }),
+                                ),
+                            )
+                        }),
+                )
+            })
             .child(toggle_row(
                 "set-ocr-debug",
                 "Save OCR Debug ROI Crops (Auto-Purged)",
@@ -383,6 +758,7 @@ pub fn render_settings_view(
                         .gap(px(8.0))
                         .w(px(210.0))
                         .p(px(12.0))
+                        .rounded(theme.radius_md())
                         .bg(p.palette.background.to_gpui_rgb())
                         .border_1()
                         .border_color(if active {
@@ -421,13 +797,29 @@ pub fn render_settings_view(
                                 .child(
                                     div()
                                         .size(px(18.0))
+                                        .rounded(theme.radius_xs())
                                         .bg(p.palette.surface.to_gpui_rgb())
                                         .border_1()
                                         .border_color(p.palette.border.to_gpui_rgb()),
                                 )
-                                .child(div().size(px(18.0)).bg(p.palette.primary.to_gpui_rgb()))
-                                .child(div().size(px(18.0)).bg(p.palette.accent.to_gpui_rgb()))
-                                .child(div().size(px(18.0)).bg(p.palette.success.to_gpui_rgb())),
+                                .child(
+                                    div()
+                                        .size(px(18.0))
+                                        .rounded(theme.radius_xs())
+                                        .bg(p.palette.primary.to_gpui_rgb()),
+                                )
+                                .child(
+                                    div()
+                                        .size(px(18.0))
+                                        .rounded(theme.radius_xs())
+                                        .bg(p.palette.accent.to_gpui_rgb()),
+                                )
+                                .child(
+                                    div()
+                                        .size(px(18.0))
+                                        .rounded(theme.radius_xs())
+                                        .bg(p.palette.success.to_gpui_rgb()),
+                                ),
                         ),
                 );
             }
@@ -455,7 +847,7 @@ pub fn render_settings_view(
                 density_row = density_row.child(
                     filter_chip(format!("density-{lbl}"), lbl, None, active, theme).on_click(
                         cx.listener(move |this, _, _, cx| {
-                            this.update_config_field(|c| c.density = d, cx);
+                            this.update_config_field(move |c| c.density = d, cx);
                         }),
                     ),
                 );

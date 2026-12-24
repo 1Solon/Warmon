@@ -16,6 +16,7 @@ use warmon_domain::passes_debug_line_gate;
 use crate::PlatformError;
 use crate::mem_scan::{
     chunk_has_authz_marker, extract_best_authz_token, extract_inventory_json_from_slice,
+    find_inventory_sync_marker,
 };
 use crate::traits::{
     AudioPlayer, CUSTOM_SOUND_MAX_BYTES, CaptureTransportKind, CapturedRgbaFrame,
@@ -27,7 +28,10 @@ use crate::traits::{
 const MAX_REGION_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const AUTHZ_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 const CHUNK_OVERLAP_BYTES: usize = 4096;
-const SCAN_BUDGET: Duration = Duration::from_secs(2);
+const AUTHZ_SCAN_BUDGET: Duration = Duration::from_secs(10);
+const HEAP_SCAN_BUDGET: Duration = Duration::from_secs(2);
+const HEAP_WINDOW_BEFORE_BYTES: u64 = 8 * 1024 * 1024;
+const HEAP_WINDOW_AFTER_BYTES: u64 = 1024 * 1024;
 const PROTON_MAX_CHUNK: usize = 256 * 1024;
 
 #[derive(Debug, Default)]
@@ -224,6 +228,7 @@ impl LinuxMemoryReader {
         deadline: Instant,
     ) -> Result<GameAuthToken, MemoryReadError> {
         let mut collected_chunks: Vec<Vec<u8>> = Vec::new();
+        let mut scratch = vec![0u8; AUTHZ_CHUNK_BYTES];
         for reg in regions {
             if Instant::now() >= deadline {
                 break;
@@ -239,14 +244,13 @@ impl LinuxMemoryReader {
                 if mem.seek(SeekFrom::Start(addr)).is_err() {
                     break;
                 }
-                let mut buf = vec![0u8; to_read];
-                match mem.read(&mut buf) {
+                match mem.read(&mut scratch[..to_read]) {
                     Ok(n) if n > 0 => {
-                        buf.truncate(n);
-                        if chunk_has_authz_marker(&buf) {
-                            collected_chunks.push(buf);
+                        let slice = &scratch[..n];
+                        if chunk_has_authz_marker(slice) {
+                            collected_chunks.push(slice.to_vec());
                         }
-                        if n <= CHUNK_OVERLAP_BYTES {
+                        if addr.saturating_add(n as u64) >= reg.end || n <= CHUNK_OVERLAP_BYTES {
                             break;
                         }
                         addr = addr.saturating_add((n - CHUNK_OVERLAP_BYTES) as u64);
@@ -263,13 +267,24 @@ impl LinuxMemoryReader {
 impl GameMemoryReader for LinuxMemoryReader {
     fn read_authz(&self, pid: u32) -> Result<GameAuthToken, MemoryReadError> {
         let (regions, mut mem) = Self::open_proc_mem(pid)?;
-        let deadline = Instant::now() + SCAN_BUDGET;
         // Pass 1: anonymous `rw-p` mappings.
-        match Self::scan_regions_for_authz(pid, &mut mem, &regions, true, deadline) {
+        match Self::scan_regions_for_authz(
+            pid,
+            &mut mem,
+            &regions,
+            true,
+            Instant::now() + AUTHZ_SCAN_BUDGET,
+        ) {
             Ok(tok) => Ok(tok),
             Err(MemoryReadError::TokenNotFound) => {
-                // Pass 2: widen to private file-backed `rw-p` mappings.
-                Self::scan_regions_for_authz(pid, &mut mem, &regions, false, deadline)
+                // Pass 2: widen to private file-backed `rw-p` mappings with a fresh budget.
+                Self::scan_regions_for_authz(
+                    pid,
+                    &mut mem,
+                    &regions,
+                    false,
+                    Instant::now() + AUTHZ_SCAN_BUDGET,
+                )
             }
             Err(other) => Err(other),
         }
@@ -277,24 +292,50 @@ impl GameMemoryReader for LinuxMemoryReader {
 
     fn read_resident_inventory(&self, pid: u32) -> Result<Vec<u8>, MemoryReadError> {
         let (regions, mut mem) = Self::open_proc_mem(pid)?;
-        let deadline = Instant::now() + SCAN_BUDGET;
+        let deadline = Instant::now() + HEAP_SCAN_BUDGET;
+        let mut scratch = vec![0u8; AUTHZ_CHUNK_BYTES];
         for reg in regions.iter().filter(|r| r.anonymous) {
             if Instant::now() >= deadline {
                 break;
             }
-            let len = usize::try_from(reg.end - reg.start).unwrap_or(0);
-            if len == 0 || len > 64 * 1024 * 1024 {
-                continue;
-            }
-            if mem.seek(SeekFrom::Start(reg.start)).is_err() {
-                continue;
-            }
-            let mut buf = vec![0u8; len];
-            if let Ok(n) = mem.read(&mut buf)
-                && n > 0
-                && let Ok(json) = extract_inventory_json_from_slice(&buf[..n])
-            {
-                return Ok(json);
+            let mut addr = reg.start;
+            while addr < reg.end && Instant::now() < deadline {
+                let to_read = usize::try_from(reg.end - addr)
+                    .unwrap_or(AUTHZ_CHUNK_BYTES)
+                    .min(AUTHZ_CHUNK_BYTES);
+                if mem.seek(SeekFrom::Start(addr)).is_err() {
+                    break;
+                }
+                match mem.read(&mut scratch[..to_read]) {
+                    Ok(n) if n > 0 => {
+                        if let Some(rel) = find_inventory_sync_marker(&scratch[..n]) {
+                            let marker_addr = addr.saturating_add(rel as u64);
+                            let win_start = marker_addr
+                                .saturating_sub(HEAP_WINDOW_BEFORE_BYTES)
+                                .max(reg.start);
+                            let win_end = marker_addr
+                                .saturating_add(HEAP_WINDOW_AFTER_BYTES)
+                                .min(reg.end);
+                            let win_len =
+                                usize::try_from(win_end.saturating_sub(win_start)).unwrap_or(0);
+                            if win_len > 0 && mem.seek(SeekFrom::Start(win_start)).is_ok() {
+                                let mut window = vec![0u8; win_len];
+                                if let Ok(wn) = mem.read(&mut window)
+                                    && wn > 0
+                                    && let Ok(json) =
+                                        extract_inventory_json_from_slice(&window[..wn])
+                                {
+                                    return Ok(json);
+                                }
+                            }
+                        }
+                        if addr.saturating_add(n as u64) >= reg.end || n <= CHUNK_OVERLAP_BYTES {
+                            break;
+                        }
+                        addr = addr.saturating_add((n - CHUNK_OVERLAP_BYTES) as u64);
+                    }
+                    _ => break,
+                }
             }
         }
         Err(MemoryReadError::SnapshotNotFound)
@@ -311,13 +352,20 @@ fn classify_proc_io_error(err: &std::io::Error) -> MemoryReadError {
 
 /// Parse a `PROTON_LOG=1` `OutputDebugString[AW]` line, unescaping C escapes and **dropping**
 /// Wine-truncated `...` lines so authoritative `EE.log` handles full multi-line trade dialogs.
+///
+/// Handles both Wine `+debugstr` (`OutputDebugStringA "..."`) and parenthesized
+/// (`OutputDebugStringA("...")`) trace formats.
 pub fn parse_proton_debug_line(raw: &str) -> Option<String> {
     let idx = raw
-        .find("OutputDebugStringA(")
-        .or_else(|| raw.find("OutputDebugStringW("))?;
-    let after = &raw[idx..];
-    let first_quote = after.find('"')?;
-    let rest = &after[first_quote + 1..];
+        .find("OutputDebugStringA")
+        .or_else(|| raw.find("OutputDebugStringW"))?;
+    let after = &raw[idx + "OutputDebugStringA".len()..];
+    let after_delim = after.trim_start();
+    let after_open = after_delim
+        .strip_prefix('(')
+        .unwrap_or(after_delim)
+        .trim_start();
+    let rest = after_open.strip_prefix('"')?;
     // Wine truncates long OutputDebugString payloads with trailing `"..."` or `...` outside quote.
     if rest.ends_with("...)") || rest.contains("\"...\"") || rest.trim_end().ends_with("...") {
         return None;
@@ -340,10 +388,17 @@ pub fn parse_proton_debug_line(raw: &str) -> Option<String> {
     Some(trimmed)
 }
 
+/// Maximum age of an untouched Proton debug log file before `is_available()` treats it as stale.
+const PROTON_LIVENESS_WINDOW_SECS: u64 = 600;
+
 #[derive(Debug)]
 struct ProtonTailState {
+    enabled: bool,
     path: Option<PathBuf>,
     offset: u64,
+    inode: Option<u64>,
+    partial: Vec<u8>,
+    last_activity: Option<std::time::SystemTime>,
 }
 
 pub struct LinuxProtonDebugStream {
@@ -352,107 +407,278 @@ pub struct LinuxProtonDebugStream {
 
 impl LinuxProtonDebugStream {
     pub fn new(override_path: Option<PathBuf>) -> Self {
-        let path = override_path
-            .or_else(|| std::env::var_os("WARMON_PROTON_LOG").map(PathBuf::from))
-            .or_else(|| {
-                std::env::var_os("HOME").map(|h| PathBuf::from(h).join("steam-230410.log"))
-            });
-        let offset = path
+        Self::new_when_enabled(true, override_path)
+    }
+
+    pub fn new_when_enabled(enabled: bool, override_path: Option<PathBuf>) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let path = if enabled {
+            override_path
+                .or_else(|| std::env::var_os("WARMON_PROTON_LOG").map(PathBuf::from))
+                .or_else(|| {
+                    std::env::var_os("PROTON_LOG_DIR")
+                        .map(|d| PathBuf::from(d).join("steam-230410.log"))
+                })
+                .or_else(|| {
+                    std::env::var_os("HOME").map(|h| PathBuf::from(h).join("steam-230410.log"))
+                })
+        } else {
+            None
+        };
+        let (offset, inode, last_activity) = path
             .as_ref()
             .and_then(|p| fs::metadata(p).ok())
-            .map_or(0, |m| m.len());
+            .map_or((0, None, None), |m| {
+                let fresh = m.modified().ok().filter(|t| is_within_liveness_window(*t));
+                (m.len(), Some(m.ino()), fresh)
+            });
         Self {
-            state: Mutex::new(ProtonTailState { path, offset }),
+            state: Mutex::new(ProtonTailState {
+                enabled,
+                path,
+                offset,
+                inode,
+                partial: Vec::new(),
+                last_activity,
+            }),
         }
     }
 }
 
+fn is_within_liveness_window(modified: std::time::SystemTime) -> bool {
+    std::time::SystemTime::now()
+        .duration_since(modified)
+        .map_or(true, |age| age.as_secs() <= PROTON_LIVENESS_WINDOW_SECS)
+}
+
 impl DebugStreamSource for LinuxProtonDebugStream {
     fn is_available(&self) -> bool {
-        self.state
-            .lock()
-            .ok()
-            .and_then(|g| g.path.as_ref().map(|p| p.exists()))
-            .unwrap_or(false)
+        let Ok(guard) = self.state.lock() else {
+            return false;
+        };
+        if !guard.enabled {
+            return false;
+        }
+        let Some(ref path) = guard.path else {
+            return false;
+        };
+        let Ok(meta) = fs::metadata(path) else {
+            return false;
+        };
+        if let Some(last) = guard.last_activity
+            && is_within_liveness_window(last)
+        {
+            return true;
+        }
+        meta.modified().is_ok_and(is_within_liveness_window)
     }
 
     fn poll_lines(&self) -> Vec<String> {
+        use std::os::unix::fs::MetadataExt as _;
+
         let Ok(mut guard) = self.state.lock() else {
             return Vec::new();
         };
+        let guard = &mut *guard;
+        if !guard.enabled {
+            return Vec::new();
+        }
         let Some(ref path) = guard.path else {
             return Vec::new();
         };
+        let Ok(meta) = fs::metadata(path) else {
+            guard.last_activity = None;
+            return Vec::new();
+        };
+        let ino = meta.ino();
+        let len = meta.len();
+        if guard.inode != Some(ino) || len < guard.offset {
+            guard.inode = Some(ino);
+            guard.offset = 0;
+            guard.partial.clear();
+        }
+        if len == guard.offset {
+            return Vec::new();
+        }
         let Ok(mut file) = File::open(path) else {
             return Vec::new();
         };
-        let Ok(meta) = file.metadata() else {
-            return Vec::new();
-        };
-        if meta.len() < guard.offset {
-            guard.offset = 0;
-        }
-        if meta.len() == guard.offset {
-            return Vec::new();
-        }
         if file.seek(SeekFrom::Start(guard.offset)).is_err() {
             return Vec::new();
         }
-        let to_read = usize::try_from(meta.len() - guard.offset)
+        let to_read = usize::try_from(len - guard.offset)
             .unwrap_or(PROTON_MAX_CHUNK)
             .min(PROTON_MAX_CHUNK);
         let mut buf = vec![0u8; to_read];
         let Ok(n) = file.read(&mut buf) else {
             return Vec::new();
         };
+        if n == 0 {
+            return Vec::new();
+        }
         guard.offset += n as u64;
-        let text = String::from_utf8_lossy(&buf[..n]);
-        text.lines().filter_map(parse_proton_debug_line).collect()
+        guard.last_activity = Some(std::time::SystemTime::now());
+        guard.partial.extend_from_slice(&buf[..n]);
+
+        let mut out = Vec::new();
+        while let Some(nl) = guard.partial.iter().position(|&b| b == b'\n') {
+            let raw_line: Vec<u8> = guard.partial.drain(..=nl).collect();
+            let text = String::from_utf8_lossy(&raw_line);
+            if let Some(parsed) = parse_proton_debug_line(text.trim_end_matches(['\r', '\n'])) {
+                out.push(parsed);
+            }
+        }
+        out
     }
 }
 
-/// Linux SecretStore backed by a `0600` user-private keyring store under `$XDG_DATA_HOME/warmon-keyring`.
+/// Linux `SecretStore` backed by the OS Secret Service (`secret-tool` / `libsecret`) or explicit
+/// non-persisted in-memory session storage. Never writes plaintext secrets to disk.
 pub struct LinuxSecretStore {
-    dir: PathBuf,
+    backend: LinuxSecretBackend,
+}
+
+enum LinuxSecretBackend {
+    SystemKeyring,
+    SessionMemory(Mutex<std::collections::HashMap<String, String>>),
+}
+
+impl Default for LinuxSecretStore {
+    fn default() -> Self {
+        Self::new_system()
+    }
 }
 
 impl LinuxSecretStore {
-    pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+    /// Use the desktop OS Secret Service (`secret-tool` / `libsecret`). Returns
+    /// `PlatformError::Unsupported` if no Secret Service keyring is available.
+    pub fn new_system() -> Self {
+        Self {
+            backend: LinuxSecretBackend::SystemKeyring,
+        }
     }
 
-    fn key_file(&self, key: &str) -> PathBuf {
-        use sha2::{Digest, Sha256};
-        let h = hex::encode(Sha256::digest(key.as_bytes()));
-        self.dir.join(format!("{h}.secret"))
+    /// Explicit, non-persisted in-memory session storage for environments without an OS keyring.
+    pub fn new_session_only() -> Self {
+        Self {
+            backend: LinuxSecretBackend::SessionMemory(
+                Mutex::new(std::collections::HashMap::new()),
+            ),
+        }
     }
 }
 
 impl SecretStore for LinuxSecretStore {
     fn get_secret(&self, key: &str) -> Result<Option<String>, PlatformError> {
-        let path = self.key_file(key);
-        if !path.exists() {
-            return Ok(None);
+        match &self.backend {
+            LinuxSecretBackend::SessionMemory(map) => {
+                let guard = map.lock().map_err(|_| {
+                    PlatformError::Ipc("session secret store mutex poisoned".into())
+                })?;
+                Ok(guard.get(key).cloned())
+            }
+            LinuxSecretBackend::SystemKeyring => {
+                let output = std::process::Command::new("secret-tool")
+                    .args(["lookup", "application", "warmon", "account", key])
+                    .output()
+                    .map_err(|e| {
+                        PlatformError::Unsupported(format!(
+                            "Linux OS keyring (secret-tool) unavailable: {e}"
+                        ))
+                    })?;
+                if output.status.success() {
+                    let val = String::from_utf8_lossy(&output.stdout)
+                        .trim_end_matches(['\r', '\n'])
+                        .to_owned();
+                    Ok(Some(val))
+                } else if output.status.code() == Some(1) && output.stderr.is_empty() {
+                    Ok(None)
+                } else {
+                    Err(PlatformError::Unsupported(format!(
+                        "Linux OS keyring lookup failed: {}",
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    )))
+                }
+            }
         }
-        Ok(Some(fs::read_to_string(path)?))
     }
 
     fn set_secret(&self, key: &str, value: &str) -> Result<(), PlatformError> {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::create_dir_all(&self.dir)?;
-        let _ = fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700));
-        let path = self.key_file(key);
-        fs::write(&path, value)?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-        Ok(())
+        use std::io::Write as _;
+        use std::process::Stdio;
+        match &self.backend {
+            LinuxSecretBackend::SessionMemory(map) => {
+                let mut guard = map.lock().map_err(|_| {
+                    PlatformError::Ipc("session secret store mutex poisoned".into())
+                })?;
+                guard.insert(key.to_owned(), value.to_owned());
+                Ok(())
+            }
+            LinuxSecretBackend::SystemKeyring => {
+                let mut child = std::process::Command::new("secret-tool")
+                    .args([
+                        "store",
+                        "--label",
+                        &format!("WarMon ({key})"),
+                        "application",
+                        "warmon",
+                        "account",
+                        key,
+                    ])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .map_err(|e| {
+                        PlatformError::Unsupported(format!(
+                            "Linux OS keyring (secret-tool) unavailable; refusing plaintext storage: {e}"
+                        ))
+                    })?;
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin.write_all(value.as_bytes())?;
+                }
+                let output = child.wait_with_output()?;
+                if output.status.success() {
+                    Ok(())
+                } else {
+                    Err(PlatformError::Unsupported(format!(
+                        "Linux OS keyring store failed: {}",
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    )))
+                }
+            }
+        }
     }
 
     fn delete_secret(&self, key: &str) -> Result<(), PlatformError> {
-        let path = self.key_file(key);
-        if path.exists() {
-            fs::remove_file(path)?;
+        match &self.backend {
+            LinuxSecretBackend::SessionMemory(map) => {
+                let mut guard = map.lock().map_err(|_| {
+                    PlatformError::Ipc("session secret store mutex poisoned".into())
+                })?;
+                guard.remove(key);
+                Ok(())
+            }
+            LinuxSecretBackend::SystemKeyring => {
+                let output = std::process::Command::new("secret-tool")
+                    .args(["clear", "application", "warmon", "account", key])
+                    .output()
+                    .map_err(|e| {
+                        PlatformError::Unsupported(format!(
+                            "Linux OS keyring (secret-tool) unavailable: {e}"
+                        ))
+                    })?;
+                if output.status.success() {
+                    Ok(())
+                } else {
+                    Err(PlatformError::Unsupported(format!(
+                        "Linux OS keyring delete failed: {}",
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    )))
+                }
+            }
         }
-        Ok(())
     }
 }
 
@@ -724,7 +950,53 @@ mod tests {
         let parsed = parse_proton_debug_line(full).expect("valid line");
         assert!(parsed.contains("Whisper from Tenno"));
 
+        // Modern Wine `+debugstr` format omits parentheses around the quoted string.
+        let debugstr_kim = r#"28254.461:0123:0456:trace:debugstr:OutputDebugStringA "28254.461 Sys [Info]: Starting dialogue QuincyRank3Convo2\r\n""#;
+        let parsed_kim = parse_proton_debug_line(debugstr_kim).expect("valid +debugstr KIM line");
+        assert_eq!(
+            parsed_kim,
+            "28254.461 Sys [Info]: Starting dialogue QuincyRank3Convo2"
+        );
+
         let truncated = r#"1234.5:trace:module:OutputDebugStringA("20.000 Script [Info]: Are you sure you want to accept this trade?...")"#;
         assert!(parse_proton_debug_line(truncated).is_none());
+    }
+
+    #[test]
+    fn proton_debug_stream_tracks_disabled_missing_and_resumed_liveness() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let log_path = tmp.path().join("steam-230410.log");
+
+        // Disabled stream is never available.
+        let disabled = LinuxProtonDebugStream::new_when_enabled(false, Some(log_path.clone()));
+        assert!(!disabled.is_available());
+        assert_eq!(disabled.poll_lines(), Vec::<String>::new());
+
+        // Missing file is not available.
+        let stream = LinuxProtonDebugStream::new_when_enabled(true, Some(log_path.clone()));
+        assert!(!stream.is_available());
+
+        // Creating and appending a fresh line makes it available and returns the parsed event.
+        fs::write(
+            &log_path,
+            "1234.5:trace:module:OutputDebugStringA(\"10.000 Script [Info]: Whisper from Tenno: hi\\r\\n\")\n",
+        )
+        .expect("write log");
+        let lines = stream.poll_lines();
+        assert_eq!(lines.len(), 1);
+        assert!(stream.is_available());
+    }
+
+    #[test]
+    fn linux_session_secret_store_stays_in_memory() {
+        let store = LinuxSecretStore::new_session_only();
+        assert_eq!(store.get_secret("wfm").expect("get empty"), None);
+        store.set_secret("wfm", "token123").expect("set");
+        assert_eq!(
+            store.get_secret("wfm").expect("get set"),
+            Some("token123".to_owned())
+        );
+        store.delete_secret("wfm").expect("del");
+        assert_eq!(store.get_secret("wfm").expect("get del"), None);
     }
 }

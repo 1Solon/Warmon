@@ -17,16 +17,16 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
 use windows::Win32::Security::Credentials::{
     CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
     CredWriteW,
 };
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Memory::{
-    FILE_MAP_READ, MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, MapViewOfFile,
-    OpenFileMappingW, PAGE_GUARD, PAGE_NOACCESS, PAGE_NOCACHE, PAGE_READWRITE, PAGE_WRITECOMBINE,
-    UnmapViewOfFile, VirtualQueryEx,
+    CreateFileMappingW, FILE_MAP_READ, MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION,
+    MapViewOfFile, OpenFileMappingW, PAGE_GUARD, PAGE_NOACCESS, PAGE_NOCACHE, PAGE_READWRITE,
+    PAGE_WRITECOMBINE, UnmapViewOfFile, VirtualQueryEx,
 };
 use windows::Win32::System::ProcessStatus::{
     EnumProcesses, K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
@@ -317,33 +317,41 @@ impl GameMemoryReader for WindowsMemoryReader {
 /// Two-phase `THREAD_PRIORITY_HIGHEST` Windows `DBWIN_BUFFER` listener (`ADR-0002`).
 pub struct WindowsDbwinStream {
     stop_flag: Arc<AtomicBool>,
+    active: Arc<AtomicBool>,
     buffer: Arc<Mutex<Vec<String>>>,
 }
 
 impl WindowsDbwinStream {
     pub fn start_when_enabled(enabled: bool, target_pid: Option<u32>) -> Self {
         let stop_flag = Arc::new(AtomicBool::new(!enabled));
+        let active = Arc::new(AtomicBool::new(false));
         let buffer = Arc::new(Mutex::new(Vec::new()));
         if enabled && std::env::var_os("WARMON_DISABLE_DBWIN").is_none() && target_pid.is_some() {
             let stop_clone = Arc::clone(&stop_flag);
+            let active_clone = Arc::clone(&active);
             let buf_clone = Arc::clone(&buffer);
             let _ = std::thread::Builder::new()
                 .name("warmon-dbwin".to_owned())
-                .spawn(move || run_dbwin_loop(&stop_clone, &buf_clone, target_pid));
+                .spawn(move || run_dbwin_loop(&stop_clone, &active_clone, &buf_clone, target_pid));
         }
-        Self { stop_flag, buffer }
+        Self {
+            stop_flag,
+            active,
+            buffer,
+        }
     }
 }
 
 impl Drop for WindowsDbwinStream {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
+        self.active.store(false, Ordering::SeqCst);
     }
 }
 
 impl DebugStreamSource for WindowsDbwinStream {
     fn is_available(&self) -> bool {
-        !self.stop_flag.load(Ordering::SeqCst)
+        self.active.load(Ordering::SeqCst) && !self.stop_flag.load(Ordering::SeqCst)
     }
 
     fn poll_lines(&self) -> Vec<String> {
@@ -357,7 +365,12 @@ fn wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn run_dbwin_loop(stop: &AtomicBool, out: &Mutex<Vec<String>>, target_pid: Option<u32>) {
+fn run_dbwin_loop(
+    stop: &AtomicBool,
+    active: &AtomicBool,
+    out: &Mutex<Vec<String>>,
+    target_pid: Option<u32>,
+) {
     let ready_name = wide_null("DBWIN_BUFFER_READY");
     let data_name = wide_null("DBWIN_DATA_READY");
     let map_name = wide_null("DBWIN_BUFFER");
@@ -373,8 +386,16 @@ fn run_dbwin_loop(stop: &AtomicBool, out: &Mutex<Vec<String>>, target_pid: Optio
             let _ = CloseHandle(ready_ev);
             return;
         };
-        let Ok(mapping) = OpenFileMappingW(FILE_MAP_READ.0, false, PCWSTR(map_name.as_ptr()))
-        else {
+        let mapping = CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            None,
+            PAGE_READWRITE,
+            0,
+            DBWIN_BUF_SIZE as u32,
+            PCWSTR(map_name.as_ptr()),
+        )
+        .or_else(|_| OpenFileMappingW(FILE_MAP_READ.0, false, PCWSTR(map_name.as_ptr())));
+        let Ok(mapping) = mapping else {
             let _ = CloseHandle(data_ev);
             let _ = CloseHandle(ready_ev);
             return;
@@ -388,6 +409,7 @@ fn run_dbwin_loop(stop: &AtomicBool, out: &Mutex<Vec<String>>, target_pid: Optio
         }
 
         let mut local_copy = [0u8; DBWIN_BUF_SIZE];
+        active.store(true, Ordering::SeqCst);
         let _ = SetEvent(ready_ev);
 
         while !stop.load(Ordering::Relaxed) {
@@ -429,6 +451,7 @@ fn run_dbwin_loop(stop: &AtomicBool, out: &Mutex<Vec<String>>, target_pid: Optio
             }
         }
 
+        active.store(false, Ordering::SeqCst);
         let _ = SetEvent(ready_ev);
         let _ = UnmapViewOfFile(view);
         let _ = CloseHandle(mapping);

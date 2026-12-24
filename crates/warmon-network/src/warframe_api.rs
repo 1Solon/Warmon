@@ -132,14 +132,10 @@ impl WarframeApiClient {
             if !resp.status().is_success() {
                 continue;
             }
-            let bytes = resp.bytes().await?;
-            if bytes.len() > MAX_INVENTORY_HTTP_BYTES {
-                return Err(NetworkError::Upstream {
-                    status: 200,
-                    message: "DE inventory.php response exceeded 16 MiB cap".to_owned(),
-                });
-            }
-            return Ok(bytes.to_vec());
+            let bytes =
+                crate::read_response_bounded(resp, MAX_INVENTORY_HTTP_BYTES, "DE inventory.php")
+                    .await?;
+            return Ok(bytes);
         }
         Err(NetworkError::Upstream {
             status: 503,
@@ -180,16 +176,15 @@ impl WarframeApiClient {
                 message: "DE getProfileViewingData.php failed".to_owned(),
             });
         }
-        let bytes = resp.bytes().await?;
-        if bytes.len() > MAX_PROFILE_HTTP_BYTES {
-            return Err(NetworkError::Upstream {
-                status: 200,
-                message: "DE profile response exceeded 40 MiB cap".to_owned(),
-            });
-        }
+        let bytes = crate::read_response_bounded(
+            resp,
+            MAX_PROFILE_HTTP_BYTES,
+            "DE getProfileViewingData.php",
+        )
+        .await?;
         if let Ok(mut guard) = self.last_profile_fetch_ms.lock() {
             *guard = Some(now);
         }
-        Ok(bytes.to_vec())
+        Ok(bytes)
     }
 }

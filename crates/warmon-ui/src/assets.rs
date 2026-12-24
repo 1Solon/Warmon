@@ -28,7 +28,6 @@ const NAV_ICONS: &[(&str, &[u8])] = &[
     nav_asset!("relics.png"),
     nav_asset!("wiki.png"),
     nav_asset!("rivens.png"),
-    nav_asset!("run_analysis.png"),
     nav_asset!("missions.png"),
     nav_asset!("settings.png"),
     nav_asset!("warframe_w.svg"),

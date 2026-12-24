@@ -10,7 +10,6 @@ nav-market-analysis = Market Analysis
 nav-world = World
 nav-syndicates = Syndicates
 nav-missions = Missions
-nav-run-analysis = Run Analysis
 nav-stats = Stats
 nav-wiki = Wiki
 nav-settings = Settings

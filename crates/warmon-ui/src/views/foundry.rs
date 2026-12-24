@@ -30,8 +30,8 @@ use crate::components::{
     ButtonVariant, InspectorTarget, anchored_popover, compact_action_button, dismiss_backdrop,
     empty_state_panel, format_compact, format_countdown, game_icon, ghost_tab, header_stat,
     header_stats_row, icon_button, item_artwork, popover_check_row, popover_header,
-    responsive_grid_columns, section_panel_with_icon, status_pill, subtle_tag, toolbar_button,
-    toolbar_row, ui_icon, view_header, virtual_scroll_viewport,
+    resolve_item_icon, responsive_grid_columns, section_panel_with_icon, status_pill, subtle_tag,
+    toolbar_button, toolbar_row, ui_icon, view_header, virtual_scroll_viewport,
 };
 use crate::i18n::{I18n, MsgKey};
 use crate::image_cache::WarMonImageCache;
@@ -286,10 +286,10 @@ fn build_foundry_cache(
         let mut components = Vec::new();
         if let Some(rec) = recipe {
             let bp_owned = pool.get(&rec.recipe_path).copied().unwrap_or(0);
-            let bp_art = if catalog.local_icon_for(rec.recipe_path.as_str()).is_some() {
-                rec.recipe_path.as_str().to_owned()
-            } else {
+            let bp_art = if catalog.lookup_icon_sources(rec.recipe_path.as_str()) == (None, None) {
                 path_str.to_owned()
+            } else {
+                rec.recipe_path.as_str().to_owned()
             };
             let main_bp_relic = owned_relic_rewards.contains(&format!("{name_low} blueprint"));
             components.push(FoundryComponentSlot {
@@ -312,10 +312,10 @@ fn build_foundry_cache(
                 let sub_crafting = pending_by_path.get(ing_str).copied().or_else(|| {
                     sub_rec.and_then(|sr| pending_by_path.get(sr.recipe_path.as_str()).copied())
                 });
-                let art_path = if catalog.local_icon_for(ing_str).is_some() {
+                let art_path = if catalog.lookup_icon_sources(ing_str) != (None, None) {
                     ing_str.to_owned()
                 } else if let Some(sr) = sub_rec
-                    && catalog.local_icon_for(sr.recipe_path.as_str()).is_some()
+                    && catalog.lookup_icon_sources(sr.recipe_path.as_str()) != (None, None)
                 {
                     sr.recipe_path.as_str().to_owned()
                 } else {
@@ -668,7 +668,7 @@ pub fn render_foundry_view(
                 continue;
             }
             let path_str = p.internal_path.as_str();
-            let art_path_str = if catalog.local_icon_for(path_str).is_some() {
+            let art_path_str = if catalog.lookup_icon_sources(path_str) != (None, None) {
                 path_str
             } else if let Some(rec) = catalog
                 .recipes
@@ -679,9 +679,6 @@ pub fn render_foundry_view(
             } else {
                 path_str
             };
-            if catalog.local_icon_for(art_path_str).is_none() {
-                missing_icons.push(art_path_str.to_owned());
-            }
             let name = catalog.display_name_for(path_str);
             let inspect_path = p.internal_path.clone();
             let inspect_item = catalog.lookup_item(path_str).cloned();
@@ -696,6 +693,7 @@ pub fn render_foundry_view(
                     .gap(px(10.0))
                     .w(px(262.0))
                     .p(px(9.0))
+                    .rounded(theme.radius_sm())
                     .bg(theme.bg_deep().to_gpui_rgb())
                     .border_1()
                     .border_color(if ready {
@@ -720,6 +718,7 @@ pub fn render_foundry_view(
                         "Blueprint",
                         42.0,
                         theme,
+                        &mut missing_icons,
                     ))
                     .child(
                         div()
@@ -886,7 +885,7 @@ pub fn render_foundry_view(
                 rendered_rows
             }),
         );
-        virtual_scroll_viewport(list, &scroll_handle, &sb_theme, true).into_any_element()
+        virtual_scroll_viewport(list, &scroll_handle, &sb_theme, false).into_any_element()
     };
 
     let mut root = div()
@@ -939,9 +938,6 @@ fn render_foundry_card(
     cx: &mut Context<ShellRoot>,
 ) -> AnyElement {
     let path_str = entry.internal_path.as_str();
-    if catalog.local_icon_for(path_str).is_none() {
-        missing_icons.push(path_str.to_owned());
-    }
     let fav_key = path_str.to_owned();
     let inspect_path = entry.internal_path.clone();
     let inspect_item = catalog.lookup_item(path_str).cloned();
@@ -959,26 +955,28 @@ fn render_foundry_card(
     };
 
     // Left recessed portrait bay + Forma badge overlay
-    let portrait_img: AnyElement = if let Some(local_path) = catalog.local_icon_for(path_str) {
-        img(local_path.clone())
-            .size(px(82.0))
-            .object_fit(ObjectFit::Contain)
-            .into_any_element()
-    } else {
-        div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(px(54.0))
-            .bg(theme.palette.primary.with_alpha(0.12))
-            .border_1()
-            .border_color(theme.palette.primary.with_alpha(0.28))
-            .text_sm()
-            .font_weight(FontWeight::BOLD)
-            .text_color(theme.palette.primary.to_gpui_rgb())
-            .child(WarMonImageCache::fallback_glyph("Warframe"))
-            .into_any_element()
-    };
+    let portrait_img: AnyElement =
+        if let Some(local_path) = resolve_item_icon(catalog, path_str, missing_icons) {
+            img(local_path.clone())
+                .size(px(82.0))
+                .object_fit(ObjectFit::Contain)
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(54.0))
+                .rounded(theme.radius_sm())
+                .bg(theme.palette.primary.with_alpha(0.12))
+                .border_1()
+                .border_color(theme.palette.primary.with_alpha(0.28))
+                .text_sm()
+                .font_weight(FontWeight::BOLD)
+                .text_color(theme.palette.primary.to_gpui_rgb())
+                .child(WarMonImageCache::fallback_glyph("Warframe"))
+                .into_any_element()
+        };
 
     let portrait_box = div()
         .relative()
@@ -988,6 +986,7 @@ fn render_foundry_card(
         .flex_shrink_0()
         .w(px(90.0))
         .h(px(90.0))
+        .rounded(theme.radius_sm())
         .bg(theme.bg_deep().to_gpui_rgb())
         .border_1()
         .border_color(theme.hairline_border())
@@ -1004,6 +1003,7 @@ fn render_foundry_card(
                 .gap(px(3.0))
                 .px(px(5.0))
                 .py(px(1.0))
+                .rounded_tr(theme.radius_xs())
                 .bg(theme.palette.background.with_alpha(0.90))
                 .border_t_1()
                 .border_r_1()
@@ -1042,9 +1042,6 @@ fn render_foundry_card(
         .gap(px(6.0));
 
     for (s_idx, slot) in entry.components.iter().enumerate() {
-        if catalog.local_icon_for(&slot.art_path).is_none() {
-            missing_icons.push(slot.art_path.clone());
-        }
         let is_owned = slot.owned >= slot.needed;
         let is_crafting = slot.crafting_completion_ms.is_some();
         let has_bp = slot.bp_owned > 0;
@@ -1081,6 +1078,7 @@ fn render_foundry_card(
                     .items_center()
                     .justify_center()
                     .size(px(30.0))
+                    .rounded(theme.radius_xs())
                     .overflow_hidden()
                     .border_1()
                     .border_color(if is_owned {
@@ -1106,7 +1104,7 @@ fn render_foundry_card(
                     .child("BP")
                     .into_any_element()
             }
-        } else if let Some(lp) = catalog.local_icon_for(&slot.art_path) {
+        } else if let Some(lp) = resolve_item_icon(catalog, &slot.art_path, missing_icons) {
             img(lp.clone())
                 .size(px(30.0))
                 .object_fit(ObjectFit::Contain)
@@ -1131,6 +1129,7 @@ fn render_foundry_card(
                 .items_center()
                 .justify_center()
                 .size(px(15.0))
+                .rounded_tr(theme.radius_xs())
                 .bg(theme.bg_deep().to_gpui_rgb())
                 .border_t_1()
                 .border_r_1()
@@ -1153,6 +1152,7 @@ fn render_foundry_card(
                 .bottom(px(0.0))
                 .right(px(0.0))
                 .px(px(3.0))
+                .rounded_tl(theme.radius_xs())
                 .bg(theme.palette.background.with_alpha(0.90))
                 .text_xs()
                 .font_weight(FontWeight::BOLD)
@@ -1165,6 +1165,7 @@ fn render_foundry_card(
                 .bottom(px(0.0))
                 .right(px(0.0))
                 .px(px(3.0))
+                .rounded_tl(theme.radius_xs())
                 .bg(theme.palette.background.with_alpha(0.90))
                 .text_xs()
                 .font_weight(FontWeight::BOLD)
@@ -1181,6 +1182,7 @@ fn render_foundry_card(
                 .top(px(2.0))
                 .left(px(2.0))
                 .size(px(6.0))
+                .rounded(theme.radius_pip())
                 .bg(theme.palette.accent.to_gpui_rgb())
                 .into_any_element()
         } else if has_bp && !is_owned {
@@ -1189,6 +1191,7 @@ fn render_foundry_card(
                 .top(px(2.0))
                 .left(px(2.0))
                 .size(px(6.0))
+                .rounded(theme.radius_pip())
                 .bg(theme.palette.primary.to_gpui_rgb())
                 .into_any_element()
         } else {
@@ -1201,6 +1204,7 @@ fn render_foundry_card(
             .items_center()
             .justify_center()
             .size(px(42.0))
+            .rounded(theme.radius_sm())
             .bg(tile_bg)
             .border_1()
             .border_color(tile_border)
@@ -1411,6 +1415,7 @@ fn render_foundry_card(
         .w_full()
         .h(px(178.0))
         .min_w_0()
+        .rounded(theme.radius_md())
         .bg(theme.palette.surface.to_gpui_rgb())
         .border_1()
         .border_color(card_border)

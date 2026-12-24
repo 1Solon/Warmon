@@ -23,8 +23,8 @@ use crate::components::{
     ButtonVariant, InspectorTarget, anchored_popover, artwork_bay, category_accent,
     compact_action_button, currency_readout, dismiss_backdrop, empty_state_panel, format_compact,
     format_int, game_icon, ghost_tab, header_stat, header_stats_row, popover_check_row,
-    popover_header, popover_option_row, subtle_tag, toolbar_button, toolbar_row, ui_icon,
-    view_header, virtual_scroll_viewport,
+    popover_header, popover_option_row, resolve_item_icon, subtle_tag, toolbar_button, toolbar_row,
+    ui_icon, view_header, virtual_scroll_viewport,
 };
 use crate::i18n::{I18n, MsgKey};
 use crate::image_cache::WarMonImageCache;
@@ -1055,53 +1055,52 @@ pub fn render_inventory_view(
                     for (col_offset, row) in slice.iter().enumerate() {
                         let idx = start + col_offset;
                         let path_str = row.internal_path.as_str();
-                        if catalog.local_icon_for(path_str).is_none() {
-                            batch_icons.push(path_str.to_owned());
-                        }
                         let accent = category_accent(&row.category, &theme);
                         let inspect_path = row.internal_path.clone();
                         let inspect_item = row.inspect_item.clone();
                         let trade_query = row.display_name.clone();
 
-                        let art_el: AnyElement =
-                            if let Some(local_path) = catalog.local_icon_for(path_str) {
-                                img(local_path.clone())
-                                    .size(px(52.0))
-                                    .object_fit(ObjectFit::Contain)
-                                    .into_any_element()
-                            } else if path_str.contains("/AbilityOverrides/") {
-                                game_icon(
-                                    &catalog,
-                                    "foundry_helminth",
-                                    IconName::Sparkles,
-                                    38.0,
-                                    theme.palette.danger,
-                                )
-                            } else if row.is_blueprint
-                                && catalog.lookup_icon_sources(path_str) == (None, None)
-                            {
-                                game_icon(
-                                    &catalog,
-                                    "foundry_blueprint",
-                                    IconName::Package,
-                                    40.0,
-                                    theme.palette.primary,
-                                )
-                            } else {
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .size(px(40.0))
-                                    .bg(accent.with_alpha(0.14))
-                                    .border_1()
-                                    .border_color(accent.with_alpha(0.32))
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(accent.to_gpui_rgb())
-                                    .child(WarMonImageCache::fallback_glyph(&row.category))
-                                    .into_any_element()
-                            };
+                        let art_el: AnyElement = if let Some(local_path) =
+                            resolve_item_icon(&catalog, path_str, &mut batch_icons)
+                        {
+                            img(local_path.clone())
+                                .size(px(52.0))
+                                .object_fit(ObjectFit::Contain)
+                                .into_any_element()
+                        } else if path_str.contains("/AbilityOverrides/") {
+                            game_icon(
+                                &catalog,
+                                "foundry_helminth",
+                                IconName::Sparkles,
+                                38.0,
+                                theme.palette.danger,
+                            )
+                        } else if row.is_blueprint
+                            && catalog.lookup_icon_sources(path_str) == (None, None)
+                        {
+                            game_icon(
+                                &catalog,
+                                "foundry_blueprint",
+                                IconName::Package,
+                                40.0,
+                                theme.palette.primary,
+                            )
+                        } else {
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(40.0))
+                                .rounded(theme.radius_sm())
+                                .bg(accent.with_alpha(0.14))
+                                .border_1()
+                                .border_color(accent.with_alpha(0.32))
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(accent.to_gpui_rgb())
+                                .child(WarMonImageCache::fallback_glyph(&row.category))
+                                .into_any_element()
+                        };
 
                         // Full-bleed recessed left artwork bay matching Mastery & Relics cards.
                         let art_bay =
@@ -1252,6 +1251,7 @@ pub fn render_inventory_view(
                                 .flex()
                                 .flex_row()
                                 .items_stretch()
+                                .rounded(theme.radius_md())
                                 .bg(theme.palette.surface.to_gpui_rgb())
                                 .border_1()
                                 .border_color(card_border)
@@ -1321,7 +1321,7 @@ pub fn render_inventory_view(
                 rendered_rows
             }),
         );
-        virtual_scroll_viewport(list, &scroll_handle, &sb_theme, true).into_any_element()
+        virtual_scroll_viewport(list, &scroll_handle, &sb_theme, false).into_any_element()
     };
 
     let mut root = div()

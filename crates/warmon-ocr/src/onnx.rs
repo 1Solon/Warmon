@@ -167,10 +167,11 @@ impl PaddleRecognizer {
             .run(ort::inputs![self.input_name.as_str() => input_ref])
             .map_err(|e| OcrError::Inference(e.to_string()))?;
         let out_val = &outputs[self.output_name.as_str()];
-        let (shape, _) = out_val
+        let (shape, data) = out_val
             .try_extract_tensor::<f32>()
             .map_err(|e| OcrError::Inference(e.to_string()))?;
-        Ok(shape[2] as usize)
+        let (_, _, vocab_dim) = validate_recognizer_output_shape(shape, data.len(), 1)?;
+        Ok(vocab_dim)
     }
 
     pub fn num_classes(&self) -> usize {
@@ -286,14 +287,7 @@ impl PaddleRecognizer {
         let (shape, data) = out_val
             .try_extract_tensor::<f32>()
             .map_err(|e| OcrError::Inference(e.to_string()))?;
-        if shape.len() != 3 {
-            return Err(OcrError::Inference(format!(
-                "unexpected PaddleOCR output rank: {shape:?}"
-            )));
-        }
-        let n_out = shape[0] as usize;
-        let seq_len = shape[1] as usize;
-        let vocab = shape[2] as usize;
+        let (n_out, seq_len, vocab) = validate_recognizer_output_shape(shape, data.len(), batch)?;
 
         let mut lines = Vec::with_capacity(n_out);
         for b in 0..n_out {
@@ -473,8 +467,7 @@ impl DbNetDetector {
         let (shape, prob) = out_val
             .try_extract_tensor::<f32>()
             .map_err(|e| OcrError::Inference(e.to_string()))?;
-        let map_h = shape[shape.len() - 2] as usize;
-        let map_w = shape[shape.len() - 1] as usize;
+        let (map_h, map_w) = validate_detector_output_shape(shape, prob.len())?;
 
         let mut visited = vec![false; map_w * map_h];
         let mut raw_boxes: Vec<Box2D> = Vec::new();
@@ -693,5 +686,108 @@ impl ModelInference for OnnxOcrPipeline {
     fn detect_and_recognize(&self, frame: &ImageFrame) -> Result<Vec<OcrLine>, OcrError> {
         let rgb = RgbImageBuf::from_rgba_frame(frame)?;
         self.ocr_riven_card(&rgb, RivenCropMode::StatCrop)
+    }
+}
+
+fn validate_recognizer_output_shape(
+    shape: &[i64],
+    data_len: usize,
+    expected_batch: usize,
+) -> Result<(usize, usize, usize), OcrError> {
+    if shape.len() != 3 {
+        return Err(OcrError::Inference(format!(
+            "unexpected PaddleOCR output rank: {shape:?}"
+        )));
+    }
+    let n_out = usize::try_from(shape[0])
+        .map_err(|_| OcrError::Inference(format!("negative recognizer batch dim: {shape:?}")))?;
+    let seq_len = usize::try_from(shape[1])
+        .map_err(|_| OcrError::Inference(format!("negative recognizer seq dim: {shape:?}")))?;
+    let vocab = usize::try_from(shape[2])
+        .map_err(|_| OcrError::Inference(format!("negative recognizer vocab dim: {shape:?}")))?;
+    if vocab == 0 {
+        return Err(OcrError::Inference(format!(
+            "invalid PaddleOCR zero vocab dimension: {shape:?}"
+        )));
+    }
+    if n_out != expected_batch {
+        return Err(OcrError::Inference(format!(
+            "PaddleOCR batch mismatch: expected {expected_batch}, got {n_out} ({shape:?})"
+        )));
+    }
+    let required = n_out
+        .checked_mul(seq_len)
+        .and_then(|v| v.checked_mul(vocab))
+        .ok_or_else(|| OcrError::Inference(format!("PaddleOCR output size overflow: {shape:?}")))?;
+    if data_len < required {
+        return Err(OcrError::Inference(format!(
+            "PaddleOCR output buffer truncated: len {data_len} < required {required} ({shape:?})"
+        )));
+    }
+    Ok((n_out, seq_len, vocab))
+}
+
+fn validate_detector_output_shape(
+    shape: &[i64],
+    data_len: usize,
+) -> Result<(usize, usize), OcrError> {
+    if shape.len() < 2 || shape.len() > 4 {
+        return Err(OcrError::Inference(format!(
+            "unexpected DBNet output rank: {shape:?}"
+        )));
+    }
+    for &lead in &shape[..shape.len() - 2] {
+        if lead != 1 {
+            return Err(OcrError::Inference(format!(
+                "unexpected DBNet leading dimension in shape {shape:?}"
+            )));
+        }
+    }
+    let map_h = usize::try_from(shape[shape.len() - 2])
+        .map_err(|_| OcrError::Inference(format!("negative DBNet height dim: {shape:?}")))?;
+    let map_w = usize::try_from(shape[shape.len() - 1])
+        .map_err(|_| OcrError::Inference(format!("negative DBNet width dim: {shape:?}")))?;
+    if map_h == 0 || map_w == 0 {
+        return Err(OcrError::Inference(format!(
+            "invalid empty DBNet output map: {shape:?}"
+        )));
+    }
+    let required = map_h
+        .checked_mul(map_w)
+        .ok_or_else(|| OcrError::Inference(format!("DBNet output size overflow: {shape:?}")))?;
+    if data_len < required {
+        return Err(OcrError::Inference(format!(
+            "DBNet output buffer truncated: len {data_len} < required {required} ({shape:?})"
+        )));
+    }
+    Ok((map_h, map_w))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizer_shape_validation_rejects_malformed_outputs() {
+        assert!(validate_recognizer_output_shape(&[1, 10], 10, 1).is_err());
+        assert!(validate_recognizer_output_shape(&[1, 10, 0], 0, 1).is_err());
+        assert!(validate_recognizer_output_shape(&[2, 10, 5], 100, 1).is_err());
+        assert!(validate_recognizer_output_shape(&[1, 10, 5], 49, 1).is_err());
+        assert_eq!(
+            validate_recognizer_output_shape(&[1, 10, 5], 50, 1).expect("valid"),
+            (1, 10, 5)
+        );
+    }
+
+    #[test]
+    fn detector_shape_validation_rejects_malformed_outputs() {
+        assert!(validate_detector_output_shape(&[32], 32).is_err());
+        assert!(validate_detector_output_shape(&[2, 1, 32, 32], 2048).is_err());
+        assert!(validate_detector_output_shape(&[1, 1, 0, 32], 0).is_err());
+        assert!(validate_detector_output_shape(&[1, 1, 32, 32], 100).is_err());
+        assert_eq!(
+            validate_detector_output_shape(&[1, 1, 32, 64], 2048).expect("valid"),
+            (32, 64)
+        );
     }
 }

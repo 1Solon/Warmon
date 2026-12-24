@@ -18,7 +18,8 @@ use warmon_domain::{
     AlertReward, ArchonHunt, BaroLiveItem, BaroLiveState, BaroVisit, BaroVisitItem, CalendarDay,
     CalendarEvent, CalendarEventKind, CalendarSeason, CircuitRotation, DarvoDeal, InternalPath,
     Invasion, NightwaveAct, NightwaveState, SortieInfo, SyndicateBounty, VarziaLiveState,
-    VarziaOfferItem, VoidFissure, WorldAlert, WorldStateSnapshot, WorldWindow, offline_world_state,
+    VarziaOfferItem, VoidFissure, WorldAlert, WorldStateSnapshot, WorldWindow,
+    cambion_drift_from_cetus, cetus_cycle_from_bounty_expiry, offline_world_state,
 };
 
 use crate::catalog_sync::WARMON_USER_AGENT;
@@ -179,7 +180,8 @@ impl WorldStateClient {
                 message: "ExportChallenges.json fetch failed".to_owned(),
             });
         }
-        let ch_bytes = ch_resp.bytes().await?.to_vec();
+        let ch_bytes =
+            crate::read_response_bounded(ch_resp, 16 * 1024 * 1024, "ExportChallenges").await?;
 
         let lang = locale_code.trim().to_ascii_lowercase();
         let dict_url = format!(
@@ -197,7 +199,8 @@ impl WorldStateClient {
                 message: "dict.<lang>.json fetch failed".to_owned(),
             });
         }
-        let dict_bytes = dict_resp.bytes().await?.to_vec();
+        let dict_bytes =
+            crate::read_response_bounded(dict_resp, 32 * 1024 * 1024, "ExportDict").await?;
         self.seed_challenge_dict(&ch_bytes, &dict_bytes).await;
         Ok((ch_bytes, dict_bytes))
     }
@@ -230,11 +233,16 @@ impl WorldStateClient {
             }
         }
 
-        // Best-effort bounty cycle enrichment.
-        if let Ok(bounties) = self.fetch_bounty_cycle().await
-            && !bounties.is_empty()
-        {
-            snap.bounties = bounties;
+        // Best-effort bounty cycle enrichment (also keeps Cetus/Earth & Cambion live if DE failed).
+        if let Ok((bounties, bounty_expiry_ms)) = self.fetch_bounty_cycle().await {
+            if !bounties.is_empty() {
+                snap.bounties = bounties;
+            }
+            if snap.source != "de-worldstate"
+                && let Some(exp) = bounty_expiry_ms.filter(|&e| e > 0)
+            {
+                apply_cetus_bounty_expiry(&mut snap, exp, now_ms);
+            }
         }
 
         let baro_visit = extract_active_baro_visit(snap.baro.as_ref());
@@ -266,7 +274,8 @@ impl WorldStateClient {
         if needs_nw
             && let Ok(resp) = self.http.get(format!("{base}/nightwave")).send().await
             && resp.status().is_success()
-            && let Ok(doc) = resp.json::<Value>().await
+            && let Ok(doc) =
+                crate::read_json_bounded::<Value>(resp, 4 * 1024 * 1024, "nightwave").await
             && let Some(nw) = snap.nightwave.as_mut()
             && let Some(arr) = doc.get("activeChallenges").and_then(Value::as_array)
         {
@@ -301,7 +310,8 @@ impl WorldStateClient {
         if snap.circuit.is_none()
             && let Ok(resp) = self.http.get(format!("{base}/duviriCycle")).send().await
             && resp.status().is_success()
-            && let Ok(doc) = resp.json::<Value>().await
+            && let Ok(doc) =
+                crate::read_json_bounded::<Value>(resp, 4 * 1024 * 1024, "duviriCycle").await
             && let Some(choices) = doc.get("choices").and_then(Value::as_array)
         {
             let mut normal = Vec::new();
@@ -344,7 +354,8 @@ impl WorldStateClient {
         if !self.endpoints.sol_nodes_url.is_empty()
             && let Ok(resp) = self.http.get(&self.endpoints.sol_nodes_url).send().await
             && resp.status().is_success()
-            && let Ok(doc) = resp.json::<Value>().await
+            && let Ok(doc) =
+                crate::read_json_bounded::<Value>(resp, 8 * 1024 * 1024, "solNodes").await
             && let Some(obj) = doc.as_object()
         {
             for (k, v) in obj {
@@ -377,26 +388,26 @@ impl WorldStateClient {
                 message: "DE worldState.php returned error".to_owned(),
             });
         }
-        // DE serves `Content-Type: text/html`, so read text first and parse explicitly.
-        let body = resp.text().await?;
+        // DE serves `Content-Type: text/html`, so read bounded text first and parse explicitly.
+        let body = crate::read_text_bounded(resp, 16 * 1024 * 1024, "DE worldState").await?;
         let parsed: Value = serde_json::from_str(&body)?;
         Ok(parsed)
     }
 
-    async fn fetch_bounty_cycle(&self) -> Result<Vec<SyndicateBounty>, NetworkError> {
+    async fn fetch_bounty_cycle(
+        &self,
+    ) -> Result<(Vec<SyndicateBounty>, Option<u64>), NetworkError> {
         let resp = self
             .http
             .get(&self.endpoints.bounty_cycle_url)
             .send()
             .await?;
         if !resp.status().is_success() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
-        let doc: Value = resp.json().await?;
-        let expiry_ms = doc
-            .get("expiry")
-            .and_then(Value::as_u64)
-            .unwrap_or_else(|| self.clock.now_ms() + 9_000_000);
+        let doc: Value = crate::read_json_bounded(resp, 4 * 1024 * 1024, "bounty-cycle").await?;
+        let raw_expiry_ms = doc.get("expiry").and_then(Value::as_u64);
+        let expiry_ms = raw_expiry_ms.unwrap_or_else(|| self.clock.now_ms() + 9_000_000);
         let mut out = Vec::new();
         if let Some(bounties) = doc.get("bounties").and_then(Value::as_object) {
             for (syndicate, arr_val) in bounties {
@@ -421,7 +432,7 @@ impl WorldStateClient {
                 }
             }
         }
-        Ok(out)
+        Ok((out, raw_expiry_ms))
     }
 
     async fn merge_warframestat_fallback(
@@ -439,7 +450,8 @@ impl WorldStateClient {
                 message: "warframestat.us fallback unavailable".to_owned(),
             });
         }
-        if let Ok(vt) = resp.json::<Value>().await {
+        if let Ok(vt) = crate::read_json_bounded::<Value>(resp, 4 * 1024 * 1024, "voidTrader").await
+        {
             let active = vt.get("active").and_then(Value::as_bool).unwrap_or(false);
             let location = vt
                 .get("location")
@@ -478,7 +490,8 @@ impl WorldStateClient {
 
         if let Ok(inv_resp) = self.http.get(format!("{base}/invasions")).send().await
             && inv_resp.status().is_success()
-            && let Ok(arr) = inv_resp.json::<Vec<Value>>().await
+            && let Ok(arr) =
+                crate::read_json_bounded::<Vec<Value>>(inv_resp, 4 * 1024 * 1024, "invasions").await
         {
             snap.invasions = arr
                 .into_iter()
@@ -549,7 +562,8 @@ impl WorldStateClient {
         if snap.sortie.is_none()
             && let Ok(resp) = self.http.get(format!("{base}/sortie")).send().await
             && resp.status().is_success()
-            && let Ok(doc) = resp.json::<Value>().await
+            && let Ok(doc) =
+                crate::read_json_bounded::<Value>(resp, 4 * 1024 * 1024, "sortie").await
         {
             let id = doc
                 .get("id")
@@ -605,7 +619,8 @@ impl WorldStateClient {
         if snap.archon_hunt.is_none()
             && let Ok(resp) = self.http.get(format!("{base}/archonHunt")).send().await
             && resp.status().is_success()
-            && let Ok(doc) = resp.json::<Value>().await
+            && let Ok(doc) =
+                crate::read_json_bounded::<Value>(resp, 4 * 1024 * 1024, "archonHunt").await
         {
             let id = doc
                 .get("id")
@@ -1218,6 +1233,35 @@ fn merge_de_worldstate(
             season,
             days,
         });
+    }
+
+    // 11. Live Cetus / Earth & Cambion Drift cycles (`SyndicateMissions` -> `CetusSyndicate`).
+    if let Some(cetus_expiry_ms) = doc
+        .get("SyndicateMissions")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|m| m.get("Tag").and_then(Value::as_str) == Some("CetusSyndicate"))
+        })
+        .and_then(|m| parse_de_date_ms(m.get("Expiry")))
+        .filter(|&exp| exp > 0)
+    {
+        apply_cetus_bounty_expiry(snap, cetus_expiry_ms, now_ms);
+    }
+}
+
+fn apply_cetus_bounty_expiry(snap: &mut WorldStateSnapshot, cetus_expiry_ms: u64, now_ms: u64) {
+    let cetus = cetus_cycle_from_bounty_expiry(cetus_expiry_ms, now_ms);
+    let cambion = cambion_drift_from_cetus(&cetus);
+    if let Some(slot) = snap.cycles.iter_mut().find(|c| c.id == "cetus") {
+        *slot = cetus;
+    } else {
+        snap.cycles.push(cetus);
+    }
+    if let Some(slot) = snap.cycles.iter_mut().find(|c| c.id == "cambion") {
+        *slot = cambion;
+    } else {
+        snap.cycles.push(cambion);
     }
 }
 
@@ -1907,5 +1951,69 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[test]
+    fn merges_live_cetus_and_cambion_cycles_from_syndicate_missions() {
+        let now_ms: u64 = 1_797_861_201_409;
+        let sol = HashMap::new();
+
+        // Day case: 128 min left until bounty expiry (> 50 min night window).
+        let day_bounty_expiry = now_ms + 128 * 60_000;
+        let doc_day = json!({
+            "SyndicateMissions": [
+                {
+                    "Tag": "SolarisSyndicate",
+                    "Expiry": { "$date": { "$numberLong": (now_ms + 10 * 60_000).to_string() } }
+                },
+                {
+                    "Tag": "CetusSyndicate",
+                    "Expiry": { "$date": { "$numberLong": day_bounty_expiry.to_string() } }
+                }
+            ]
+        });
+        let mut snap_day = offline_world_state(now_ms);
+        merge_de_worldstate(&mut snap_day, &doc_day, now_ms, &sol, None);
+        let cetus_day = snap_day
+            .cycles
+            .iter()
+            .find(|c| c.id == "cetus")
+            .expect("cetus");
+        let cambion_day = snap_day
+            .cycles
+            .iter()
+            .find(|c| c.id == "cambion")
+            .expect("cambion");
+        assert_eq!(cetus_day.label, "Cetus / Earth");
+        assert_eq!(cetus_day.state, "Day");
+        assert_eq!(cetus_day.expiry_ms, day_bounty_expiry - 50 * 60_000);
+        assert!(snap_day.cycles.iter().all(|c| c.id != "earth"));
+        assert_eq!(cambion_day.state, "Fass");
+        assert_eq!(cambion_day.expiry_ms, cetus_day.expiry_ms);
+
+        // Night case: 20 min left until bounty expiry (<= 50 min night window).
+        let night_bounty_expiry = now_ms + 20 * 60_000;
+        let doc_night = json!({
+            "SyndicateMissions": [{
+                "Tag": "CetusSyndicate",
+                "Expiry": { "$date": { "$numberLong": night_bounty_expiry.to_string() } }
+            }]
+        });
+        let mut snap_night = offline_world_state(now_ms);
+        merge_de_worldstate(&mut snap_night, &doc_night, now_ms, &sol, None);
+        let cetus_night = snap_night
+            .cycles
+            .iter()
+            .find(|c| c.id == "cetus")
+            .expect("cetus");
+        let cambion_night = snap_night
+            .cycles
+            .iter()
+            .find(|c| c.id == "cambion")
+            .expect("cambion");
+        assert_eq!(cetus_night.state, "Night");
+        assert_eq!(cetus_night.expiry_ms, night_bounty_expiry);
+        assert_eq!(cambion_night.state, "Vome");
+        assert_eq!(cambion_night.expiry_ms, night_bounty_expiry);
     }
 }

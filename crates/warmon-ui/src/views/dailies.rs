@@ -786,6 +786,7 @@ pub fn render_dailies_view(
         let mut card = div()
             .flex()
             .flex_col()
+            .rounded(theme.radius_lg())
             .bg(theme.palette.surface.to_gpui_rgb())
             .border_1()
             .border_color(theme.hairline_border())
@@ -984,6 +985,7 @@ pub fn render_dailies_view(
             .items_center()
             .gap(px(8.0))
             .p(px(10.0))
+            .rounded(theme.radius_md())
             .bg(theme.palette.surface.to_gpui_rgb())
             .border_1()
             .border_color(theme.hairline_border())
@@ -1050,6 +1052,7 @@ fn render_task_row(
         .justify_center()
         .flex_shrink_0()
         .size(px(16.0))
+        .rounded(theme.radius_xs())
         .bg(if t.done {
             if t.auto {
                 theme.palette.primary.with_alpha(0.92)
@@ -1455,17 +1458,13 @@ fn render_task_drawer(
         has_content = true;
         let mut strip = div().flex().flex_row().flex_wrap().gap(px(8.0));
         for (idx, card) in t.item_cards.iter().enumerate() {
-            if let Some(ref p) = card.internal_path
-                && catalog.local_icon_for(p.as_str()).is_none()
-            {
-                needed_icons.push(p.as_str().to_owned());
-            }
             strip = strip.child(render_item_icon_card(
                 format!("dailies-card-{}-{idx}", t.id),
                 card,
                 None,
                 catalog,
                 theme,
+                needed_icons,
                 cx,
             ));
         }
@@ -1494,9 +1493,6 @@ fn render_task_drawer(
             let cat = resolve_catalog_by_name(catalog, catalog_by_lower, weapon_name);
             let card = if let Some(c) = cat {
                 let p = c.internal_path.as_str();
-                if catalog.local_icon_for(p).is_none() {
-                    needed_icons.push(p.to_owned());
-                }
                 DrawerItemCard {
                     name: c.name_en.clone(),
                     internal_path: Some(c.internal_path.clone()),
@@ -1520,6 +1516,7 @@ fn render_task_drawer(
                 bonus,
                 catalog,
                 theme,
+                needed_icons,
                 cx,
             ));
         }
@@ -1566,11 +1563,6 @@ fn render_task_drawer(
                         }
                     }
                     CalendarEventKind::Reward => {
-                        if let Some(ref path) = ev.internal_path
-                            && catalog.local_icon_for(path.as_str()).is_none()
-                        {
-                            needed_icons.push(path.as_str().to_owned());
-                        }
                         let chip_path = ev.internal_path.clone();
                         let cat_item = chip_path
                             .as_ref()
@@ -1583,6 +1575,7 @@ fn render_task_drawer(
                             .gap(px(6.0))
                             .px(px(7.0))
                             .py(px(3.0))
+                            .rounded(theme.radius_sm())
                             .bg(theme.bg_deep().to_gpui_rgb())
                             .border_1()
                             .border_color(theme.hairline_border());
@@ -1592,7 +1585,14 @@ fn render_task_drawer(
                             chip = chip
                                 .cursor_pointer()
                                 .hover(|s| s.border_color(theme.strong_border()))
-                                .child(item_artwork(catalog, p.as_str(), category, 22.0, theme));
+                                .child(item_artwork(
+                                    catalog,
+                                    p.as_str(),
+                                    category,
+                                    22.0,
+                                    theme,
+                                    needed_icons,
+                                ));
                             let target_path = p.clone();
                             chip = chip.on_click(cx.listener(move |this, _, _, cx| {
                                 this.open_inspector(
@@ -1639,12 +1639,20 @@ fn render_item_icon_card(
     bonus: Option<&VendorWeaponOffering>,
     catalog: &CatalogState,
     theme: &WarMonTheme,
+    needed_icons: &mut Vec<String>,
     cx: &mut Context<ShellRoot>,
 ) -> AnyElement {
     let art = if let Some(ref p) = card.internal_path {
-        item_artwork(catalog, p.as_str(), &card.category, 46.0, theme)
+        item_artwork(
+            catalog,
+            p.as_str(),
+            &card.category,
+            46.0,
+            theme,
+            needed_icons,
+        )
     } else {
-        item_artwork(catalog, "", &card.category, 46.0, theme)
+        item_artwork(catalog, "", &card.category, 46.0, theme, needed_icons)
     };
 
     let mut badges = div().flex().flex_row().items_center().gap(px(3.0));
@@ -1671,6 +1679,7 @@ fn render_item_icon_card(
         .id(id)
         .w(px(82.0))
         .p(px(6.0))
+        .rounded(theme.radius_sm())
         .bg(theme.bg_deep().to_gpui_rgb())
         .border_1()
         .border_color(if card.owned {
