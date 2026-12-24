@@ -64,12 +64,10 @@ pub fn run_gui_with_route(app_handle: Arc<AppHandle>, initial_route: Option<Rout
 
             cx.on_window_closed(move |cx, window_id| {
                 let closed_main = main_window_id_close.get() == Some(window_id);
-                let should_quit = if closed_main || cx.windows().is_empty() {
-                    !cx.try_global::<UiStore>()
-                        .is_some_and(|s| s.config.read(cx).snapshot().config.close_to_tray)
-                } else {
-                    false
-                };
+                let should_quit = (closed_main || cx.windows().is_empty())
+                    && !cx
+                        .try_global::<UiStore>()
+                        .is_some_and(|s| s.config.read(cx).snapshot().config.close_to_tray);
                 if should_quit && !shutting_down.replace(true) {
                     kim_ctrl_close.close_if_open(cx);
                     let handle = Arc::clone(&shutdown_handle);

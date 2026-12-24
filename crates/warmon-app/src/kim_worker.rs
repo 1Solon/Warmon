@@ -431,11 +431,8 @@ impl KimRuntimeState {
                 if let Some(active) = &self.active
                     && !active.is_preview
                 {
-                    let next_vis = if focused {
-                        self.chat_open && !active.completed && overlay_enabled
-                    } else {
-                        false
-                    };
+                    let next_vis =
+                        focused && self.chat_open && !active.completed && overlay_enabled;
                     if self.visible != next_vis {
                         self.visible = next_vis;
                         fx.should_publish = true;

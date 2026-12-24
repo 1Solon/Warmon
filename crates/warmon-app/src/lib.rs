@@ -396,11 +396,8 @@ impl AppHandle {
         overlay_cfg.ensure_all_roles();
 
         // Hydrate offline baseline seed immediately if `cache.db` was newly built/wiped.
-        let hydrated_from_seed = if cache_db.was_rebuilt() {
-            hydrate_initial_seed(&paths, &cache_db, &user_db)?
-        } else {
-            false
-        };
+        let hydrated_from_seed =
+            cache_db.was_rebuilt() && hydrate_initial_seed(&paths, &cache_db, &user_db)?;
 
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let now_ms = clock.now_ms();
