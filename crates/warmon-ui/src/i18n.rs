@@ -11,6 +11,8 @@ pub struct I18n {
     overrides: HashMap<String, String>,
 }
 
+impl gpui::Global for I18n {}
+
 impl Default for I18n {
     fn default() -> Self {
         Self::new("en-US")

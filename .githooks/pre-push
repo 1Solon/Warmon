@@ -1,0 +1,8 @@
+#!/bin/sh
+set -e
+
+cargo fmt --all -- --check
+if ! cargo xtask check-deps; then
+  # Retry with an isolated target dir if `cargo dev` holds a Windows file lock on target/debug/xtask.exe.
+  cargo run -p xtask --target-dir target/xtask-hook -- check-deps
+fi

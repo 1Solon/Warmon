@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::sidebar::{NavEntry, SIDEBAR_WIDTH_DEFAULT, SidebarState};
-use crate::{GameDataLocale, InventorySource};
+use crate::{GameDataLocale, InventorySource, KimOptimizeMode, KimRomanceGroup};
 
-/// All 6 live HUD Overlay Roles (`GLOSSARY.md` & `ADR-0005`).
+/// All 6 live HUD Overlay Roles (`GLOSSARY.md` & `ADR-0005` + KIM Guide).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OverlayRole {
@@ -15,8 +15,8 @@ pub enum OverlayRole {
     RelicPlanner,
     RivenLeft,
     RivenRight,
-    ArbiSummary,
     TradeNotification,
+    KimGuide,
 }
 
 impl OverlayRole {
@@ -25,9 +25,23 @@ impl OverlayRole {
         Self::RelicPlanner,
         Self::RivenLeft,
         Self::RivenRight,
-        Self::ArbiSummary,
         Self::TradeNotification,
+        Self::KimGuide,
     ];
+
+    /// Parse a serialized snake_case role key, returning `None` for retired/unknown roles
+    /// (such as legacy `arbi_summary`) so older `overlay.toml` files migrate cleanly.
+    pub fn from_config_key(key: &str) -> Option<Self> {
+        match key {
+            "relic_rewards" => Some(Self::RelicRewards),
+            "relic_planner" => Some(Self::RelicPlanner),
+            "riven_left" => Some(Self::RivenLeft),
+            "riven_right" => Some(Self::RivenRight),
+            "trade_notification" => Some(Self::TradeNotification),
+            "kim_guide" => Some(Self::KimGuide),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,6 +242,15 @@ impl Default for NotificationsConfig {
     }
 }
 
+/// Saved presentation mode for the main desktop window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WindowPresentation {
+    #[default]
+    Windowed,
+    Maximized,
+    Fullscreen,
+}
+
 /// Main application configuration persisted atomically in `<data_dir>/config.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -249,7 +272,6 @@ pub struct AppConfig {
     pub inventory_file_path: Option<String>,
     pub alecaframe_file_path: Option<String>,
     pub post_eom_heap_diff_enabled: bool,
-    pub arbi_pt_tracking_enabled: bool,
     pub dbwin_enabled: bool,
     pub ee_log_override: Option<String>,
     pub proton_log_override: Option<String>,
@@ -265,6 +287,14 @@ pub struct AppConfig {
     pub hotkeys: HotkeyConfig,
     pub notifications: NotificationsConfig,
     pub main_window_bounds: Option<[i32; 4]>,
+    pub main_window_presentation: WindowPresentation,
+    pub main_window_display_uuid: Option<String>,
+    pub kim_optimize_mode: KimOptimizeMode,
+    /// Per-group KIM romance target `file_stem`s (e.g. `Hex -> "Eleanor"`, `Triad -> "Marie"`).
+    pub kim_romance_targets: BTreeMap<KimRomanceGroup, String>,
+    /// Legacy single-target field folded into `kim_romance_targets` on load.
+    #[serde(default, skip_serializing)]
+    pub kim_romance_target: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -287,7 +317,6 @@ impl Default for AppConfig {
             inventory_file_path: None,
             alecaframe_file_path: None,
             post_eom_heap_diff_enabled: true,
-            arbi_pt_tracking_enabled: true,
             dbwin_enabled: true,
             ee_log_override: None,
             proton_log_override: None,
@@ -303,6 +332,25 @@ impl Default for AppConfig {
             hotkeys: HotkeyConfig::default(),
             notifications: NotificationsConfig::default(),
             main_window_bounds: None,
+            main_window_presentation: WindowPresentation::Windowed,
+            main_window_display_uuid: None,
+            kim_optimize_mode: KimOptimizeMode::MaxChemistry,
+            kim_romance_targets: BTreeMap::new(),
+            kim_romance_target: None,
+        }
+    }
+}
+
+impl AppConfig {
+    /// Fold legacy single `kim_romance_target` into `kim_romance_targets` by romance group.
+    pub fn migrate_legacy_kim_romance_target(&mut self) {
+        if let Some(legacy) = self.kim_romance_target.take()
+            && let Some(meta) = crate::kim_character_for_name_or_path(&legacy)
+            && let Some(group) = meta.romance_group
+        {
+            self.kim_romance_targets
+                .entry(group)
+                .or_insert_with(|| meta.file_stem.to_owned());
         }
     }
 }
@@ -313,6 +361,7 @@ impl Default for AppConfig {
 pub struct OverlayRoleConfig {
     pub enabled: bool,
     pub anchor: OverlayAnchor,
+    pub display_uuid: Option<String>,
     pub opacity: f32,
     pub density: ContentDensity,
     pub scale: f32,
@@ -329,6 +378,7 @@ impl Default for OverlayRoleConfig {
         Self {
             enabled: true,
             anchor: OverlayAnchor::default(),
+            display_uuid: None,
             opacity: 0.90,
             density: ContentDensity::Comfortable,
             scale: 1.0,
@@ -342,9 +392,47 @@ impl Default for OverlayRoleConfig {
     }
 }
 
+fn deserialize_overlay_roles<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<OverlayRole, OverlayRoleConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OverlayRolesVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for OverlayRolesVisitor {
+        type Value = BTreeMap<OverlayRole, OverlayRoleConfig>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map of overlay role keys to OverlayRoleConfig")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut roles = BTreeMap::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if let Some(role) = OverlayRole::from_config_key(&key) {
+                    let cfg = map.next_value::<OverlayRoleConfig>()?;
+                    roles.insert(role, cfg);
+                } else {
+                    // Drop retired/unknown overlay roles (e.g. legacy `arbi_summary`)
+                    // without discarding the user's remaining overlay settings.
+                    let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+            Ok(roles)
+        }
+    }
+
+    deserializer.deserialize_map(OverlayRolesVisitor)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OverlayConfig {
+    #[serde(deserialize_with = "deserialize_overlay_roles")]
     pub roles: BTreeMap<OverlayRole, OverlayRoleConfig>,
 }
 
@@ -416,18 +504,6 @@ impl Default for OverlayConfig {
             },
         );
         roles.insert(
-            OverlayRole::ArbiSummary,
-            OverlayRoleConfig {
-                anchor: OverlayAnchor {
-                    corner: AnchorCorner::TopRight,
-                    norm_x: 0.98,
-                    norm_y: 0.06,
-                },
-                auto_hide_seconds: 30,
-                ..Default::default()
-            },
-        );
-        roles.insert(
             OverlayRole::TradeNotification,
             OverlayRoleConfig {
                 anchor: OverlayAnchor {
@@ -440,7 +516,31 @@ impl Default for OverlayConfig {
                 ..Default::default()
             },
         );
+        roles.insert(
+            OverlayRole::KimGuide,
+            OverlayRoleConfig {
+                anchor: OverlayAnchor {
+                    corner: AnchorCorner::TopRight,
+                    norm_x: 0.98,
+                    norm_y: 0.08,
+                },
+                opacity: 0.94,
+                auto_hide_seconds: 6,
+                ..Default::default()
+            },
+        );
         Self { roles }
+    }
+}
+
+impl OverlayConfig {
+    /// Ensure every known `OverlayRole` (including newly introduced roles like `KimGuide`)
+    /// has a default entry when loading an older `overlay.toml` from disk.
+    pub fn ensure_all_roles(&mut self) {
+        let defaults = Self::default();
+        for (role, cfg) in defaults.roles {
+            self.roles.entry(role).or_insert(cfg);
+        }
     }
 }
 
@@ -505,7 +605,6 @@ impl Default for WorkspaceLayout {
                 "inventory_value".into(),
                 "trade_summary".into(),
                 "last_mission".into(),
-                "recent_runs".into(),
             ],
             world_sections: vec![
                 "week_overview".into(),
@@ -683,7 +782,6 @@ mod tests {
                 "relics",
                 "wiki",
                 "rivens",
-                "run_analysis",
                 "missions",
             ]
         );
@@ -714,7 +812,6 @@ mod tests {
                 "market_analysis",
                 "relics",
                 "rivens",
-                "run_analysis",
                 "missions",
             ]
         );
@@ -736,7 +833,7 @@ mod tests {
             ..WorkspaceLayout::default()
         };
         let entries = ids(&layout.nav_entries());
-        assert_eq!(entries.len(), 12);
+        assert_eq!(entries.len(), 11);
         assert!(!entries.contains(&"wiki"));
         assert!(!entries.contains(&"stats"));
     }
@@ -813,5 +910,37 @@ mod tests {
         assert_eq!(layout.sidebar_state().width, 400);
         layout.set_sidebar_state(layout.sidebar_state().toggled());
         assert_eq!(layout.sidebar_width, 400);
+    }
+
+    #[test]
+    fn overlay_config_migrates_legacy_arbi_summary_without_losing_customizations() {
+        let legacy_json = serde_json::json!({
+            "roles": {
+                "arbi_summary": {
+                    "enabled": true,
+                    "opacity": 0.77,
+                    "anchor": { "corner": "top_left", "norm_x": 0.1, "norm_y": 0.2 }
+                },
+                "relic_rewards": {
+                    "enabled": false,
+                    "opacity": 0.65,
+                    "anchor": { "corner": "bottom_left", "norm_x": 0.25, "norm_y": 0.85 },
+                    "auto_hide_seconds": 42
+                }
+            }
+        });
+        let mut parsed: OverlayConfig =
+            serde_json::from_value(legacy_json).expect("legacy overlay config parses");
+        parsed.ensure_all_roles();
+        assert_eq!(parsed.roles.len(), OverlayRole::ALL.len());
+        let relic = parsed
+            .roles
+            .get(&OverlayRole::RelicRewards)
+            .expect("relic role kept");
+        assert!(!relic.enabled);
+        assert!((relic.opacity - 0.65).abs() < f32::EPSILON);
+        assert_eq!(relic.anchor.corner, AnchorCorner::BottomLeft);
+        assert_eq!(relic.auto_hide_seconds, 42);
+        assert!(parsed.roles.contains_key(&OverlayRole::KimGuide));
     }
 }

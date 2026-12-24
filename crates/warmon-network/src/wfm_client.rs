@@ -329,7 +329,8 @@ impl WfmClient {
                         }
                     }
                 }
-                let json: Value = resp.json().await?;
+                let json: Value =
+                    crate::read_json_bounded(resp, 8 * 1024 * 1024, "WFM response").await?;
                 return Ok(json);
             }
 
@@ -338,7 +339,9 @@ impl WfmClient {
                 continue;
             }
 
-            let msg = resp.text().await.unwrap_or_default();
+            let msg = crate::read_text_bounded(resp, 64 * 1024, "WFM error")
+                .await
+                .unwrap_or_default();
             return Err(NetworkError::Upstream {
                 status,
                 message: msg,

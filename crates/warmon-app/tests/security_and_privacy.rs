@@ -202,24 +202,30 @@ fn size_caps_csv_formula_injection_and_diagnostic_bundle_zero_secret_leak() {
     assert!(!csv.contains("SecretPartnerIGN"));
     assert!(csv.contains("'=HYPERLINK"));
 
-    // 3. Diagnostic Bundle zero-leak verification across EVERY entry inside the `.zip`.
+    // 3. Diagnostic Bundle zero-leak verification across EVERY entry inside the `.zip`,
+    //    including a realistic `config.toml` and default scrubber (no pre-seeded secrets!).
     let tmp = tempfile::tempdir().expect("tempdir");
     let paths = DataPaths::new(tmp.path());
     paths.ensure_dirs().expect("dirs");
+
+    let secret_account_id = "507f1f77bcf86cd799439011";
+    let cfg = warmon_domain::AppConfig {
+        manual_account_id: Some(secret_account_id.to_owned()),
+        ee_log_override: Some("C:\\Users\\RealAlice\\AppData\\Local\\Warframe\\EE.log".to_owned()),
+        ..Default::default()
+    };
+    warmon_storage::save_toml_atomic(&paths.config_toml(), &cfg).expect("save config.toml");
 
     let secret_jwt =
         "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SIGNATURESECRET";
     let secret_webhook = "https://discord.com/api/webhooks/123456789/SuperSecretTokenXYZ";
     let secret_nonce = "nonce=98765432109876543210";
     let secret_ign = "MyPrivateTennoIGN";
-    let scrubber = PrivacyScrubber::new(
-        vec![secret_ign.to_owned()],
-        vec![secret_jwt.to_owned(), secret_webhook.to_owned()],
-    );
+    let scrubber = PrivacyScrubber::new(vec![secret_ign.to_owned()], Vec::new());
 
     let bundle_path = tmp.path().join("diagnostic.zip");
     let raw_logs = format!(
-        "Authorization: JWT {secret_jwt}\nwebhook={secret_webhook}\nquery: accountId=507f1f77bcf86cd799439011&{secret_nonce}\npath=/home/secretuser/file\nplayer={secret_ign}"
+        "Authorization: JWT {secret_jwt}\nwebhook={secret_webhook}\nquery: accountId={secret_account_id}&{secret_nonce}\npath=C:\\\\Users\\\\RealAlice\\\\file\nplayer={secret_ign}"
     );
     export_diagnostic_bundle_zip(
         &paths,
@@ -244,6 +250,14 @@ fn size_caps_csv_formula_injection_and_diagnostic_bundle_zero_secret_leak() {
             "Webhook URL leaked in diagnostic zip!"
         );
         assert!(
+            !content.contains(secret_account_id),
+            "manual_account_id leaked in diagnostic zip!"
+        );
+        assert!(
+            !content.contains("RealAlice"),
+            "Windows username leaked in diagnostic zip!"
+        );
+        assert!(
             !content.contains("98765432109876543210"),
             "Nonce leaked in diagnostic zip!"
         );
@@ -253,18 +267,23 @@ fn size_caps_csv_formula_injection_and_diagnostic_bundle_zero_secret_leak() {
         );
     }
 
-    // 4. OCR debug ring buffer caps at 20 files + maintenance actions clean properly.
+    // 4. OCR debug ring buffer caps at 20 files + maintenance actions clean canonical dirs properly.
     for i in 0..25 {
         write_ocr_debug_roi_capture(&paths, &format!("roi-{i:02}.png"), b"PNG").expect("roi");
     }
-    let count = fs::read_dir(paths.root().join("ocr-debug"))
-        .expect("dir")
-        .count();
+    let count = fs::read_dir(paths.ocr_debug_dir()).expect("dir").count();
     assert_eq!(count, OCR_DEBUG_RING_CAPACITY);
     purge_ocr_debug(&paths).expect("purge");
-    assert!(!paths.root().join("ocr-debug").exists());
+    assert!(!paths.ocr_debug_dir().exists());
+
+    fs::write(paths.icon_cache_dir().join("sample.png"), b"PNG").expect("write icon");
+    fs::write(paths.cache_db(), b"sqlite").expect("write cache.db");
     clear_disposable_caches(&paths).expect("clear caches");
+    assert!(!paths.icon_cache_dir().exists());
+    assert!(!paths.cache_db().exists());
+
     factory_reset_data_dir(&paths).expect("factory reset");
+    assert!(!paths.config_toml().exists());
 }
 
 #[test]

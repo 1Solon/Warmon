@@ -258,9 +258,6 @@ pub struct MasteryUiPrefs {
     /// `1..=4` squad size for From Relics DP calculation.
     #[serde(default = "default_squad_size")]
     pub squad_size: usize,
-    /// Collection Grid vs. List toggle.
-    #[serde(default = "default_true")]
-    pub grid_mode: bool,
     /// Collapsible 3-card / 9-category breakdown expanded state.
     #[serde(default = "default_true")]
     pub breakdown_expanded: bool,
@@ -286,7 +283,6 @@ impl Default for MasteryUiPrefs {
             active_tab: 0,
             roadmap_mode: 0,
             squad_size: 1,
-            grid_mode: true,
             breakdown_expanded: true,
             archon_expanded: false,
             hide_mr_locked: false,
@@ -470,6 +466,7 @@ pub fn classify_mastery_category(item: &CatalogItem) -> Option<MasteryCategory> 
         || low_p.contains("/questversions/")
         || low_p.contains("/prototypeversions/")
         || low_p.contains("pvpvariant")
+        || low_p.contains("doppelganger")
         || low_p.contains("/creaturepetparts/")
         || low_p.contains("/types/items/deimos/wounded")
         || low_n.ends_with(" blueprint")
@@ -511,9 +508,9 @@ pub fn classify_mastery_category(item: &CatalogItem) -> Option<MasteryCategory> 
         };
     }
 
-    // Modular Zaw parts: only Strikes (`/tip/`) grant mastery (and belong in Melee).
+    // Modular Zaw parts: only Strikes (`/tip/` or `/tips/`) grant mastery (and belong in Melee).
     if low_p.contains("/weapons/ostron/melee/") {
-        return if low_p.contains("/tip/") {
+        return if low_p.contains("/tip/") || low_p.contains("/tips/") {
             Some(MasteryCategory::Melee)
         } else {
             None
@@ -580,6 +577,17 @@ pub fn classify_mastery_category(item: &CatalogItem) -> Option<MasteryCategory> 
         "Necramech" => Some(MasteryCategory::Necramech),
         _ => None,
     }
+}
+
+/// Canonical deduplication key for Mastery equipment so alternate DE suit paths that represent
+/// a single Warframe (e.g. Sirius & Orion's `SiriusSuit` / `OrionSuit` quest-choice variants)
+/// collapse into one entry instead of double-counting mastery.
+fn mastery_dedup_key(item: &CatalogItem) -> String {
+    let low_p = item.internal_path.as_str().to_ascii_lowercase();
+    if low_p.starts_with("/lotus/powersuits/siriusorion/") {
+        return "sirius & orion".to_owned();
+    }
+    item.name_en.trim().to_ascii_lowercase()
 }
 
 // ============================================================================
@@ -1416,6 +1424,9 @@ pub struct IncarnonEntryView {
     pub name: String,
     pub slot: &'static str,
     pub internal_path: Option<InternalPath>,
+    /// Preferred catalog item path for the card's artwork (Incarnon Genesis adapter for Genesis
+    /// entries when present in the catalog, otherwise the weapon's `internal_path`).
+    pub icon_path: Option<InternalPath>,
     pub status: IncarnonStatus,
     pub weapon_owned: bool,
     pub blueprint_owned: bool,
@@ -1662,9 +1673,31 @@ where
         subsumed_families.insert(warframe_family_key(&name));
     }
 
+    // Group classified catalog items by canonical deduplication key so alternate DE paths
+    // for the same Warframe/weapon (e.g. Sirius & Orion's `SiriusSuit` / `OrionSuit`, or
+    // legacy seed rows alongside live DE entries) collapse to one canonical entry while
+    // preserving XP/ownership/recipes across alias paths.
+    let mut group_order: Vec<Vec<(&CatalogItem, MasteryCategory)>> = Vec::new();
+    let mut group_index: HashMap<String, usize> = HashMap::new();
+    for item in input.catalog_items {
+        let Some(cat) = classify_mastery_category(item) else {
+            continue;
+        };
+        let key = mastery_dedup_key(item);
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(&idx) = group_index.get(&key) {
+            group_order[idx].push((item, cat));
+        } else {
+            let idx = group_order.len();
+            group_index.insert(key, idx);
+            group_order.push(vec![(item, cat)]);
+        }
+    }
+
     // Build catalog MasteryItemEntry list.
     let mut items = Vec::new();
-    let mut seen_names: HashSet<String> = HashSet::new();
     let mut by_category: BTreeMap<MasteryCategory, MasteryCategoryCount> = BTreeMap::new();
     for cat in MasteryCategory::ALL {
         by_category.insert(cat, MasteryCategoryCount::default());
@@ -1677,19 +1710,37 @@ where
     let mut in_progress_count = 0usize;
     let mut missing_count = 0usize;
 
-    for item in input.catalog_items {
-        let Some(cat) = classify_mastery_category(item) else {
-            continue;
-        };
+    for group in group_order {
+        let &(item, cat) = group
+            .iter()
+            .max_by(|(a, _), (b, _)| {
+                let score = |it: &CatalogItem| {
+                    let p = it.internal_path.as_str();
+                    let has_recipe = recipe_by_result_ref.contains_key(p);
+                    let has_progress =
+                        owned_equipment_paths.contains(p) || xp_by_path.contains_key(p);
+                    let has_live_tex = it
+                        .texture_path
+                        .as_deref()
+                        .is_some_and(|t| t.contains("!00_"));
+                    (has_recipe, has_progress, has_live_tex)
+                };
+                score(a)
+                    .cmp(&score(b))
+                    .then_with(|| b.internal_path.as_str().cmp(a.internal_path.as_str()))
+            })
+            .expect("non-empty mastery group");
+
         let path_str = item.internal_path.as_str();
-        let rec = xp_by_path.get(path_str).copied();
-        let owned = owned_equipment_paths.contains(path_str);
+        let rec = group
+            .iter()
+            .filter_map(|(it, _)| xp_by_path.get(it.internal_path.as_str()).copied())
+            .max_by_key(|r| (r.mastered, r.xp));
+        let owned = group
+            .iter()
+            .any(|(it, _)| owned_equipment_paths.contains(it.internal_path.as_str()));
 
         if input.hide_founder && is_founder_item(&item.name_en) && !owned && rec.is_none() {
-            continue;
-        }
-        let name_key = item.name_en.trim().to_ascii_lowercase();
-        if name_key.is_empty() || !seen_names.insert(name_key) {
             continue;
         }
 
@@ -1699,17 +1750,34 @@ where
         let modular = is_modular_gildable(path_str, &item.name_en);
 
         let xp_from_info = rec.map_or(0, |r| r.xp);
-        let xp_from_owned = owned_equipment_xp.get(path_str).copied().unwrap_or(0);
+        let xp_from_owned = group
+            .iter()
+            .filter_map(|(it, _)| owned_equipment_xp.get(it.internal_path.as_str()).copied())
+            .max()
+            .unwrap_or(0);
         let affinity_xp = xp_from_info.max(xp_from_owned);
 
         let gilded = !modular
             || rec.is_some_and(|r| r.gilded || r.xp > 0)
-            || input.inventory_extras.gilded_paths.contains(path_str);
+            || group.iter().any(|(it, _)| {
+                input
+                    .inventory_extras
+                    .gilded_paths
+                    .contains(it.internal_path.as_str())
+            });
 
         // Rank-40 cap depends on Forma count when owned (30 + 2*forma up to 40), or XPInfo directly.
         let raw_rank = equipment_rank_from_affinity(affinity_xp, is_6k, max_rank);
         let rank = if rank40 && xp_from_info == 0 {
-            let forma = owned_equipment_forma.get(path_str).copied().unwrap_or(0);
+            let forma = group
+                .iter()
+                .filter_map(|(it, _)| {
+                    owned_equipment_forma
+                        .get(it.internal_path.as_str())
+                        .copied()
+                })
+                .max()
+                .unwrap_or(0);
             raw_rank.min((30 + 2 * forma).min(40))
         } else {
             raw_rank
@@ -1740,9 +1808,18 @@ where
         total_gear_mr_xp += mastery_xp_earned;
 
         // Foundry status & component breakdown.
-        let is_claimable = pending_claimable.contains(path_str);
-        let is_building = !is_claimable && pending_building.contains(path_str);
-        let recipe = recipe_by_result_ref.get(path_str).copied();
+        let is_claimable = group
+            .iter()
+            .any(|(it, _)| pending_claimable.contains(it.internal_path.as_str()));
+        let is_building = !is_claimable
+            && group
+                .iter()
+                .any(|(it, _)| pending_building.contains(it.internal_path.as_str()));
+        let recipe = recipe_by_result_ref.get(path_str).copied().or_else(|| {
+            group
+                .iter()
+                .find_map(|(it, _)| recipe_by_result_ref.get(it.internal_path.as_str()).copied())
+        });
 
         let foundry_status = if is_claimable {
             Some(FoundryStatus::Claimable)
@@ -1923,12 +2000,23 @@ where
             }
         });
 
-        let pinned = input.mastery_plan_pins.contains(path_str);
+        let pinned = group
+            .iter()
+            .any(|(it, _)| input.mastery_plan_pins.contains(it.internal_path.as_str()));
         let archon_slots = input
             .inventory_extras
             .archon_shards
             .by_suit
             .get(path_str)
+            .or_else(|| {
+                group.iter().find_map(|(it, _)| {
+                    input
+                        .inventory_extras
+                        .archon_shards
+                        .by_suit
+                        .get(it.internal_path.as_str())
+                })
+            })
             .cloned()
             .unwrap_or_default();
 
@@ -2862,13 +2950,31 @@ fn build_incarnon_entries(
     incarnon_state: &IncarnonInventoryState,
     live_circuit_incarnons: &[String],
 ) -> Vec<IncarnonEntryView> {
-    // Index catalog weapons & owned status by base family.
+    // Index catalog weapons, Incarnon Genesis adapters, and owned status by base family.
     let mut catalog_by_family: HashMap<String, (&CatalogItem, &'static str)> = HashMap::new();
+    let mut adapter_by_family: HashMap<String, &CatalogItem> = HashMap::new();
     let mut owned_families: HashSet<String> = HashSet::new();
     let mut evolution_by_family: HashMap<String, u8> = HashMap::new();
     let mut adapter_count_by_family: HashMap<String, i64> = HashMap::new();
 
     for it in catalog_items {
+        if it.internal_path.as_str().contains("/IncarnonAdapters/")
+            || it
+                .name_en
+                .to_ascii_lowercase()
+                .ends_with(" incarnon genesis")
+        {
+            let fam = incarnon_weapon_family(&it.name_en);
+            adapter_by_family
+                .entry(fam)
+                .and_modify(|cur| {
+                    if cur.texture_path.is_none() && it.texture_path.is_some() {
+                        *cur = it;
+                    }
+                })
+                .or_insert(it);
+            continue;
+        }
         let slot = match it.category.as_str() {
             "Primary" => "Primary",
             "Secondary" => "Secondary",
@@ -2927,6 +3033,7 @@ fn build_incarnon_entries(
             let (cat_item, slot) = catalog_by_family
                 .get(&fam)
                 .map_or((None, "Primary"), |&(ci, s)| (Some(ci), s));
+            let adapter_item = adapter_by_family.get(&fam).copied();
             let weapon_owned = owned_families.contains(&fam);
             let evolution = evolution_by_family.get(&fam).copied();
             let adapter_count = adapter_count_by_family.get(&fam).copied().unwrap_or(0);
@@ -2942,6 +3049,7 @@ fn build_incarnon_entries(
                 name: weapon_name.to_owned(),
                 slot,
                 internal_path: cat_item.map(|c| c.internal_path.clone()),
+                icon_path: adapter_item.or(cat_item).map(|c| c.internal_path.clone()),
                 status,
                 weapon_owned,
                 blueprint_owned: false,
@@ -2970,6 +3078,7 @@ fn build_incarnon_entries(
             name: weapon_name.to_owned(),
             slot,
             internal_path: cat_item.map(|c| c.internal_path.clone()),
+            icon_path: cat_item.map(|c| c.internal_path.clone()),
             status,
             weapon_owned,
             blueprint_owned,
@@ -3603,6 +3712,39 @@ mod tests {
             Some(MasteryCategory::Melee)
         );
 
+        let plague_kripath = mk_item(
+            "/Lotus/Weapons/Ostron/Melee/ModularMeleeInfested/Tips/InfestedTipOne",
+            "Plague Kripath",
+            "Melee",
+            false,
+            None,
+        );
+        assert_eq!(
+            classify_mastery_category(&plague_kripath),
+            Some(MasteryCategory::Melee)
+        );
+
+        let plague_keewar = mk_item(
+            "/Lotus/Weapons/Ostron/Melee/ModularMeleeInfested/Tips/InfestedTipTwo",
+            "Plague Keewar",
+            "Melee",
+            false,
+            None,
+        );
+        assert_eq!(
+            classify_mastery_category(&plague_keewar),
+            Some(MasteryCategory::Melee)
+        );
+
+        let plague_grip = mk_item(
+            "/Lotus/Weapons/Ostron/Melee/ModularMeleeInfested/Handles/InfestedHandleOne",
+            "Plague Akwin",
+            "Melee",
+            false,
+            None,
+        );
+        assert_eq!(classify_mastery_category(&plague_grip), None);
+
         let sentinel_gun = mk_item(
             "/Lotus/Types/Sentinels/SentinelWeapons/BurstLaserPistol",
             "Burst Laser",
@@ -3680,6 +3822,268 @@ mod tests {
             .expect("Steel Path row");
         assert_eq!(sp.access, RoadmapAccessKind::StarChart);
         assert_eq!(sp.mastery_xp_remaining, 137 * 63 + 3 * 1_000);
+    }
+
+    #[test]
+    fn canonical_dedup_picks_real_ash_prime_merges_sirius_orion_and_rejects_doppelganger() {
+        // 1. Stale synthetic Ash Prime sorts before real DE `/Lotus/Powersuits/Ninja/AshPrime`.
+        let mut fake_ash = mk_item(
+            "/Lotus/Powersuits/Ash/AshPrime",
+            "Ash Prime",
+            "Warframe",
+            false,
+            Some(30),
+        );
+        fake_ash.vaulted = true;
+        fake_ash.texture_path =
+            Some("/Lotus/Interface/Icons/StoreIcons/Warframes/AshPrime.png".to_owned());
+
+        let mut real_ash = mk_item(
+            "/Lotus/Powersuits/Ninja/AshPrime",
+            "Ash Prime",
+            "Warframe",
+            false,
+            None,
+        );
+        real_ash.vaulted = false;
+        real_ash.texture_path =
+            Some("/Lotus/Interface/Icons/StoreIcons/Primes/AshPrime.png!00_abc".to_owned());
+
+        // 2. Sirius & Orion exports two suits for one Warframe.
+        let orion = mk_item(
+            "/Lotus/Powersuits/SiriusOrion/OrionSuit",
+            "Orion & Sirius",
+            "Warframe",
+            false,
+            None,
+        );
+        let sirius = mk_item(
+            "/Lotus/Powersuits/SiriusOrion/SiriusSuit",
+            "Sirius & Orion",
+            "Warframe",
+            false,
+            None,
+        );
+
+        // 3. Doppelganger Grimoire must not shadow real Grimoire.
+        let doppel = mk_item(
+            "/Lotus/Weapons/Tenno/Grimoire/TnDoppelgangerGrimoire",
+            "Grimoire",
+            "Secondary",
+            false,
+            None,
+        );
+        let grimoire = mk_item(
+            "/Lotus/Weapons/Tenno/Grimoire/TnGrimoire",
+            "Grimoire",
+            "Secondary",
+            false,
+            None,
+        );
+        assert_eq!(classify_mastery_category(&doppel), None);
+        assert_eq!(
+            classify_mastery_category(&grimoire),
+            Some(MasteryCategory::Secondary)
+        );
+
+        let recipes = vec![
+            CatalogRecipe {
+                recipe_path: InternalPath::normalize(
+                    "/Lotus/Types/Recipes/WarframeRecipes/AshPrimeBlueprint",
+                )
+                .expect("valid"),
+                result_path: real_ash.internal_path.clone(),
+                result_count: 1,
+                build_time_sec: Some(259_200),
+                build_price: Some(25_000),
+                ingredients: vec![],
+                extra: Value::Null,
+            },
+            CatalogRecipe {
+                recipe_path: InternalPath::normalize(
+                    "/Lotus/Types/Recipes/WarframeRecipes/SiriusOrionBlueprint",
+                )
+                .expect("valid"),
+                result_path: sirius.internal_path.clone(),
+                result_count: 1,
+                build_time_sec: Some(259_200),
+                build_price: Some(25_000),
+                ingredients: vec![],
+                extra: Value::Null,
+            },
+        ];
+
+        // Player mastered the Orion variant path — progress must merge into the single canonical row.
+        let xp = vec![MasteryXpRecord {
+            internal_path: orion.internal_path.clone(),
+            xp: 900_000,
+            mastered: true,
+            helminth_subsumed: false,
+            gilded: false,
+        }];
+
+        let catalog_items = vec![fake_ash, real_ash, orion, sirius, doppel, grimoire];
+        let empty = BTreeSet::new();
+        let extras = InventoryMasteryExtras::default();
+        let proj = compute_mastery_projection(&MasteryProjectionInput {
+            catalog_items: &catalog_items,
+            catalog_recipes: &recipes,
+            catalog_relics: &[],
+            holdings: &[],
+            pending_recipes: &[],
+            mastery_xp: &xp,
+            owned_credits: 0,
+            personal_profile: None,
+            inventory_extras: &extras,
+            circuit_incarnons: &[],
+            price_for_slug: |_| None,
+            mastery_plan_pins: &empty,
+            mastery_plan_keep_mastered: &empty,
+            hide_founder: true,
+            squad_size: 1,
+            now_ms: 1_000,
+        });
+
+        let ash_rows: Vec<_> = proj
+            .items
+            .iter()
+            .filter(|i| i.name == "Ash Prime")
+            .collect();
+        assert_eq!(ash_rows.len(), 1);
+        assert_eq!(
+            ash_rows[0].internal_path.as_str(),
+            "/Lotus/Powersuits/Ninja/AshPrime"
+        );
+        assert!(!ash_rows[0].vaulted);
+
+        let twin_rows: Vec<_> = proj
+            .items
+            .iter()
+            .filter(|i| i.internal_path.as_str().contains("/SiriusOrion/"))
+            .collect();
+        assert_eq!(twin_rows.len(), 1);
+        assert_eq!(twin_rows[0].name, "Sirius & Orion");
+        assert_eq!(twin_rows[0].status, MasteryStatus::Mastered);
+
+        let grim_rows: Vec<_> = proj.items.iter().filter(|i| i.name == "Grimoire").collect();
+        assert_eq!(grim_rows.len(), 1);
+        assert_eq!(
+            grim_rows[0].internal_path.as_str(),
+            "/Lotus/Weapons/Tenno/Grimoire/TnGrimoire"
+        );
+    }
+
+    #[test]
+    fn incarnon_genesis_prefers_adapter_icon_path_while_preserving_weapon_path() {
+        let catalog_items = vec![
+            CatalogItem {
+                internal_path: InternalPath::normalize_lossy("/Lotus/Weapons/Tenno/Rifle/Rifle"),
+                category: "Primary".to_owned(),
+                name_en: "Braton".to_owned(),
+                localized_names: BTreeMap::new(),
+                mastery_req: Some(0),
+                tradable: false,
+                vaulted: false,
+                ducats: None,
+                max_rank: Some(30),
+                texture_path: Some(
+                    "/Lotus/Interface/Icons/StoreIcons/Weapons/PrimaryWeapons/Weapons/Braton.png"
+                        .to_owned(),
+                ),
+                extra: json!({}),
+            },
+            CatalogItem {
+                internal_path: InternalPath::normalize_lossy(
+                    "/Lotus/Types/Items/MiscItems/IncarnonAdapters/Primary/BratonIncarnonUnlocker",
+                ),
+                category: "Resource".to_owned(),
+                name_en: "Braton Incarnon Genesis".to_owned(),
+                localized_names: BTreeMap::new(),
+                mastery_req: None,
+                tradable: false,
+                vaulted: false,
+                ducats: None,
+                max_rank: None,
+                texture_path: Some(
+                    "/Lotus/Interface/Icons/StoreIcons/Weapons/IncarnonWeapons/BratonIncarnonAdapter.png"
+                        .to_owned(),
+                ),
+                extra: json!({}),
+            },
+            CatalogItem {
+                internal_path: InternalPath::normalize_lossy("/Lotus/Weapons/ClanTech/Bio/BioWeapon"),
+                category: "Primary".to_owned(),
+                name_en: "Torid".to_owned(),
+                localized_names: BTreeMap::new(),
+                mastery_req: Some(4),
+                tradable: false,
+                vaulted: false,
+                ducats: None,
+                max_rank: Some(30),
+                texture_path: Some(
+                    "/Lotus/Interface/Icons/StoreIcons/Weapons/PrimaryWeapons/Weapons/Torid.png"
+                        .to_owned(),
+                ),
+                extra: json!({}),
+            },
+            CatalogItem {
+                internal_path: InternalPath::normalize_lossy(
+                    "/Lotus/Weapons/Tenno/Zariman/LongGuns/PumpShotgun/ZarimanPumpShotgun",
+                ),
+                category: "Primary".to_owned(),
+                name_en: "Felarx".to_owned(),
+                localized_names: BTreeMap::new(),
+                mastery_req: Some(14),
+                tradable: false,
+                vaulted: false,
+                ducats: None,
+                max_rank: Some(30),
+                texture_path: Some(
+                    "/Lotus/Interface/Icons/StoreIcons/Weapons/PrimaryWeapons/Weapons/ZarimanPumpShotgun.png"
+                        .to_owned(),
+                ),
+                extra: json!({}),
+            },
+        ];
+
+        let rows = build_incarnon_entries(
+            &catalog_items,
+            &[],
+            &HashSet::new(),
+            &BTreeMap::new(),
+            &IncarnonInventoryState::default(),
+            &[],
+        );
+
+        let braton = rows
+            .iter()
+            .find(|r| r.name == "Braton")
+            .expect("Braton row");
+        assert_eq!(
+            braton.internal_path.as_ref().map(InternalPath::as_str),
+            Some("/Lotus/Weapons/Tenno/Rifle/Rifle")
+        );
+        assert_eq!(
+            braton.icon_path.as_ref().map(InternalPath::as_str),
+            Some("/Lotus/Types/Items/MiscItems/IncarnonAdapters/Primary/BratonIncarnonUnlocker")
+        );
+
+        // Without an adapter entry in the catalog, falls back to the weapon's own icon path.
+        let torid = rows.iter().find(|r| r.name == "Torid").expect("Torid row");
+        assert_eq!(
+            torid.icon_path.as_ref().map(InternalPath::as_str),
+            Some("/Lotus/Weapons/ClanTech/Bio/BioWeapon")
+        );
+
+        // Native Incarnon weapons use their own weapon path.
+        let felarx = rows
+            .iter()
+            .find(|r| r.name == "Felarx")
+            .expect("Felarx row");
+        assert_eq!(
+            felarx.icon_path.as_ref().map(InternalPath::as_str),
+            Some("/Lotus/Weapons/Tenno/Zariman/LongGuns/PumpShotgun/ZarimanPumpShotgun")
+        );
     }
 
     proptest! {

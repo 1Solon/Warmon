@@ -1,4 +1,4 @@
-//! All 17 WarMon GPUI views (`M1`–`M5`) + shared interactive view filter/sort state.
+//! All 16 WarMon GPUI views (`M1`–`M5`) + shared interactive view filter/sort state.
 
 pub mod dailies;
 pub mod dashboard;
@@ -10,7 +10,6 @@ pub mod mastery;
 pub mod missions;
 pub mod relics;
 pub mod rivens;
-pub mod run_analysis;
 pub mod settings;
 pub mod setup;
 pub mod stats;
@@ -205,8 +204,8 @@ pub enum CollectionCategoryTab {
 
 #[derive(Debug, Clone, Default)]
 pub struct MasteryCache {
-    /// `(inv_ptr, items_ptr, recipes_ptr, relics_ptr, prices_ptr, circuit_len, hide_founder, squad_size)`
-    pub key: (usize, usize, usize, usize, usize, usize, bool, usize),
+    /// `(inv_ptr, items_ptr, recipes_ptr, relics_ptr, prices_ptr, circuit_hash, ready_pending_count, hide_founder, squad_size)`
+    pub key: (usize, usize, usize, usize, usize, u64, usize, bool, usize),
     pub projection: Arc<MasteryProjection>,
 }
 
@@ -225,7 +224,6 @@ pub struct MasteryViewState {
     pub hide_mr_locked: bool,
     pub breakdown_expanded: bool,
     pub archon_expanded: bool,
-    pub grid_mode: bool,
     pub collection_category: CollectionCategoryTab,
     /// `0` = All, `1` = Missing, `2` = In Progress, `3` = Mastered.
     pub collection_status: usize,
@@ -233,6 +231,8 @@ pub struct MasteryViewState {
     pub collection_sort: usize,
     /// `None` = Any, `Some(true)` = Vaulted, `Some(false)` = Active.
     pub filter_vaulted: Option<bool>,
+    /// `None` = Any, `Some(true)` = Prime only, `Some(false)` = Non-Prime only.
+    pub filter_prime: Option<bool>,
     /// `None` = Any, `Some(true)` = Subsumed, `Some(false)` = Needs Helminth.
     pub filter_helminth: Option<bool>,
     /// `None` = Any, `Some(0)` = Ready, `Some(1)` = Crafting, `Some(2)` = Claimable.
@@ -266,11 +266,11 @@ impl MasteryViewState {
             hide_mr_locked: false,
             breakdown_expanded: true,
             archon_expanded: false,
-            grid_mode: true,
             collection_category: CollectionCategoryTab::All,
             collection_status: 0,
             collection_sort: 0,
             filter_vaulted: None,
+            filter_prime: None,
             filter_helminth: None,
             filter_foundry: None,
             incarnon_filter: 0,
@@ -289,7 +289,6 @@ impl MasteryViewState {
             active_tab: self.active_tab,
             roadmap_mode: self.roadmap_mode,
             squad_size: self.squad_size.clamp(1, 4),
-            grid_mode: self.grid_mode,
             breakdown_expanded: self.breakdown_expanded,
             archon_expanded: self.archon_expanded,
             hide_mr_locked: self.hide_mr_locked,

@@ -4,9 +4,9 @@ Architectural rationale is permanently recorded in [ADR-0005: Pure `OverlayOrche
 
 ## 1. Window Topology, GPUI Setup & Lifecycle (`warmon-ui`)
 
-- **Six distinct `Overlay Role` windows:** `RelicRewards`, `RelicPlanner`, `RivenLeft`, `RivenRight`, `ArbiSummary`, and `TradeNotification`. Keeping `RivenLeft` and `RivenRight` as two independent side-by-side windows leaves the center Warframe Riven card unobstructed and lets `RivenRight` transiently hide during bottom-right `"FITS IN"` weapon-plate OCR.
+- **Six distinct `Overlay Role` windows:** `RelicRewards`, `RelicPlanner`, `RivenLeft`, `RivenRight`, `TradeNotification`, and `KimGuide` (which replaced the retired `ArbiSummary` overlay role). Keeping `RivenLeft` and `RivenRight` as two independent side-by-side windows leaves the center Warframe Riven card unobstructed and lets `RivenRight` transiently hide during bottom-right `"FITS IN"` weapon-plate OCR.
 - **Lazy creation, kept warm while Warframe runs:** Each overlay window is created lazily on its first show (or Settings live Test Trigger), then kept alive and toggled via non-focus-stealing visibility calls (`ShowWindow(SW_SHOWNA)`/`SW_HIDE` + `SetWindowPos(HWND_TOPMOST, SWP_NOACTIVATE)` on Windows; surface hide/reopen on Wayland `LayerShell`; unmap/map on X11) to prevent DWM `WS_EX_LAYERED` flashes and GPUI close/recreate GPU churn. All overlay windows are cleanly destroyed on `GameSessionEnded` or explicit shutdown to reclaim GPU memory.
-- **Focus-loss auto-hide:** Whenever Warframe is minimized or loses foreground focus to another app, active overlays automatically hide and re-appear if still active on refocus — **except** while in `Interactive Unlock` mode, during Settings Placement / Test Trigger previews, or for `ArbiSummary` (which remains visible until auto-hide or dismissal).
+- **Focus-loss auto-hide:** Whenever Warframe is minimized or loses foreground focus to another app, active overlays automatically hide and re-appear if still active on refocus — **except** while in `Interactive Unlock` mode, during Settings Placement / Test Trigger previews, or for `KimGuide` (which stays visible until the conversation finishes, auto-hides, or is dismissed).
 - **Verified Standalone GPUI `0.3.0` + Win32 Overlay Invariants (`warmon-ui::platform_window`):**
   - `gpui_platform::application().with_quit_mode(QuitMode::Explicit)`.
   - `WindowOptions`: `kind: WindowKind::PopUp`, `titlebar: None`, `focus: false`, `show: true`, `is_movable: true`, `is_resizable: false`, `is_minimizable: false`, `window_background: WindowBackgroundAppearance::Transparent`, `inactive_frame_interval: None`.
@@ -18,7 +18,7 @@ Architectural rationale is permanently recorded in [ADR-0005: Pure `OverlayOrche
 ## 2. Pure `OverlayOrchestrator` State Machine & Concurrency (`warmon-domain` / `warmon-app`)
 
 - **Single pure, clock- and deadline-driven reducer in `warmon-domain`:** Mirrors `TelemetryReducer` ([ADR-0002](../adr/0002-read-only-inventory-and-pure-telemetry-pipeline.md)). Owned by `warmon-app`, it consumes `GameEvent`s, hotkey triggers, OCR/price-enrichment results, bounds updates, and `Tick { now_ms }`, returning `OverlayEffect`s (schedule capture/OCR, hide-before-capture, fetch WFM auctions/prices, submit `+rep`, open URL/main view), `Arc<OverlaySnapshot>` updates, and `next_deadline_ms`.
-- **Generation-token cancellation & modal exclusivity:** Every scan/session increments a monotonic generation token so superseded or closed-screen OCR completions are discarded cleanly. `RelicRewards`, `RelicPlanner`, and `RivenSession` (`RivenLeft` + `RivenRight`) are mutually exclusive modal game screens (opening a newer screen cancels/hides the previous one), while `ArbiSummary` and `TradeNotification` operate independently and may coexist alongside any modal overlay.
+- **Generation-token cancellation & modal exclusivity:** Every scan/session increments a monotonic generation token so superseded or closed-screen OCR completions are discarded cleanly. `RelicRewards`, `RelicPlanner`, and `RivenSession` (`RivenLeft` + `RivenRight`) are mutually exclusive modal game screens (opening a newer screen cancels/hides the previous one), while `KimGuide` and `TradeNotification` operate independently and may coexist alongside any modal overlay.
 - **Hide-before-capture handshake:** Before `warmon-app` invokes `ScreenCapturer`, any visible overlay whose current screen rect intersects the requested capture region is hidden and acknowledged by `warmon-ui` (with a tight timeout bound) before the frame is grabbed, preventing OCR from ever self-reading WarMon's own HUD.
 
 ## 3. Per-Role Trigger, Sync & Dismissal Specs
@@ -41,9 +41,9 @@ Architectural rationale is permanently recorded in [ADR-0005: Pure `OverlayOrche
      - 4-source weapon ID (Diorama `/Lotus/Weapons/...` → cycle dialog → card title OCR → bottom-right `"FITS IN"` plate OCR with transient `RivenRight` hide-before-capture).
    - `10 min` idle / `30 min` hard session cap; manual `F6` rescan.
    - In `Interactive Unlock` mode (`F7`), clicking a Similar WFM Listing opens its URL in the OS default browser, and the Auctions/Direct filter toggle is directly interactive on the card.
-4. **`ArbiSummary`:**
-   - Auto-shows on `ArbiRunFinalized` (when enabled) with configurable `auto_hide_seconds` (default `30 s`, `0` = stay until dismissed).
-   - When unlocked (or via `Dismiss Active Overlays` / `Esc`), supports **Open Details** (restores/focuses WarMon's main window and navigates directly to that run in `Run Analysis`) and **Close**.
+4. **`KimGuide` (replaced retired `ArbiSummary`):**
+   - Auto-opens non-focus-stealing whenever Warframe 1999 / Old Peace KIM chat telemetry (`EE.log`) starts a conversation, seeded from synced `DialogueHistory` flags.
+   - Displays the optimal choice path for the active `KimOptimizeMode` (`MaxChemistry` vs `RomanceAndTrust`) and per-group romance target, with one-click mode toggle and dismissal (`Esc` / close button). *(Legacy `overlay.toml` files containing `[roles.arbi_summary]` are migrated cleanly without error.)*
 5. **`TradeNotification`:**
    - Fixed-geometry toast (optionally following global scale), configurable `duration_seconds` (default `10 s`, extended by `rep_extension_seconds = 5 s` while a WFM `+rep` offer is pending).
    - **FIFO queue (max 3)** for rapid back-to-back trades.
@@ -69,7 +69,7 @@ Architectural rationale is permanently recorded in [ADR-0005: Pure `OverlayOrche
   - *`RelicRewards`:* toggles for `plat_price`, `ducats`, `owned_count`, `mastery_badge`, `foundry_badge`, `vaulted_badge`, `set_progress_and_price`, `set_part_chips` (up to 6), `best_pick_footer`, plus section order (`[header, price_bar, status_chips, set_parts]`).
   - *`RelicPlanner`:* `max_cards` (`5`), `max_reward_rows` (`6`), toggles for `vaulted_badge`, `ducat_ev`, `owned_counts`, `drop_chances`.
   - *`RivenLeft` / `RivenRight`:* toggles for `stat_letter_grades`, `roll_progress_bars`, `roll_tier_badge`, `best_attributes_chips`, `similar_wfm_listings` (configurable row limit), `show_auctions_default`, plus section order (`[header, stats, best_attributes, similar_listings]`).
-  - *`ArbiSummary`:* `auto_hide_seconds` (`30`, `0` = manual), toggles for `vitus_expected_std`, `drone_and_kill_rates`, `saturation_pct`, `squad_list`.
+  - *`KimGuide` (replaced retired `ArbiSummary`):* `enabled`, `anchor` (`AnchorCorner`), `display_uuid` monitor selection, `opacity`, plus optimize mode (`MaxChemistry` | `RomanceAndTrust`) and per-group romance targets in `config.toml`.
   - *`TradeNotification`:* `duration_seconds` (`10`), `rep_extension_seconds` (`5`), toggles for `item_thumbnail`, `wfm_match_status`, `rep_offer_prompt`.
 - **Settings Placement & Layout Studio + Onboarding:** Settings → **Overlay** embeds a native GPUI scaled 16:9 (or active game aspect) preview canvas for anchor dragging, opacity/density/scale/field/section-order controls, **"Reset Defaults"**, and per-role **"Test Trigger (Live on Screen)"**.
 

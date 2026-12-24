@@ -1,0 +1,6 @@
+# Per-test timeout guardrails for `cargo nextest run` (used automatically by `cargo xtask check-all`
+# when `cargo-nextest` is installed locally, preventing SQLite or async deadlocks from hanging CI/dev).
+
+[profile.default]
+slow-timeout = { period = "15s", terminate-after = 2 }
+fail-fast = false

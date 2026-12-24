@@ -89,12 +89,14 @@ pub(crate) fn render_cycle_card(
     now_sec: u64,
     theme: &WarMonTheme,
 ) -> AnyElement {
+    let cycle = cycle.projected_at(now_sec.saturating_mul(1_000));
     let col = cycle_state_color(&cycle.state, theme);
     div()
         .flex()
         .flex_col()
         .flex_1()
         .min_w(px(184.0))
+        .rounded(theme.radius_sm())
         .bg(theme.bg_deep().to_gpui_rgb())
         .border_1()
         .border_color(theme.hairline_border())
@@ -129,6 +131,7 @@ pub(crate) fn render_cycle_card(
                                         .items_center()
                                         .justify_center()
                                         .size(px(34.0))
+                                        .rounded(theme.radius_sm())
                                         .bg(theme.palette.surface.to_gpui_rgb())
                                         .border_1()
                                         .border_color(theme.hairline_border())
@@ -432,6 +435,7 @@ fn render_world_sections(
                     .flex()
                     .flex_col()
                     .w(px(252.0))
+                    .rounded(theme.radius_sm())
                     .bg(theme.bg_deep().to_gpui_rgb())
                     .border_1()
                     .border_color(theme.hairline_border())
@@ -544,6 +548,7 @@ fn render_world_sections(
                     .flex_col()
                     .gap(px(6.0))
                     .p(px(10.0))
+                    .rounded(theme.radius_sm())
                     .bg(theme.bg_deep().to_gpui_rgb())
                     .border_1()
                     .border_color(theme.hairline_border())
@@ -614,6 +619,7 @@ fn render_world_sections(
         .child(
             div()
                 .p(px(11.0))
+                .rounded(theme.radius_sm())
                 .bg(theme.bg_deep().to_gpui_rgb())
                 .border_1()
                 .border_color(theme.strong_border())
@@ -646,6 +652,7 @@ fn render_world_sections(
         .child(
             div()
                 .p(px(11.0))
+                .rounded(theme.radius_sm())
                 .bg(theme.bg_deep().to_gpui_rgb())
                 .border_1()
                 .border_color(theme.hairline_border())
@@ -785,7 +792,13 @@ fn render_arbis_tab(
 
     let mut panel = section_panel_with_icon(
         theme,
-        nav_icon(catalog, NavEntry::RunAnalysis, 16.0, theme.palette.primary),
+        game_icon(
+            catalog,
+            "world_arbi",
+            IconName::Activity,
+            16.0,
+            theme.palette.primary,
+        ),
         format!(
             "Arbitration Schedule ({} entries cached)",
             format_int(state.arbi_schedule.len() as i64)
@@ -795,7 +808,13 @@ fn render_arbis_tab(
 
     if display.is_empty() {
         panel = panel.child(empty_state_with_icon(
-            nav_icon(catalog, NavEntry::RunAnalysis, 22.0, theme.palette.muted),
+            game_icon(
+                catalog,
+                "world_arbi",
+                IconName::Activity,
+                22.0,
+                theme.palette.muted,
+            ),
             "No Arbitrations Matching Filter",
             "Refresh Catalog to sync browse.wf/arbys.txt or turn off Favorites Only.",
             theme,
@@ -932,6 +951,7 @@ fn render_baro_tab(
                         .gap(px(8.0))
                         .w(px(210.0))
                         .p(px(11.0))
+                        .rounded(theme.radius_sm())
                         .bg(theme.bg_deep().to_gpui_rgb())
                         .border_1()
                         .border_color(theme.hairline_border())

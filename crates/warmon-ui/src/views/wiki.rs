@@ -80,9 +80,6 @@ pub fn render_wiki_view(
         // Quick-browse catalog preview when query is empty
         for (idx, item) in catalog.items.iter().take(35).enumerate() {
             let path_str = item.internal_path.as_str();
-            if catalog.local_icon_for(path_str).is_none() {
-                missing_icons.push(path_str.to_owned());
-            }
             let inspect_path = item.internal_path.clone();
             let inspect_item = item.clone();
             results_panel = results_panel.child(
@@ -98,7 +95,14 @@ pub fn render_wiki_view(
                             cx,
                         );
                     }))
-                    .child(item_artwork(catalog, path_str, &item.category, 30.0, theme))
+                    .child(item_artwork(
+                        catalog,
+                        path_str,
+                        &item.category,
+                        30.0,
+                        theme,
+                        &mut missing_icons,
+                    ))
                     .child(
                         div()
                             .flex_1()
@@ -127,9 +131,6 @@ pub fn render_wiki_view(
     } else {
         for (idx, hit) in result.items.iter().take(80).enumerate() {
             let path_str = hit.internal_path.as_str();
-            if catalog.local_icon_for(path_str).is_none() {
-                missing_icons.push(path_str.to_owned());
-            }
             let inspect_path = hit.internal_path.clone();
             let inspect_item = catalog.lookup_item(path_str).cloned();
             results_panel = results_panel.child(
@@ -145,7 +146,14 @@ pub fn render_wiki_view(
                             cx,
                         );
                     }))
-                    .child(item_artwork(catalog, path_str, &hit.category, 30.0, theme))
+                    .child(item_artwork(
+                        catalog,
+                        path_str,
+                        &hit.category,
+                        30.0,
+                        theme,
+                        &mut missing_icons,
+                    ))
                     .child(
                         div()
                             .flex_1()

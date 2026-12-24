@@ -31,9 +31,9 @@ use crate::components::{
     ButtonVariant, InspectorTarget, action_button, anchored_popover,
     artwork_bay as base_artwork_bay, category_accent, compact_action_button, dismiss_backdrop,
     empty_state, format_compact, format_int, game_icon, ghost_tab, header_stat, header_stats_row,
-    popover_check_row, popover_header, popover_option_row, progress_bar, responsive_grid_columns,
-    subtle_tag, toolbar_button, toolbar_row, ui_icon, vertical_scrollbar, view_header,
-    virtual_scroll_viewport,
+    popover_check_row, popover_header, popover_option_row, progress_bar, resolve_item_icon,
+    responsive_grid_columns, subtle_tag, toolbar_button, toolbar_row, ui_icon, vertical_scrollbar,
+    view_header, virtual_scroll_viewport,
 };
 use crate::i18n::{I18n, MsgKey};
 use crate::image_cache::WarMonImageCache;
@@ -69,7 +69,9 @@ fn format_age_short(synced_at_ms: i64, now_sec: u64) -> String {
     }
 }
 
-/// Recessed left artwork bay backed by `components::artwork_bay`.
+/// Recessed left artwork bay backed by `components::artwork_bay`, recording any missing icon
+/// into `missing_icons` so callers never forget hydration.
+#[allow(clippy::too_many_arguments)]
 fn artwork_bay(
     catalog: &Arc<CatalogState>,
     path: &str,
@@ -78,8 +80,9 @@ fn artwork_bay(
     img_size: f32,
     badge: Option<String>,
     theme: &WarMonTheme,
+    missing_icons: &mut Vec<String>,
 ) -> AnyElement {
-    let art_el: AnyElement = if let Some(local) = catalog.local_icon_for(path) {
+    let art_el: AnyElement = if let Some(local) = resolve_item_icon(catalog, path, missing_icons) {
         img(local.clone())
             .size(px(img_size))
             .object_fit(ObjectFit::Contain)
@@ -91,6 +94,7 @@ fn artwork_bay(
             .items_center()
             .justify_center()
             .size(px(img_size.min(34.0)))
+            .rounded(theme.radius_sm())
             .bg(accent.with_alpha(0.10))
             .border_1()
             .border_color(accent.with_alpha(0.24))
@@ -123,7 +127,13 @@ fn render_part_pips(
             }
             ComponentOwnershipState::Missing => theme.palette.border.with_alpha(0.55),
         };
-        dots = dots.child(div().w(px(7.0)).h(px(4.0)).bg(fill));
+        dots = dots.child(
+            div()
+                .w(px(7.0))
+                .h(px(4.0))
+                .rounded(theme.radius_pip())
+                .bg(fill),
+        );
     }
     div()
         .flex()
@@ -180,6 +190,16 @@ fn action_verb_for_roadmap(entry: &RoadmapEntry) -> String {
     }
 }
 
+pub(crate) fn count_ready_pending_recipes(
+    pending: &[warmon_domain::PendingRecipe],
+    now_ms: i64,
+) -> usize {
+    pending
+        .iter()
+        .filter(|p| p.completion_at_ms <= now_ms)
+        .count()
+}
+
 fn dispatch_save_prefs(this: &ShellRoot) {
     this.dispatch(AppCommand::SaveMasteryUiPrefs(
         this.view_states.mastery.to_prefs(),
@@ -208,7 +228,7 @@ pub fn render_mastery_view(
     view_state: &mut MasteryViewState,
     search_slot: AnyElement,
     content_width_px: f32,
-    now_sec: u64,
+    now_ms: i64,
     theme: &WarMonTheme,
     i18n: &I18n,
     cx: &mut Context<ShellRoot>,
@@ -222,7 +242,6 @@ pub fn render_mastery_view(
         };
         view_state.roadmap_mode = inv.mastery_prefs.roadmap_mode.min(5);
         view_state.squad_size = inv.mastery_prefs.squad_size.clamp(1, 4);
-        view_state.grid_mode = inv.mastery_prefs.grid_mode;
         view_state.breakdown_expanded = inv.mastery_prefs.breakdown_expanded;
         view_state.archon_expanded = inv.mastery_prefs.archon_expanded;
         view_state.hide_mr_locked = inv.mastery_prefs.hide_mr_locked;
@@ -235,13 +254,23 @@ pub fn render_mastery_view(
         .as_ref()
         .map_or(&[], |c| c.steel_path_incarnons.as_slice());
 
+    let circuit_hash = {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        circuit_incarnons.hash(&mut h);
+        h.finish()
+    };
+    let now_sec = (now_ms.max(0) as u64) / 1_000;
+    let ready_pending_count = count_ready_pending_recipes(&inv.pending_recipes, now_ms);
+
     let cache_key = (
         Arc::as_ptr(inv) as usize,
         Arc::as_ptr(&catalog.items) as usize,
         Arc::as_ptr(&catalog.recipes) as usize,
         Arc::as_ptr(&catalog.relics) as usize,
         Arc::as_ptr(&market.price_snapshots) as usize,
-        circuit_incarnons.len(),
+        circuit_hash,
+        ready_pending_count,
         hide_founder,
         view_state.squad_size,
     );
@@ -263,7 +292,7 @@ pub fn render_mastery_view(
             mastery_plan_keep_mastered: &inv.mastery_plan_keep_mastered,
             hide_founder,
             squad_size: view_state.squad_size,
-            now_ms: (now_sec as i64).saturating_mul(1_000),
+            now_ms,
         });
         view_state.cache.key = cache_key;
         view_state.cache.projection = Arc::new(proj);
@@ -291,16 +320,22 @@ pub fn render_mastery_view(
     );
 
     // 3. Active Tab Content
-    let body_el: AnyElement = match view_state.active_tab {
-        0 => render_next_up_body(&proj, catalog, has_inventory, view_state, theme, i18n, cx),
-        1 => render_collection_body(
-            &proj,
-            catalog,
-            view_state,
-            content_width_px,
-            theme,
-            i18n,
-            cx,
+    let (body_el, missing_icons): (AnyElement, Vec<String>) = match view_state.active_tab {
+        0 => (
+            render_next_up_body(&proj, catalog, has_inventory, view_state, theme, i18n, cx),
+            Vec::new(),
+        ),
+        1 => (
+            render_collection_body(
+                &proj,
+                catalog,
+                view_state,
+                content_width_px,
+                theme,
+                i18n,
+                cx,
+            ),
+            Vec::new(),
         ),
         _ => render_incarnon_body(
             &proj,
@@ -339,7 +374,7 @@ pub fn render_mastery_view(
         ));
     }
 
-    (root.into_any_element(), Vec::new())
+    (root.into_any_element(), missing_icons)
 }
 
 // ============================================================================
@@ -573,11 +608,17 @@ fn render_header(
                         .gap(px(5.0))
                         .px(px(6.0))
                         .py(px(2.0))
+                        .rounded(theme.radius_xs())
                         .bg(theme.bg_deep().to_gpui_rgb())
                         .border_1()
                         .border_color(subtle_border)
                         .text_xs()
-                        .child(div().size(px(6.0)).bg(col.to_gpui_rgb()))
+                        .child(
+                            div()
+                                .size(px(6.0))
+                                .rounded(theme.radius_pip())
+                                .bg(col.to_gpui_rgb()),
+                        )
                         .child(
                             div()
                                 .text_color(theme.palette.foreground.to_gpui_rgb())
@@ -727,9 +768,14 @@ fn render_primary_toolbar(
 
     // Active filter badge count for the current tab.
     let active_filter_count = match view_state.active_tab {
-        0 => usize::from(view_state.hide_mr_locked) + usize::from(view_state.squad_size != 1),
+        0 => {
+            usize::from(view_state.hide_mr_locked)
+                + usize::from(view_state.filter_prime.is_some())
+                + usize::from(view_state.squad_size != 1)
+        }
         1 => {
-            usize::from(view_state.filter_vaulted.is_some())
+            usize::from(view_state.filter_prime.is_some())
+                + usize::from(view_state.filter_vaulted.is_some())
                 + usize::from(view_state.filter_helminth.is_some())
                 + usize::from(view_state.filter_foundry.is_some())
         }
@@ -763,20 +809,55 @@ fn render_primary_toolbar(
 
         match view_state.active_tab {
             0 => {
-                pop_body = pop_body.child(
-                    popover_check_row(
-                        "m-f-hide-mr",
-                        "Hide MR-locked",
-                        view_state.hide_mr_locked,
-                        theme,
+                pop_body = pop_body
+                    .child(
+                        popover_check_row(
+                            "m-f-hide-mr",
+                            "Hide MR-locked",
+                            view_state.hide_mr_locked,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.view_states.mastery.hide_mr_locked =
+                                !this.view_states.mastery.hide_mr_locked;
+                            dispatch_save_prefs(this);
+                            cx.notify();
+                        })),
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.view_states.mastery.hide_mr_locked =
-                            !this.view_states.mastery.hide_mr_locked;
-                        dispatch_save_prefs(this);
-                        cx.notify();
-                    })),
-                );
+                    .child(
+                        popover_check_row(
+                            "m-f-prime",
+                            "Prime only",
+                            view_state.filter_prime == Some(true),
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.view_states.mastery.filter_prime =
+                                if this.view_states.mastery.filter_prime == Some(true) {
+                                    None
+                                } else {
+                                    Some(true)
+                                };
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        popover_check_row(
+                            "m-f-non-prime",
+                            "Non-Prime only",
+                            view_state.filter_prime == Some(false),
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.view_states.mastery.filter_prime =
+                                if this.view_states.mastery.filter_prime == Some(false) {
+                                    None
+                                } else {
+                                    Some(false)
+                                };
+                            cx.notify();
+                        })),
+                    );
 
                 // Squad size for Relic odds
                 let mut sq_row = div()
@@ -795,6 +876,8 @@ fn render_primary_toolbar(
                 let mut sq_btns = div()
                     .flex()
                     .flex_row()
+                    .rounded(theme.radius_sm())
+                    .overflow_hidden()
                     .border_1()
                     .border_color(subtle_border);
                 for sz in 1..=4usize {
@@ -883,6 +966,40 @@ fn render_primary_toolbar(
                 pop_body = pop_body
                     .child(
                         popover_check_row(
+                            "m-c-prime",
+                            "Prime only",
+                            view_state.filter_prime == Some(true),
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.view_states.mastery.filter_prime =
+                                if this.view_states.mastery.filter_prime == Some(true) {
+                                    None
+                                } else {
+                                    Some(true)
+                                };
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        popover_check_row(
+                            "m-c-non-prime",
+                            "Non-Prime only",
+                            view_state.filter_prime == Some(false),
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.view_states.mastery.filter_prime =
+                                if this.view_states.mastery.filter_prime == Some(false) {
+                                    None
+                                } else {
+                                    Some(false)
+                                };
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        popover_check_row(
                             "m-c-vaulted",
                             "Vaulted only",
                             view_state.filter_vaulted == Some(true),
@@ -948,20 +1065,6 @@ fn render_primary_toolbar(
                                 };
                             cx.notify();
                         })),
-                    )
-                    .child(
-                        popover_check_row(
-                            "m-c-grid-mode",
-                            "Card grid layout",
-                            view_state.grid_mode,
-                            theme,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.view_states.mastery.grid_mode =
-                                !this.view_states.mastery.grid_mode;
-                            dispatch_save_prefs(this);
-                            cx.notify();
-                        })),
                     );
             }
             _ => {
@@ -989,10 +1092,12 @@ fn render_primary_toolbar(
                 match active_tab {
                     0 => {
                         this.view_states.mastery.hide_mr_locked = false;
+                        this.view_states.mastery.filter_prime = None;
                         this.view_states.mastery.squad_size = 1;
                         dispatch_save_prefs(this);
                     }
                     1 => {
+                        this.view_states.mastery.filter_prime = None;
                         this.view_states.mastery.filter_vaulted = None;
                         this.view_states.mastery.filter_helminth = None;
                         this.view_states.mastery.filter_foundry = None;
@@ -1171,6 +1276,7 @@ fn render_next_up_body(
             .items_center()
             .justify_center()
             .gap(px(12.0))
+            .rounded(theme.radius_lg())
             .bg(theme.palette.surface.to_gpui_rgb())
             .border_1()
             .border_color(theme.hairline_border())
@@ -1202,17 +1308,9 @@ fn render_next_up_body(
 
     let rm = &proj.roadmap;
     let current_mr = proj.summary.rank;
-    let hide_mr = view_state.hide_mr_locked;
     let q = view_state.search_query.trim().to_ascii_lowercase();
-    let keep_entry = |e: &RoadmapEntry| -> bool {
-        if hide_mr && e.mastery_req > current_mr {
-            return false;
-        }
-        q.is_empty()
-            || e.name.to_ascii_lowercase().contains(&q)
-            || e.category_label.to_ascii_lowercase().contains(&q)
-            || e.detail_subtitle.to_ascii_lowercase().contains(&q)
-    };
+    let keep_entry =
+        |e: &RoadmapEntry| matches_next_up_filter(e, &proj.items, current_mr, view_state, &q);
 
     let mut rows: Vec<TriageRow> = Vec::new();
     let mode = view_state.roadmap_mode;
@@ -1361,13 +1459,14 @@ fn render_next_up_body(
             .flex()
             .items_center()
             .justify_center()
+            .rounded(theme.radius_lg())
             .bg(theme.palette.surface.to_gpui_rgb())
             .border_1()
             .border_color(theme.hairline_border())
             .child(empty_state(
                 IconName::Award,
                 "No Matching Targets",
-                "Clear your search or adjust the tier and MR filters.",
+                "Clear your search or adjust the tier and filters.",
                 theme,
             ))
             .into_any_element();
@@ -1445,21 +1544,15 @@ fn render_next_up_body(
                             entry.access,
                             RoadmapAccessKind::StarChart | RoadmapAccessKind::Intrinsic
                         );
-                        if !is_world_row && catalog.local_icon_for(path_str).is_none() {
-                            batch_icons.push(path_str.to_owned());
-                        }
                         let mr_locked = entry.mastery_req > current_mr;
                         let inspect_path = entry.internal_path.clone();
                         let inspect_item = catalog.lookup_item(path_str).cloned();
 
                         let bay: AnyElement = if is_world_row {
-                            let (icon_key, fallback) = match path_str {
-                                "/WarMon/World/StarChart" => ("nav_world", IconName::Compass),
-                                "/WarMon/World/SteelPath" => ("world_steel_path", IconName::Shield),
-                                "/WarMon/Intrinsics/Railjack" => {
-                                    ("world_railjack", IconName::Sparkles)
-                                }
-                                _ => ("world_duviri", IconName::Sparkles),
+                            let fallback = match path_str {
+                                "/WarMon/World/StarChart" => IconName::Compass,
+                                "/WarMon/World/SteelPath" => IconName::Shield,
+                                _ => IconName::Sparkles,
                             };
                             div()
                                 .flex()
@@ -1473,7 +1566,12 @@ fn render_next_up_body(
                                 .border_color(theme_r.hairline_border())
                                 .child(game_icon(
                                     &catalog,
-                                    icon_key,
+                                    match path_str {
+                                        "/WarMon/World/StarChart" => "nav_world",
+                                        "/WarMon/World/SteelPath" => "world_steel_path",
+                                        "/WarMon/Intrinsics/Railjack" => "world_railjack",
+                                        _ => "world_duviri",
+                                    },
                                     fallback,
                                     40.0,
                                     theme_r.palette.primary,
@@ -1488,6 +1586,7 @@ fn render_next_up_body(
                                 40.0,
                                 None,
                                 &theme_r,
+                                &mut batch_icons,
                             )
                         };
 
@@ -1573,6 +1672,7 @@ fn render_next_up_body(
                                         .flex()
                                         .flex_row()
                                         .items_stretch()
+                                        .rounded(theme_r.radius_md())
                                         .overflow_hidden()
                                         .bg(theme_r.palette.surface.to_gpui_rgb())
                                         .border_1()
@@ -1723,7 +1823,7 @@ fn render_next_up_body(
         }),
     );
 
-    virtual_scroll_viewport(list, &scroll_handle, &sb_theme, true).into_any_element()
+    virtual_scroll_viewport(list, &scroll_handle, &sb_theme, false).into_any_element()
 }
 
 // ============================================================================
@@ -1767,6 +1867,7 @@ fn render_collection_body(
                 .cursor_pointer()
                 .px(px(9.0))
                 .py(px(5.0))
+                .rounded(theme.radius_sm())
                 .bg(if active {
                     theme.palette.primary.with_alpha(0.14)
                 } else {
@@ -1812,6 +1913,9 @@ fn render_collection_body(
             .incomplete_sets
             .iter()
             .filter(|s| {
+                if view_state.filter_prime == Some(false) {
+                    return false;
+                }
                 if let Some(v) = view_state.filter_vaulted
                     && s.vaulted != v
                 {
@@ -1828,6 +1932,7 @@ fn render_collection_body(
                 .flex()
                 .items_center()
                 .justify_center()
+                .rounded(theme.radius_lg())
                 .bg(theme.palette.surface.to_gpui_rgb())
                 .border_1()
                 .border_color(theme.hairline_border())
@@ -1857,9 +1962,6 @@ fn render_collection_body(
                             continue;
                         };
                         let p = set.internal_path.as_str();
-                        if catalog.local_icon_for(p).is_none() {
-                            batch_icons.push(p.to_owned());
-                        }
                         let inspect_path = set.internal_path.clone();
                         let inspect_item = catalog.lookup_item(p).cloned();
 
@@ -1877,6 +1979,7 @@ fn render_collection_body(
                                         .flex()
                                         .flex_row()
                                         .items_stretch()
+                                        .rounded(theme_s.radius_md())
                                         .overflow_hidden()
                                         .bg(theme_s.palette.surface.to_gpui_rgb())
                                         .border_1()
@@ -1895,7 +1998,14 @@ fn render_collection_body(
                                             );
                                         }))
                                         .child(artwork_bay(
-                                            &catalog, p, "Prime", 60.0, 40.0, None, &theme_s,
+                                            &catalog,
+                                            p,
+                                            "Prime",
+                                            60.0,
+                                            40.0,
+                                            None,
+                                            &theme_s,
+                                            &mut batch_icons,
                                         ))
                                         .child(
                                             div()
@@ -1985,7 +2095,7 @@ fn render_collection_body(
                     out
                 }),
             );
-            virtual_scroll_viewport(list, &scroll_handle, &sb_theme, true).into_any_element()
+            virtual_scroll_viewport(list, &scroll_handle, &sb_theme, false).into_any_element()
         };
 
         return div()
@@ -2015,6 +2125,7 @@ fn render_collection_body(
                 .cursor_pointer()
                 .px(px(8.0))
                 .py(px(4.0))
+                .rounded(theme.radius_sm())
                 .bg(if active {
                     theme.palette.primary.with_alpha(0.14)
                 } else {
@@ -2063,49 +2174,7 @@ fn render_collection_body(
         .items
         .iter()
         .enumerate()
-        .filter_map(|(i, it)| {
-            if let CollectionCategoryTab::Category(cat) = view_state.collection_category
-                && it.category != cat
-            {
-                return None;
-            }
-            match view_state.collection_status {
-                1 if it.status != MasteryStatus::Missing => return None,
-                2 if !it.status.is_in_progress_bucket() => return None,
-                3 if it.status != MasteryStatus::Mastered => return None,
-                _ => {}
-            }
-            if let Some(v) = view_state.filter_vaulted
-                && it.vaulted != v
-            {
-                return None;
-            }
-            if let Some(h) = view_state.filter_helminth
-                && it.helminth_subsumed != Some(h)
-            {
-                return None;
-            }
-            match view_state.filter_foundry {
-                Some(0)
-                    if !matches!(
-                        it.foundry_status,
-                        Some(FoundryStatus::ReadyDirect | FoundryStatus::ReadyChain)
-                    ) =>
-                {
-                    return None;
-                }
-                Some(1) if it.foundry_status != Some(FoundryStatus::InProgress) => return None,
-                Some(2) if it.foundry_status != Some(FoundryStatus::Claimable) => return None,
-                _ => {}
-            }
-            if !q.is_empty()
-                && !it.name.to_ascii_lowercase().contains(&q)
-                && !it.category.label().to_ascii_lowercase().contains(&q)
-            {
-                return None;
-            }
-            Some(i)
-        })
+        .filter_map(|(i, it)| matches_collection_filter(it, view_state, &q).then_some(i))
         .collect();
 
     match view_state.collection_sort {
@@ -2148,6 +2217,7 @@ fn render_collection_body(
             .flex()
             .items_center()
             .justify_center()
+            .rounded(theme.radius_lg())
             .bg(theme.palette.surface.to_gpui_rgb())
             .border_1()
             .border_color(theme.hairline_border())
@@ -2158,7 +2228,7 @@ fn render_collection_body(
                 theme,
             ))
             .into_any_element()
-    } else if view_state.grid_mode {
+    } else {
         let cols = if content_width_px < 700.0 {
             1u16
         } else if content_width_px < 1040.0 {
@@ -2201,12 +2271,14 @@ fn render_collection_body(
                             continue;
                         };
                         let idx = start + off;
-                        let p = it.internal_path.as_str();
-                        if catalog.local_icon_for(p).is_none() {
-                            batch_icons.push(p.to_owned());
-                        }
-                        grid_row =
-                            grid_row.child(render_collection_card(it, idx, &catalog, &theme_g, cx));
+                        grid_row = grid_row.child(render_collection_card(
+                            it,
+                            idx,
+                            &catalog,
+                            &theme_g,
+                            &mut batch_icons,
+                            cx,
+                        ));
                     }
                     rows.push(
                         div()
@@ -2222,134 +2294,7 @@ fn render_collection_body(
                 rows
             }),
         );
-        virtual_scroll_viewport(list, &scroll_handle, &sb_theme, true).into_any_element()
-    } else {
-        let total = indices.len();
-        let indices = Arc::new(indices);
-        let proj_c = Arc::clone(proj);
-        let catalog = Arc::clone(catalog);
-        let sb_theme = theme.clone();
-        let theme_l = theme.clone();
-        let scroll_handle = view_state.scroll_handle.clone();
-
-        let list = uniform_list(
-            "mastery-col-list",
-            total,
-            cx.processor(move |this, range: Range<usize>, _window, cx| {
-                let mut batch_icons = Vec::new();
-                let mut out = Vec::with_capacity(range.len());
-                for idx in range {
-                    let Some(&entry_idx) = indices.get(idx) else {
-                        continue;
-                    };
-                    let Some(it) = proj_c.items.get(entry_idx) else {
-                        continue;
-                    };
-                    let p = it.internal_path.as_str();
-                    if catalog.local_icon_for(p).is_none() {
-                        batch_icons.push(p.to_owned());
-                    }
-                    let inspect_path = it.internal_path.clone();
-                    let inspect_item = catalog.lookup_item(p).cloned();
-                    let (st_lbl, st_col) = status_spec(it.status, &theme_l);
-
-                    out.push(
-                        div()
-                            .w_full()
-                            .h(px(58.0))
-                            .pb(px(6.0))
-                            .child(
-                                div()
-                                    .id(format!("col-row-{idx}"))
-                                    .cursor_pointer()
-                                    .w_full()
-                                    .h_full()
-                                    .flex()
-                                    .flex_row()
-                                    .items_stretch()
-                                    .overflow_hidden()
-                                    .bg(theme_l.palette.surface.to_gpui_rgb())
-                                    .border_1()
-                                    .border_color(theme_l.hairline_border())
-                                    .hover(|st| {
-                                        st.bg(theme_l.palette.elevated.to_gpui_rgb())
-                                            .border_color(theme_l.strong_border())
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_inspector(
-                                            InspectorTarget::ItemDetail {
-                                                internal_path: inspect_path.clone(),
-                                                item: inspect_item.clone(),
-                                            },
-                                            cx,
-                                        );
-                                    }))
-                                    .child(artwork_bay(
-                                        &catalog,
-                                        p,
-                                        it.category.label(),
-                                        56.0,
-                                        36.0,
-                                        None,
-                                        &theme_l,
-                                    ))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .px(px(12.0))
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(12.0))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(
-                                                        theme_l.palette.foreground.to_gpui_rgb(),
-                                                    )
-                                                    .child(it.name.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w(px(86.0))
-                                                    .text_xs()
-                                                    .text_color(theme_l.palette.muted.to_gpui_rgb())
-                                                    .child(it.category.label()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w(px(52.0))
-                                                    .text_right()
-                                                    .text_xs()
-                                                    .text_color(theme_l.palette.muted.to_gpui_rgb())
-                                                    .child(format!("{}/{}", it.rank, it.max_rank)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w(px(74.0))
-                                                    .text_right()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(st_col.to_gpui_rgb())
-                                                    .child(st_lbl),
-                                            ),
-                                    ),
-                            )
-                            .into_any_element(),
-                    );
-                }
-                if !batch_icons.is_empty() {
-                    this.enqueue_missing_icons(batch_icons);
-                }
-                out
-            }),
-        );
-        virtual_scroll_viewport(list, &scroll_handle, &sb_theme, true).into_any_element()
+        virtual_scroll_viewport(list, &scroll_handle, &sb_theme, false).into_any_element()
     };
 
     div()
@@ -2380,6 +2325,7 @@ fn render_collection_card(
     idx: usize,
     catalog: &Arc<CatalogState>,
     theme: &WarMonTheme,
+    missing_icons: &mut Vec<String>,
     cx: &mut Context<ShellRoot>,
 ) -> AnyElement {
     let p = it.internal_path.as_str();
@@ -2408,6 +2354,7 @@ fn render_collection_card(
         .flex()
         .flex_row()
         .items_stretch()
+        .rounded(theme.radius_md())
         .overflow_hidden()
         .bg(theme.palette.surface.to_gpui_rgb())
         .border_1()
@@ -2433,6 +2380,7 @@ fn render_collection_card(
             48.0,
             rank_badge,
             theme,
+            missing_icons,
         ))
         .child(
             div()
@@ -2501,6 +2449,20 @@ fn render_collection_card(
 // Tab 2: Incarnon Tracker
 // ============================================================================
 
+#[cfg(test)]
+fn collect_missing_incarnon_icons<'a>(
+    entries: impl IntoIterator<Item = &'a warmon_domain::IncarnonEntryView>,
+    catalog: &CatalogState,
+) -> Vec<String> {
+    let mut missing = Vec::new();
+    for entry in entries {
+        if let Some(path) = entry.icon_path.as_ref().or(entry.internal_path.as_ref()) {
+            let _ = resolve_item_icon(catalog, path.as_str(), &mut missing);
+        }
+    }
+    missing
+}
+
 fn render_incarnon_body(
     proj: &Arc<MasteryProjection>,
     catalog: &Arc<CatalogState>,
@@ -2509,7 +2471,7 @@ fn render_incarnon_body(
     content_width_px: f32,
     theme: &WarMonTheme,
     cx: &mut Context<ShellRoot>,
-) -> AnyElement {
+) -> (AnyElement, Vec<String>) {
     let unlocked = proj
         .incarnon
         .iter()
@@ -2556,139 +2518,153 @@ fn render_incarnon_body(
         status_ok && (q.is_empty() || e.name.to_ascii_lowercase().contains(&q))
     };
 
-    let render_card =
-        |idx: usize, e: &warmon_domain::IncarnonEntryView, cx: &mut Context<ShellRoot>| {
-            let (st_lbl, st_col) = match e.status {
-                IncarnonStatus::Unlocked => (
-                    e.evolution
-                        .map_or_else(|| "Unlocked".to_owned(), |ev| format!("Evo {ev}/5")),
-                    theme.palette.primary,
-                ),
-                IncarnonStatus::AdapterOwned => (
-                    format!("Adapter x{}", e.adapter_count),
-                    theme.palette.warning,
-                ),
-                IncarnonStatus::Missing => match e.circuit_weeks {
-                    Some(0) => ("This week".to_owned(), theme.palette.primary),
-                    Some(1) => ("Next week".to_owned(), theme.palette.foreground),
-                    Some(w) => (format!("In {w}w"), theme.palette.muted),
-                    None if e.blueprint_owned => {
-                        ("Blueprint owned".to_owned(), theme.palette.foreground)
-                    }
-                    None => ("Missing".to_owned(), theme.palette.muted),
-                },
-            };
-            let mut pips = div().flex().flex_row().gap(px(3.0));
-            let evo = e.evolution.unwrap_or(0);
-            for tier in 1..=5u8 {
-                pips = pips.child(div().w(px(12.0)).h(px(3.0)).bg(if tier <= evo {
+    let render_card = |idx: usize,
+                       e: &warmon_domain::IncarnonEntryView,
+                       missing_icons: &mut Vec<String>,
+                       cx: &mut Context<ShellRoot>| {
+        let (st_lbl, st_col) = match e.status {
+            IncarnonStatus::Unlocked => (
+                e.evolution
+                    .map_or_else(|| "Unlocked".to_owned(), |ev| format!("Evo {ev}/5")),
+                theme.palette.primary,
+            ),
+            IncarnonStatus::AdapterOwned => (
+                format!("Adapter x{}", e.adapter_count),
+                theme.palette.warning,
+            ),
+            IncarnonStatus::Missing => match e.circuit_weeks {
+                Some(0) => ("This week".to_owned(), theme.palette.primary),
+                Some(1) => ("Next week".to_owned(), theme.palette.foreground),
+                Some(w) => (format!("In {w}w"), theme.palette.muted),
+                None if e.blueprint_owned => {
+                    ("Blueprint owned".to_owned(), theme.palette.foreground)
+                }
+                None => ("Missing".to_owned(), theme.palette.muted),
+            },
+        };
+        let mut pips = div().flex().flex_row().gap(px(3.0));
+        let evo = e.evolution.unwrap_or(0);
+        for tier in 1..=5u8 {
+            pips = pips.child(div().w(px(12.0)).h(px(3.0)).rounded(theme.radius_pip()).bg(
+                if tier <= evo {
                     theme.palette.primary.to_gpui_rgb()
                 } else {
                     theme.bg_deep().to_gpui_rgb()
-                }));
-            }
-            let inspect = e.internal_path.clone().map(|p| {
-                let it = catalog.lookup_item(p.as_str()).cloned();
-                (p, it)
-            });
-            let bay: AnyElement = match e.internal_path.as_ref() {
-                Some(p) => artwork_bay(catalog, p.as_str(), e.slot, 58.0, 38.0, None, theme),
-                None => div()
-                    .w(px(58.0))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(theme.bg_deep().to_gpui_rgb())
-                    .border_r_1()
-                    .border_color(theme.hairline_border())
-                    .child(game_icon(
-                        catalog,
-                        "world_incarnon",
-                        IconName::Sparkles,
-                        22.0,
-                        theme.palette.primary,
-                    ))
-                    .into_any_element(),
-            };
-
-            div()
-                .id(format!("inc-card-{idx}"))
-                .cursor_pointer()
-                .h(px(58.0))
+                },
+            ));
+        }
+        let inspect = e.internal_path.clone().map(|p| {
+            let it = catalog.lookup_item(p.as_str()).cloned();
+            (p, it)
+        });
+        let bay: AnyElement = match e.icon_path.as_ref().or(e.internal_path.as_ref()) {
+            Some(p) => artwork_bay(
+                catalog,
+                p.as_str(),
+                e.slot,
+                58.0,
+                38.0,
+                None,
+                theme,
+                missing_icons,
+            ),
+            None => div()
+                .w(px(58.0))
+                .h_full()
                 .flex()
-                .flex_row()
-                .items_stretch()
-                .overflow_hidden()
-                .bg(theme.palette.surface.to_gpui_rgb())
-                .border_1()
+                .items_center()
+                .justify_center()
+                .bg(theme.bg_deep().to_gpui_rgb())
+                .border_r_1()
                 .border_color(theme.hairline_border())
-                .hover(|st| {
-                    st.bg(theme.palette.elevated.to_gpui_rgb())
-                        .border_color(theme.strong_border())
-                })
-                .when_some(inspect, |el, (ip, ii)| {
-                    el.on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_inspector(
-                            InspectorTarget::ItemDetail {
-                                internal_path: ip.clone(),
-                                item: ii.clone(),
-                            },
-                            cx,
-                        );
-                    }))
-                })
-                .child(bay)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .px(px(12.0))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(5.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_baseline()
-                                        .gap(px(7.0))
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_sm()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.palette.foreground.to_gpui_rgb())
-                                                .child(e.name.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.palette.muted.to_gpui_rgb())
-                                                .child(e.slot),
-                                        ),
-                                )
-                                .child(pips),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(st_col.to_gpui_rgb())
-                                .child(st_lbl),
-                        ),
-                )
+                .child(game_icon(
+                    catalog,
+                    "world_incarnon",
+                    IconName::Sparkles,
+                    22.0,
+                    theme.palette.primary,
+                ))
+                .into_any_element(),
         };
+
+        div()
+            .id(format!("inc-card-{idx}"))
+            .cursor_pointer()
+            .h(px(58.0))
+            .flex()
+            .flex_row()
+            .items_stretch()
+            .rounded(theme.radius_md())
+            .overflow_hidden()
+            .bg(theme.palette.surface.to_gpui_rgb())
+            .border_1()
+            .border_color(theme.hairline_border())
+            .hover(|st| {
+                st.bg(theme.palette.elevated.to_gpui_rgb())
+                    .border_color(theme.strong_border())
+            })
+            .when_some(inspect, |el, (ip, ii)| {
+                el.on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_inspector(
+                        InspectorTarget::ItemDetail {
+                            internal_path: ip.clone(),
+                            item: ii.clone(),
+                        },
+                        cx,
+                    );
+                }))
+            })
+            .child(bay)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .px(px(12.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_baseline()
+                                    .gap(px(7.0))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.palette.foreground.to_gpui_rgb())
+                                            .child(e.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.palette.muted.to_gpui_rgb())
+                                            .child(e.slot),
+                                    ),
+                            )
+                            .child(pips),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(st_col.to_gpui_rgb())
+                            .child(st_lbl),
+                    ),
+            )
+    };
 
     let genesis: Vec<_> = proj
         .incarnon
@@ -2702,6 +2678,8 @@ fn render_incarnon_body(
         .enumerate()
         .filter(|(_, e)| e.kind == IncarnonKind::Native && matches_f(e))
         .collect();
+
+    let mut missing_icons = Vec::new();
 
     let mut scroll = div()
         .id("incarnon-scroll")
@@ -2722,7 +2700,7 @@ fn render_incarnon_body(
             .grid_cols(inc_cols.min(genesis.len() as u16))
             .gap(px(8.0));
         for (idx, e) in genesis {
-            grid = grid.child(render_card(idx, e, cx));
+            grid = grid.child(render_card(idx, e, &mut missing_icons, cx));
         }
         scroll = scroll
             .child(
@@ -2742,7 +2720,7 @@ fn render_incarnon_body(
             .grid_cols(inc_cols.min(native.len() as u16))
             .gap(px(8.0));
         for (idx, e) in native {
-            grid = grid.child(render_card(idx, e, cx));
+            grid = grid.child(render_card(idx, e, &mut missing_icons, cx));
         }
         scroll = scroll
             .child(
@@ -2755,7 +2733,7 @@ fn render_incarnon_body(
             .child(grid);
     }
 
-    div()
+    let el = div()
         .relative()
         .flex_1()
         .min_h_0()
@@ -2764,7 +2742,308 @@ fn render_incarnon_body(
         .child(vertical_scrollbar(
             &view_state.panel_scroll_handle,
             theme,
-            true,
+            false,
         ))
-        .into_any_element()
+        .into_any_element();
+
+    (el, missing_icons)
+}
+
+fn matches_next_up_filter(
+    e: &RoadmapEntry,
+    items: &[MasteryItemEntry],
+    current_mr: i32,
+    view_state: &MasteryViewState,
+    q: &str,
+) -> bool {
+    if view_state.hide_mr_locked && e.mastery_req > current_mr {
+        return false;
+    }
+    if let Some(p) = view_state.filter_prime {
+        let is_prime = e
+            .item_index
+            .and_then(|idx| items.get(idx))
+            .is_some_and(|it| it.is_prime);
+        if is_prime != p {
+            return false;
+        }
+    }
+    q.is_empty()
+        || e.name.to_ascii_lowercase().contains(q)
+        || e.category_label.to_ascii_lowercase().contains(q)
+        || e.detail_subtitle.to_ascii_lowercase().contains(q)
+}
+
+fn matches_collection_filter(
+    it: &MasteryItemEntry,
+    view_state: &MasteryViewState,
+    q: &str,
+) -> bool {
+    if let CollectionCategoryTab::Category(cat) = view_state.collection_category
+        && it.category != cat
+    {
+        return false;
+    }
+    match view_state.collection_status {
+        1 if it.status != MasteryStatus::Missing => return false,
+        2 if !it.status.is_in_progress_bucket() => return false,
+        3 if it.status != MasteryStatus::Mastered => return false,
+        _ => {}
+    }
+    if let Some(p) = view_state.filter_prime
+        && it.is_prime != p
+    {
+        return false;
+    }
+    if let Some(v) = view_state.filter_vaulted
+        && it.vaulted != v
+    {
+        return false;
+    }
+    if let Some(h) = view_state.filter_helminth
+        && it.helminth_subsumed != Some(h)
+    {
+        return false;
+    }
+    match view_state.filter_foundry {
+        Some(0)
+            if !matches!(
+                it.foundry_status,
+                Some(FoundryStatus::ReadyDirect | FoundryStatus::ReadyChain)
+            ) =>
+        {
+            return false;
+        }
+        Some(1) if it.foundry_status != Some(FoundryStatus::InProgress) => return false,
+        Some(2) if it.foundry_status != Some(FoundryStatus::Claimable) => return false,
+        _ => {}
+    }
+    q.is_empty()
+        || it.name.to_ascii_lowercase().contains(q)
+        || it.category.label().to_ascii_lowercase().contains(q)
+}
+
+#[cfg(test)]
+mod tests {
+    use warmon_domain::InternalPath;
+
+    use super::*;
+
+    fn sample_item(path: &str, name: &str, is_prime: bool, vaulted: bool) -> MasteryItemEntry {
+        MasteryItemEntry {
+            internal_path: InternalPath::normalize(path).expect("valid path"),
+            name: name.to_owned(),
+            category: MasteryCategory::Primary,
+            status: MasteryStatus::Missing,
+            rank: 0,
+            max_rank: 30,
+            affinity_xp: 0,
+            mastery_xp_earned: 0,
+            mastery_xp_total: 3_000,
+            mastery_xp_remaining: 3_000,
+            owned: false,
+            foundry_status: None,
+            vaulted,
+            tradable: is_prime,
+            is_prime,
+            mastery_req: 8,
+            helminth_subsumed: None,
+            wfm_slug: None,
+            root_price: None,
+            estimated_cost: None,
+            unpriced_missing_slugs: Vec::new(),
+            components: Vec::new(),
+            parts_owned: 0,
+            parts_total: 0,
+            pinned: false,
+            archon_slots: Vec::new(),
+            is_dojo_research: false,
+            market_credit_bp: None,
+            used_in_recipes: Vec::new(),
+        }
+    }
+
+    fn sample_roadmap_entry(
+        item_index: Option<usize>,
+        path: &str,
+        name: &str,
+        access: RoadmapAccessKind,
+    ) -> RoadmapEntry {
+        RoadmapEntry {
+            item_index,
+            internal_path: InternalPath::normalize(path).expect("valid path"),
+            name: name.to_owned(),
+            category_label: "Primary".to_owned(),
+            access,
+            mastery_xp_remaining: 3_000,
+            mastery_req: 8,
+            is_dojo_research: false,
+            rank: 0,
+            max_rank: 30,
+            parts_owned: 0,
+            parts_total: 0,
+            components: Vec::new(),
+            relic_probability: None,
+            relevant_relic_count: 0,
+            estimated_cost: None,
+            xp_per_platinum: None,
+            pinned: false,
+            detail_subtitle: String::new(),
+            used_in_recipes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn prime_filter_applies_to_collection_and_next_up() {
+        let items = vec![
+            sample_item("/Lotus/Weapons/Tenno/Rifle/Braton", "Braton", false, false),
+            sample_item(
+                "/Lotus/Weapons/Tenno/Rifle/BratonPrime",
+                "Braton Prime",
+                true,
+                false,
+            ),
+            sample_item(
+                "/Lotus/Weapons/Tenno/Rifle/BoltorPrime",
+                "Boltor Prime",
+                true,
+                true,
+            ),
+        ];
+
+        let mut vs = MasteryViewState::initial();
+        assert!(matches_collection_filter(&items[0], &vs, ""));
+        assert!(matches_collection_filter(&items[1], &vs, ""));
+
+        vs.filter_prime = Some(true);
+        assert!(!matches_collection_filter(&items[0], &vs, ""));
+        assert!(matches_collection_filter(&items[1], &vs, ""));
+        assert!(matches_collection_filter(&items[2], &vs, ""));
+
+        // Combines with Vaulted filter.
+        vs.filter_vaulted = Some(true);
+        assert!(!matches_collection_filter(&items[1], &vs, ""));
+        assert!(matches_collection_filter(&items[2], &vs, ""));
+
+        // Non-Prime only excludes Prime items.
+        vs.filter_vaulted = None;
+        vs.filter_prime = Some(false);
+        assert!(matches_collection_filter(&items[0], &vs, ""));
+        assert!(!matches_collection_filter(&items[1], &vs, ""));
+        assert!(!matches_collection_filter(&items[2], &vs, ""));
+
+        // Next Up: Prime only keeps Prime equipment and excludes non-Prime and synthetic World rows.
+        let non_prime_rm = sample_roadmap_entry(
+            Some(0),
+            "/Lotus/Weapons/Tenno/Rifle/Braton",
+            "Braton",
+            RoadmapAccessKind::Easy(MasteryRoadmapTier::Buildable),
+        );
+        let prime_rm = sample_roadmap_entry(
+            Some(1),
+            "/Lotus/Weapons/Tenno/Rifle/BratonPrime",
+            "Braton Prime",
+            RoadmapAccessKind::Relics,
+        );
+        let world_rm = sample_roadmap_entry(
+            None,
+            "/Lotus/Types/World/StarChart",
+            "Star Chart",
+            RoadmapAccessKind::StarChart,
+        );
+        vs.filter_prime = Some(true);
+        assert!(!matches_next_up_filter(&non_prime_rm, &items, 20, &vs, ""));
+        assert!(matches_next_up_filter(&prime_rm, &items, 20, &vs, ""));
+        assert!(!matches_next_up_filter(&world_rm, &items, 20, &vs, ""));
+
+        // Next Up: Non-Prime only excludes Prime equipment and keeps non-Prime rows.
+        vs.filter_prime = Some(false);
+        assert!(matches_next_up_filter(&non_prime_rm, &items, 20, &vs, ""));
+        assert!(!matches_next_up_filter(&prime_rm, &items, 20, &vs, ""));
+        assert!(matches_next_up_filter(&world_rm, &items, 20, &vs, ""));
+    }
+
+    #[test]
+    fn incarnon_tab_collects_only_uncached_icon_paths() {
+        let mut catalog = CatalogState::default();
+        catalog.icon_paths.insert(
+            "/Lotus/Types/Items/MiscItems/IncarnonAdapters/Primary/BratonIncarnonUnlocker"
+                .to_owned(),
+            std::path::PathBuf::from("/tmp/braton_incarnon.png"),
+        );
+
+        let entries = [
+            warmon_domain::IncarnonEntryView {
+                kind: IncarnonKind::Genesis,
+                name: "Braton".to_owned(),
+                slot: "Primary",
+                internal_path: Some(warmon_domain::InternalPath::normalize_lossy(
+                    "/Lotus/Weapons/Tenno/Rifle/Rifle",
+                )),
+                icon_path: Some(warmon_domain::InternalPath::normalize_lossy(
+                    "/Lotus/Types/Items/MiscItems/IncarnonAdapters/Primary/BratonIncarnonUnlocker",
+                )),
+                status: IncarnonStatus::Unlocked,
+                weapon_owned: true,
+                blueprint_owned: false,
+                adapter_count: 0,
+                evolution: Some(5),
+                circuit_weeks: Some(0),
+            },
+            warmon_domain::IncarnonEntryView {
+                kind: IncarnonKind::Genesis,
+                name: "Torid".to_owned(),
+                slot: "Primary",
+                internal_path: Some(warmon_domain::InternalPath::normalize_lossy(
+                    "/Lotus/Weapons/ClanTech/Bio/BioWeapon",
+                )),
+                icon_path: Some(warmon_domain::InternalPath::normalize_lossy(
+                    "/Lotus/Types/Items/MiscItems/IncarnonAdapters/Primary/ToridIncarnonUnlocker",
+                )),
+                status: IncarnonStatus::Missing,
+                weapon_owned: false,
+                blueprint_owned: false,
+                adapter_count: 0,
+                evolution: None,
+                circuit_weeks: Some(4),
+            },
+            warmon_domain::IncarnonEntryView {
+                kind: IncarnonKind::Native,
+                name: "Felarx".to_owned(),
+                slot: "Primary",
+                internal_path: Some(warmon_domain::InternalPath::normalize_lossy(
+                    "/Lotus/Weapons/Tenno/Zariman/LongGuns/PumpShotgun/ZarimanPumpShotgun",
+                )),
+                icon_path: None,
+                status: IncarnonStatus::Missing,
+                weapon_owned: false,
+                blueprint_owned: false,
+                adapter_count: 0,
+                evolution: None,
+                circuit_weeks: None,
+            },
+            warmon_domain::IncarnonEntryView {
+                kind: IncarnonKind::Native,
+                name: "Unmatched".to_owned(),
+                slot: "Melee",
+                internal_path: None,
+                icon_path: None,
+                status: IncarnonStatus::Missing,
+                weapon_owned: false,
+                blueprint_owned: false,
+                adapter_count: 0,
+                evolution: None,
+                circuit_weeks: None,
+            },
+        ];
+
+        assert_eq!(
+            collect_missing_incarnon_icons(entries.iter(), &catalog),
+            vec![
+                "/Lotus/Types/Items/MiscItems/IncarnonAdapters/Primary/ToridIncarnonUnlocker"
+                    .to_owned(),
+                "/Lotus/Weapons/Tenno/Zariman/LongGuns/PumpShotgun/ZarimanPumpShotgun".to_owned(),
+            ]
+        );
+    }
 }

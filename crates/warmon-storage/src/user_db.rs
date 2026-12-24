@@ -1,7 +1,7 @@
 //! `user.db` embedded SQLite store: forward-only migrations with pre-migration backup,
 //! WAL pragmas, online backup API, and repositories for irreplaceable single-account data.
 
-use std::fs;
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -9,18 +9,37 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, backup::Backup, params};
 use sha2::{Digest, Sha256};
 use warmon_domain::{
-    AccountBinding, ArbiRun, BaroVisit, BaroVisitItem, BulkSellIntent, CodexScanEntry,
-    CurrencyBalances, DailyWealthSnapshot, ImportBatch, InternalPath, IntrinsicsProgress,
-    InventoryHolding, MarketAlertHit, MarketAlertRule, MarketSlug, MarketVariant, MasteryXpRecord,
-    MissionRun, MissionRunItem, NormalizedInventory, NotificationLogEntry, OrderIntentState,
-    OwnedRiven, PendingRecipe, PersonalProfileSummary, PriceHistoryDay, ProfitTakerRun,
-    StarChartProgress, SyndicateStanding, TradeDirection, TradeItemLine, TradeOrderMatch,
-    TradeRecord,
+    AccountBinding, BaroVisit, BaroVisitItem, BulkSellIntent, CodexScanEntry, CurrencyBalances,
+    DailyWealthSnapshot, ImportBatch, InternalPath, IntrinsicsProgress, InventoryHolding,
+    MarketAlertHit, MarketAlertRule, MarketSlug, MarketVariant, MasteryXpRecord, MissionRun,
+    MissionRunItem, NormalizedInventory, NotificationLogEntry, OrderIntentState, OwnedRiven,
+    PendingRecipe, PersonalProfileSummary, PriceHistoryDay, StarChartProgress, SyndicateStanding,
+    TradeDirection, TradeItemLine, TradeOrderMatch, TradeRecord,
 };
 
 use crate::StorageError;
 
-pub const CURRENT_USER_SCHEMA_VERSION: u32 = 2;
+/// Parameters for [`UserDb::commit_inventory_snapshot`], bundling account binding validation,
+/// raw snapshot rotation, normalized inventory replacement, and optional mission persistence
+/// inside one atomic SQLite transaction.
+pub struct InventoryCommitParams<'a> {
+    pub account_id: Option<&'a str>,
+    pub display_name: Option<&'a str>,
+    pub allow_bind_if_unbound: bool,
+    /// When `true`, an existing mismatched `account_binding` is rebound inside the same transaction.
+    pub force_rebind: bool,
+    /// When `false`, snapshots lacking an `account_id` are rejected if the profile is already bound.
+    pub allow_unidentified_when_bound: bool,
+    pub raw_json: &'a [u8],
+    pub last_inventory_sync_oid: Option<&'a str>,
+    pub sync_at_ms: i64,
+    pub source: &'a str,
+    pub captured_at_ms: i64,
+    pub normalized: &'a NormalizedInventory,
+    pub mission_run: Option<&'a MissionRun>,
+}
+
+pub const CURRENT_USER_SCHEMA_VERSION: u32 = 3;
 
 struct UserMigration {
     version: u32,
@@ -36,28 +55,80 @@ const USER_MIGRATIONS: &[UserMigration] = &[
         version: 2,
         sql: include_str!("../migrations/user/0002_import_audit_index.sql"),
     },
+    UserMigration {
+        version: 3,
+        sql: include_str!("../migrations/user/0003_drop_run_analysis.sql"),
+    },
 ];
 
-/// Thread-safe handle to `user.db` (serialized writer + optional read-only pool).
+/// Thread-safe handle to `user.db` (serialized writer + optional read-only pool), holding a
+/// shared OS profile lock so backup restoration cannot replace `user.db` while open.
 pub struct UserDb {
     path: Option<PathBuf>,
     writer: Mutex<Connection>,
+    _profile_lock: Option<File>,
+}
+
+/// Acquire a shared OS lock on `<profile_dir>/.profile.lock` honored by both `UserDb::open` and
+/// exclusive profile maintenance/restore operations.
+pub(crate) fn acquire_profile_shared_lock(profile_dir: &Path) -> Result<File, StorageError> {
+    fs::create_dir_all(profile_dir)?;
+    let lock_path = profile_dir.join(".profile.lock");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    match file.try_lock_shared() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(StorageError::Schema(
+            "profile is exclusively locked by an active backup restore or maintenance operation"
+                .into(),
+        )),
+        Err(TryLockError::Error(err)) => Err(StorageError::Io(err)),
+    }
+}
+
+/// Acquire an exclusive OS lock on `<profile_dir>/.profile.lock` for backup restore/maintenance,
+/// failing immediately if any `UserDb` instance or another maintenance operation holds the lock.
+pub(crate) fn acquire_profile_exclusive_lock(profile_dir: &Path) -> Result<File, StorageError> {
+    fs::create_dir_all(profile_dir)?;
+    let lock_path = profile_dir.join(".profile.lock");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(StorageError::Schema(
+            "cannot acquire exclusive profile lock while WarMon database or another restore is open"
+                .into(),
+        )),
+        Err(TryLockError::Error(err)) => Err(StorageError::Io(err)),
+    }
 }
 
 impl UserDb {
-    /// Open or create a file-backed `user.db`, running forward-only migrations with automatic
-    /// pre-migration backup (`user.db.bak-v<old>`).
+    /// Open or create a file-backed `user.db`, acquiring a shared profile lock and running
+    /// forward-only migrations with automatic pre-migration backup (`user.db.bak-v<old>`).
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, StorageError> {
         let path = path.into();
-        if let Some(parent) = path.parent() {
+        let profile_lock = if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
-        }
+            Some(acquire_profile_shared_lock(parent)?)
+        } else {
+            None
+        };
         let conn = Connection::open(&path)?;
         apply_user_pragmas(&conn, true)?;
         run_migrations(&conn, Some(&path))?;
         Ok(Self {
             path: Some(path),
             writer: Mutex::new(conn),
+            _profile_lock: profile_lock,
         })
     }
 
@@ -69,6 +140,7 @@ impl UserDb {
         Ok(Self {
             path: None,
             writer: Mutex::new(conn),
+            _profile_lock: None,
         })
     }
 
@@ -242,6 +314,105 @@ impl UserDb {
         Ok(Some((raw, sync_at_ms, captured_at_ms, sha)))
     }
 
+    /// Atomically validate account binding, rotate raw inventory snapshots, replace normalized
+    /// inventory tables, and optionally insert a post-mission run in a single transaction.
+    pub fn commit_inventory_snapshot(
+        &self,
+        commit: &InventoryCommitParams<'_>,
+    ) -> Result<String, StorageError> {
+        let sha = hex::encode(Sha256::digest(commit.raw_json));
+        let compressed = zstd::stream::encode_all(commit.raw_json, 3)
+            .map_err(|e| StorageError::Schema(format!("zstd compress inventory failed: {e}")))?;
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT account_id FROM account_binding WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        let incoming_aid = commit
+            .account_id
+            .map(str::trim)
+            .filter(|aid| !aid.is_empty());
+
+        match (existing, incoming_aid) {
+            (Some(bound), Some(aid)) if !bound.eq_ignore_ascii_case(aid) => {
+                if commit.force_rebind {
+                    tx.execute(
+                        "UPDATE account_binding
+                         SET account_id = ?1, display_name = ?2, bound_at_ms = ?3, updated_at_ms = ?3
+                         WHERE id = 1",
+                        params![aid, commit.display_name, commit.sync_at_ms],
+                    )?;
+                } else {
+                    // Never interpolate raw account IDs into error messages (may be logged).
+                    return Err(StorageError::Schema(
+                        "AccountId mismatch: pass force_rebind or use --data-dir for alt accounts"
+                            .into(),
+                    ));
+                }
+            }
+            (Some(_), Some(_)) => {
+                if let Some(name) = commit.display_name {
+                    tx.execute(
+                        "UPDATE account_binding
+                         SET display_name = COALESCE(?1, display_name), updated_at_ms = ?2
+                         WHERE id = 1",
+                        params![name, commit.sync_at_ms],
+                    )?;
+                }
+            }
+            (None, Some(aid)) if commit.allow_bind_if_unbound => {
+                tx.execute(
+                    "INSERT INTO account_binding (id, account_id, display_name, bound_at_ms, updated_at_ms)
+                     VALUES (1, ?1, ?2, ?3, ?4)",
+                    params![aid, commit.display_name, commit.sync_at_ms, commit.sync_at_ms],
+                )?;
+            }
+            (Some(_), None) if !commit.allow_unidentified_when_bound => {
+                return Err(StorageError::Schema(
+                    "unidentified inventory snapshot rejected on bound profile".into(),
+                ));
+            }
+            _ => {}
+        }
+
+        tx.execute(
+            "DELETE FROM inventory_raw_snapshots WHERE slot = 'previous'",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE inventory_raw_snapshots SET slot = 'previous' WHERE slot = 'latest'",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO inventory_raw_snapshots (slot, raw_json_zstd, last_inventory_sync_oid, sync_at_ms, sha256, source, captured_at_ms)
+             VALUES ('latest', ?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                compressed,
+                commit.last_inventory_sync_oid,
+                commit.sync_at_ms,
+                sha,
+                commit.source,
+                commit.captured_at_ms
+            ],
+        )?;
+
+        write_normalized_inventory_in_tx(&tx, commit.normalized)?;
+
+        if let Some(run) = commit.mission_run {
+            write_mission_run_in_tx(&tx, run)?;
+        }
+
+        tx.commit()?;
+        Ok(sha)
+    }
+
     /// Replace all normalized inventory tables atomically inside a single transaction.
     pub fn replace_normalized_inventory(
         &self,
@@ -249,142 +420,7 @@ impl UserDb {
     ) -> Result<(), StorageError> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
-
-        tx.execute_batch(
-            "DELETE FROM inventory_holdings;
-             DELETE FROM inventory_rivens;
-             DELETE FROM inventory_pending_recipes;
-             DELETE FROM inventory_syndicates;
-             DELETE FROM inventory_mastery_xp;",
-        )?;
-
-        {
-            let mut stmt = tx.prepare(
-                "INSERT OR REPLACE INTO inventory_holdings
-                 (internal_path, item_oid, category, mod_rank, subtype, quantity, xp, forma_count, polarized, equipped, extra_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            )?;
-            for h in &inv.holdings {
-                let extra = if h.extra.is_null() {
-                    None
-                } else {
-                    Some(serde_json::to_string(&h.extra)?)
-                };
-                stmt.execute(params![
-                    h.internal_path.as_str(),
-                    h.item_oid,
-                    h.category,
-                    h.mod_rank,
-                    h.subtype,
-                    h.quantity,
-                    h.xp,
-                    h.forma_count,
-                    h.polarized,
-                    i32::from(h.equipped),
-                    extra
-                ])?;
-            }
-        }
-
-        {
-            let mut stmt = tx.prepare(
-                "INSERT OR REPLACE INTO inventory_rivens
-                 (item_oid, internal_path, compat_path, weapon_slug, polarity, mastery_req, rerolls, mod_rank, is_veiled, challenge_json, fingerprint_raw, buffs_json, curse_json, seed_u64_text, extra_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-            )?;
-            for r in &inv.rivens {
-                let extra = if r.extra.is_null() {
-                    None
-                } else {
-                    Some(serde_json::to_string(&r.extra)?)
-                };
-                stmt.execute(params![
-                    r.item_oid,
-                    r.internal_path.as_str(),
-                    r.compat_path.as_ref().map(InternalPath::as_str),
-                    r.weapon_slug,
-                    r.polarity,
-                    r.mastery_req,
-                    r.rerolls,
-                    r.mod_rank,
-                    i32::from(r.is_veiled),
-                    r.challenge_json,
-                    r.fingerprint_raw,
-                    r.buffs_json,
-                    r.curse_json,
-                    r.seed_u64_text,
-                    extra
-                ])?;
-            }
-        }
-
-        {
-            let mut stmt = tx.prepare(
-                "INSERT OR REPLACE INTO inventory_pending_recipes (item_oid, internal_path, completion_at_ms)
-                 VALUES (?1, ?2, ?3)",
-            )?;
-            for p in &inv.pending_recipes {
-                stmt.execute(params![
-                    p.item_oid,
-                    p.internal_path.as_str(),
-                    p.completion_at_ms
-                ])?;
-            }
-        }
-
-        {
-            let mut stmt = tx.prepare(
-                "INSERT OR REPLACE INTO inventory_syndicates (syndicate_tag, standing, title_rank, daily_cap_remaining)
-                 VALUES (?1, ?2, ?3, ?4)",
-            )?;
-            for s in &inv.syndicates {
-                stmt.execute(params![
-                    s.syndicate_tag,
-                    s.standing,
-                    s.title_rank,
-                    s.daily_cap_remaining
-                ])?;
-            }
-        }
-
-        {
-            let mut stmt = tx.prepare(
-                "INSERT OR REPLACE INTO inventory_mastery_xp (internal_path, xp, mastered, helminth_subsumed, gilded)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-            )?;
-            for m in &inv.mastery_xp {
-                stmt.execute(params![
-                    m.internal_path.as_str(),
-                    m.xp,
-                    i32::from(m.mastered),
-                    i32::from(m.helminth_subsumed),
-                    i32::from(m.gilded)
-                ])?;
-            }
-        }
-
-        tx.execute(
-            "INSERT INTO inventory_currencies (id, platinum, regular_credits, endo, ducats, aya, vitus_essence, updated_at_ms)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(id) DO UPDATE SET
-               platinum = excluded.platinum,
-               regular_credits = excluded.regular_credits,
-               endo = excluded.endo,
-               ducats = excluded.ducats,
-               aya = excluded.aya,
-               vitus_essence = excluded.vitus_essence,
-               updated_at_ms = excluded.updated_at_ms",
-            params![
-                inv.currencies.platinum,
-                inv.currencies.regular_credits,
-                inv.currencies.endo,
-                inv.currencies.ducats,
-                inv.currencies.aya,
-                inv.currencies.vitus_essence,
-                inv.currencies.updated_at_ms
-            ],
-        )?;
-
+        write_normalized_inventory_in_tx(&tx, inv)?;
         tx.commit()?;
         Ok(())
     }
@@ -1061,38 +1097,7 @@ impl UserDb {
     pub fn insert_mission_run(&self, run: &MissionRun) -> Result<(), StorageError> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT OR REPLACE INTO mission_runs
-             (id, ended_at_ms, mission_type, location, end_reason, credits_gained, endo_gained, est_plat, est_ducats, sync_oid, is_approximate)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![
-                run.id,
-                run.ended_at_ms,
-                run.mission_type,
-                run.location,
-                run.end_reason,
-                run.credits_gained,
-                run.endo_gained,
-                run.est_plat,
-                run.est_ducats,
-                run.sync_oid,
-                i32::from(run.is_approximate)
-            ],
-        )?;
-        for item in &run.items {
-            tx.execute(
-                "INSERT OR REPLACE INTO mission_run_items (run_id, internal_path, item_name, quantity, est_plat_unit, est_ducats_unit)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    run.id,
-                    item.internal_path.as_str(),
-                    item.item_name,
-                    item.quantity,
-                    item.est_plat_unit,
-                    item.est_ducats_unit
-                ],
-            )?;
-        }
+        write_mission_run_in_tx(&tx, run)?;
         tx.commit()?;
         Ok(())
     }
@@ -1140,107 +1145,6 @@ impl UserDb {
                 .collect::<Result<Vec<_>, _>>()?;
         }
         Ok(runs)
-    }
-
-    pub fn upsert_arbi_run(&self, run: &ArbiRun) -> Result<(), StorageError> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT OR REPLACE INTO arbi_runs
-             (id, started_at_ms, ended_at_ms, node_id, mission_type, waves_per_rotation, active_duration_ms, rotations, drones_killed, valid_enemies_killed, avg_drone_interval_ms, expected_vitus_mean, expected_vitus_std, luck_percentile, actual_vitus, quantiles_json, squad_json, saturation_bins_json, spawn_coords_json, end_reason, source, raw_log_relpath, tags_json, notes)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
-            params![
-                run.id, run.started_at_ms, run.ended_at_ms, run.node_id, run.mission_type,
-                run.waves_per_rotation, run.active_duration_ms, run.rotations, run.drones_killed,
-                run.valid_enemies_killed, run.avg_drone_interval_ms, run.expected_vitus_mean,
-                run.expected_vitus_std, run.luck_percentile, run.actual_vitus, run.quantiles_json,
-                run.squad_json, run.saturation_bins_json, run.spawn_coords_json, run.end_reason,
-                run.source, run.raw_log_relpath, run.tags_json, run.notes
-            ],
-        )?;
-        Ok(())
-    }
-
-    pub fn load_arbi_runs(&self) -> Result<Vec<ArbiRun>, StorageError> {
-        let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, started_at_ms, ended_at_ms, node_id, mission_type, waves_per_rotation, active_duration_ms, rotations, drones_killed, valid_enemies_killed, avg_drone_interval_ms, expected_vitus_mean, expected_vitus_std, luck_percentile, actual_vitus, quantiles_json, squad_json, saturation_bins_json, spawn_coords_json, end_reason, source, raw_log_relpath, tags_json, notes
-             FROM arbi_runs ORDER BY started_at_ms DESC",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(ArbiRun {
-                id: r.get(0)?,
-                started_at_ms: r.get(1)?,
-                ended_at_ms: r.get(2)?,
-                node_id: r.get(3)?,
-                mission_type: r.get(4)?,
-                waves_per_rotation: r.get(5)?,
-                active_duration_ms: r.get(6)?,
-                rotations: r.get(7)?,
-                drones_killed: r.get(8)?,
-                valid_enemies_killed: r.get(9)?,
-                avg_drone_interval_ms: r.get(10)?,
-                expected_vitus_mean: r.get(11)?,
-                expected_vitus_std: r.get(12)?,
-                luck_percentile: r.get(13)?,
-                actual_vitus: r.get(14)?,
-                quantiles_json: r.get(15)?,
-                squad_json: r.get(16)?,
-                saturation_bins_json: r.get(17)?,
-                spawn_coords_json: r.get(18)?,
-                end_reason: r.get(19)?,
-                source: r.get(20)?,
-                raw_log_relpath: r.get(21)?,
-                tags_json: r.get(22)?,
-                notes: r.get(23)?,
-            })
-        })?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
-    }
-
-    pub fn upsert_pt_run(&self, run: &ProfitTakerRun) -> Result<(), StorageError> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT OR REPLACE INTO pt_runs
-             (id, started_at_ms, ended_at_ms, flight_ms, flight_unreliable, total_ms, complete, bugged, host_migration, end_reason, source, squad_json, phases_json, raw_log_relpath, tags_json, notes)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-            params![
-                run.id, run.started_at_ms, run.ended_at_ms, run.flight_ms,
-                i32::from(run.flight_unreliable), run.total_ms, i32::from(run.complete),
-                i32::from(run.bugged), i32::from(run.host_migration), run.end_reason,
-                run.source, run.squad_json, run.phases_json, run.raw_log_relpath,
-                run.tags_json, run.notes
-            ],
-        )?;
-        Ok(())
-    }
-
-    pub fn load_pt_runs(&self) -> Result<Vec<ProfitTakerRun>, StorageError> {
-        let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, started_at_ms, ended_at_ms, flight_ms, flight_unreliable, total_ms, complete, bugged, host_migration, end_reason, source, squad_json, phases_json, raw_log_relpath, tags_json, notes
-             FROM pt_runs ORDER BY started_at_ms DESC",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(ProfitTakerRun {
-                id: r.get(0)?,
-                started_at_ms: r.get(1)?,
-                ended_at_ms: r.get(2)?,
-                flight_ms: r.get(3)?,
-                flight_unreliable: r.get::<_, i32>(4)? != 0,
-                total_ms: r.get(5)?,
-                complete: r.get::<_, i32>(6)? != 0,
-                bugged: r.get::<_, i32>(7)? != 0,
-                host_migration: r.get::<_, i32>(8)? != 0,
-                end_reason: r.get(9)?,
-                source: r.get(10)?,
-                squad_json: r.get(11)?,
-                phases_json: r.get(12)?,
-                raw_log_relpath: r.get(13)?,
-                tags_json: r.get(14)?,
-                notes: r.get(15)?,
-            })
-        })?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     // ---- User Pins (Foundry, Mastery, Dailies, Syndicates, Saved Selections, etc.) ----
@@ -1564,5 +1468,185 @@ fn run_migrations(conn: &Connection, db_path: Option<&Path>) -> Result<(), Stora
         }
     }
 
+    Ok(())
+}
+
+fn write_normalized_inventory_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    inv: &NormalizedInventory,
+) -> Result<(), StorageError> {
+    tx.execute_batch(
+        "DELETE FROM inventory_holdings;
+         DELETE FROM inventory_rivens;
+         DELETE FROM inventory_pending_recipes;
+         DELETE FROM inventory_syndicates;
+         DELETE FROM inventory_mastery_xp;",
+    )?;
+
+    {
+        let mut stmt = tx.prepare(
+            "INSERT OR REPLACE INTO inventory_holdings
+             (internal_path, item_oid, category, mod_rank, subtype, quantity, xp, forma_count, polarized, equipped, extra_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        )?;
+        for h in &inv.holdings {
+            let extra = if h.extra.is_null() {
+                None
+            } else {
+                Some(serde_json::to_string(&h.extra)?)
+            };
+            stmt.execute(params![
+                h.internal_path.as_str(),
+                h.item_oid,
+                h.category,
+                h.mod_rank,
+                h.subtype,
+                h.quantity,
+                h.xp,
+                h.forma_count,
+                h.polarized,
+                i32::from(h.equipped),
+                extra
+            ])?;
+        }
+    }
+
+    {
+        let mut stmt = tx.prepare(
+            "INSERT OR REPLACE INTO inventory_rivens
+             (item_oid, internal_path, compat_path, weapon_slug, polarity, mastery_req, rerolls, mod_rank, is_veiled, challenge_json, fingerprint_raw, buffs_json, curse_json, seed_u64_text, extra_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        )?;
+        for r in &inv.rivens {
+            let extra = if r.extra.is_null() {
+                None
+            } else {
+                Some(serde_json::to_string(&r.extra)?)
+            };
+            stmt.execute(params![
+                r.item_oid,
+                r.internal_path.as_str(),
+                r.compat_path.as_ref().map(InternalPath::as_str),
+                r.weapon_slug,
+                r.polarity,
+                r.mastery_req,
+                r.rerolls,
+                r.mod_rank,
+                i32::from(r.is_veiled),
+                r.challenge_json,
+                r.fingerprint_raw,
+                r.buffs_json,
+                r.curse_json,
+                r.seed_u64_text,
+                extra
+            ])?;
+        }
+    }
+
+    {
+        let mut stmt = tx.prepare(
+            "INSERT OR REPLACE INTO inventory_pending_recipes (item_oid, internal_path, completion_at_ms)
+             VALUES (?1, ?2, ?3)",
+        )?;
+        for p in &inv.pending_recipes {
+            stmt.execute(params![
+                p.item_oid,
+                p.internal_path.as_str(),
+                p.completion_at_ms
+            ])?;
+        }
+    }
+
+    {
+        let mut stmt = tx.prepare(
+            "INSERT OR REPLACE INTO inventory_syndicates (syndicate_tag, standing, title_rank, daily_cap_remaining)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for s in &inv.syndicates {
+            stmt.execute(params![
+                s.syndicate_tag,
+                s.standing,
+                s.title_rank,
+                s.daily_cap_remaining
+            ])?;
+        }
+    }
+
+    {
+        let mut stmt = tx.prepare(
+            "INSERT OR REPLACE INTO inventory_mastery_xp (internal_path, xp, mastered, helminth_subsumed, gilded)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for m in &inv.mastery_xp {
+            stmt.execute(params![
+                m.internal_path.as_str(),
+                m.xp,
+                i32::from(m.mastered),
+                i32::from(m.helminth_subsumed),
+                i32::from(m.gilded)
+            ])?;
+        }
+    }
+
+    tx.execute(
+        "INSERT INTO inventory_currencies (id, platinum, regular_credits, endo, ducats, aya, vitus_essence, updated_at_ms)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(id) DO UPDATE SET
+           platinum = excluded.platinum,
+           regular_credits = excluded.regular_credits,
+           endo = excluded.endo,
+           ducats = excluded.ducats,
+           aya = excluded.aya,
+           vitus_essence = excluded.vitus_essence,
+           updated_at_ms = excluded.updated_at_ms",
+        params![
+            inv.currencies.platinum,
+            inv.currencies.regular_credits,
+            inv.currencies.endo,
+            inv.currencies.ducats,
+            inv.currencies.aya,
+            inv.currencies.vitus_essence,
+            inv.currencies.updated_at_ms
+        ],
+    )?;
+    Ok(())
+}
+
+fn write_mission_run_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    run: &MissionRun,
+) -> Result<(), StorageError> {
+    tx.execute(
+        "INSERT OR REPLACE INTO mission_runs
+         (id, ended_at_ms, mission_type, location, end_reason, credits_gained, endo_gained, est_plat, est_ducats, sync_oid, is_approximate)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            run.id,
+            run.ended_at_ms,
+            run.mission_type,
+            run.location,
+            run.end_reason,
+            run.credits_gained,
+            run.endo_gained,
+            run.est_plat,
+            run.est_ducats,
+            run.sync_oid,
+            i32::from(run.is_approximate)
+        ],
+    )?;
+    for item in &run.items {
+        tx.execute(
+            "INSERT OR REPLACE INTO mission_run_items (run_id, internal_path, item_name, quantity, est_plat_unit, est_ducats_unit)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                run.id,
+                item.internal_path.as_str(),
+                item.item_name,
+                item.quantity,
+                item.est_plat_unit,
+                item.est_ducats_unit
+            ],
+        )?;
+    }
     Ok(())
 }

@@ -21,6 +21,10 @@ const MAX_CONCURRENT_ICON_DOWNLOADS: usize = 6;
 /// Max cached item thumbnail dimension (`128×128` RGBA = `64 KiB` vs `512×512` = `1,024 KiB` —
 /// 16× lower RAM/VRAM usage while remaining crisp at `68×68` CSS px up to 2× HiDPI).
 pub const MAX_ICON_THUMB_DIM: u32 = 128;
+/// Maximum HTTP response payload size accepted for a single icon download (8 MiB).
+pub const MAX_ICON_HTTP_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum decoded source image dimension accepted before rejecting pixel allocation.
+pub const MAX_ICON_RAW_DIM: u32 = 4096;
 
 /// Verified official Warframe game UI icons (Currencies, Relic Tiers, HUD Navigation, Polarities,
 /// and Open-World Cycles) sourced directly from Digital Extremes / `browse.wf` / official Warframe Wiki.
@@ -89,28 +93,12 @@ pub const OFFICIAL_WARFRAME_UI_ICONS: &[(&str, &str)] = &[
         "https://wiki.warframe.com/w/Special:FilePath/IconWarframe(xWhite).png",
     ),
     (
-        "nav_foundry",
-        "https://wiki.warframe.com/w/Special:FilePath/IconBuild.png",
-    ),
-    (
         "nav_mastery",
         "https://wiki.warframe.com/w/Special:FilePath/IconMasteryRank.png",
     ),
     (
-        "nav_relics",
-        "https://browse.wf/Lotus/Interface/Icons/Relics/RelicAxiA.png",
-    ),
-    (
         "nav_rivens",
         "https://wiki.warframe.com/w/Special:FilePath/RivenIcon64.png",
-    ),
-    (
-        "nav_market",
-        "https://wiki.warframe.com/w/Special:FilePath/Platinum64.png",
-    ),
-    (
-        "nav_market_analysis",
-        "https://wiki.warframe.com/w/Special:FilePath/IconTradeRequestSentIcon(xWhite).png",
     ),
     (
         "nav_world",
@@ -125,12 +113,8 @@ pub const OFFICIAL_WARFRAME_UI_ICONS: &[(&str, &str)] = &[
         "https://wiki.warframe.com/w/Special:FilePath/IconMissionMarkerAttack(xWhite).png",
     ),
     (
-        "nav_run_analysis",
+        "world_arbi",
         "https://wiki.warframe.com/w/Special:FilePath/IconArbitrationDrone(xWhite).png",
-    ),
-    (
-        "nav_stats",
-        "https://wiki.warframe.com/w/Special:FilePath/IconStatBaseDiamond(xWhite).png",
     ),
     // Polarities (crisp white HUD glyphs)
     (
@@ -209,10 +193,6 @@ pub const OFFICIAL_WARFRAME_UI_ICONS: &[(&str, &str)] = &[
     (
         "world_holokey",
         "https://wiki.warframe.com/w/Special:FilePath/CorruptedHolokey.png",
-    ),
-    (
-        "world_profit_taker",
-        "https://wiki.warframe.com/w/Special:FilePath/ProfitTakerOrb.png",
     ),
     (
         "world_incarnon",
@@ -342,6 +322,14 @@ pub struct FetchedIcon {
     pub byte_size: i64,
 }
 
+/// Downloaded and resized icon payload awaiting atomic publication alongside SQLite cache metadata.
+#[derive(Debug, Clone)]
+pub struct FetchedIconBytes {
+    pub sha256: String,
+    pub ext: &'static str,
+    pub bytes: Vec<u8>,
+}
+
 /// Detect image extension strictly from magic bytes (never trusting upstream file extensions).
 pub fn detect_image_ext(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
@@ -411,6 +399,65 @@ impl IconFetcher {
         wfcd_image_name: Option<&str>,
         wfm_thumb_path: Option<&str>,
     ) -> Result<Option<FetchedIcon>, NetworkError> {
+        let Some(fetched) = self
+            .fetch_icon_bytes_with_wfm(
+                texture_location,
+                browse_icon_path,
+                wfcd_image_name,
+                wfm_thumb_path,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let final_path = cache_dir.join(format!("{}.{}", fetched.sha256, fetched.ext));
+        let write_dir = cache_dir.to_path_buf();
+        let write_path = final_path.clone();
+        let write_sha = fetched.sha256.clone();
+        let ext = fetched.ext;
+        let byte_size = fetched.bytes.len() as i64;
+        let final_bytes = fetched.bytes;
+        let persisted = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            fs::create_dir_all(&write_dir)?;
+            if !write_path.exists() {
+                let tmp = write_dir.join(format!(".{write_sha}.{ext}.{}.tmp", std::process::id()));
+                if let Err(err) = fs::write(&tmp, &final_bytes) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(err);
+                }
+                if let Err(err) = fs::rename(&tmp, &write_path) {
+                    let _ = fs::remove_file(&tmp);
+                    if !write_path.exists() {
+                        return Err(err);
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await
+        .is_ok_and(|r| r.is_ok());
+
+        if !persisted {
+            return Ok(None);
+        }
+
+        Ok(Some(FetchedIcon {
+            sha256: fetched.sha256,
+            ext,
+            path: final_path,
+            byte_size,
+        }))
+    }
+
+    /// Download, validate, and resize an icon payload in memory so callers can coordinate disk
+    /// publication atomically with SQLite reference counting and LRU eviction.
+    pub async fn fetch_icon_bytes_with_wfm(
+        &self,
+        texture_location: Option<&str>,
+        browse_icon_path: Option<&str>,
+        wfcd_image_name: Option<&str>,
+        wfm_thumb_path: Option<&str>,
+    ) -> Result<Option<FetchedIconBytes>, NetworkError> {
         let _permit = self
             .semaphore
             .acquire()
@@ -462,38 +509,39 @@ impl IconFetcher {
             if !resp.status().is_success() {
                 continue;
             }
-            let Ok(bytes) = resp.bytes().await else {
+            let Ok(bytes) = crate::read_response_bounded(resp, MAX_ICON_HTTP_BYTES, "icon").await
+            else {
                 continue;
             };
             let Some(raw_ext) = detect_image_ext(&bytes) else {
                 continue;
             };
+            if !image_dimensions_within_limit(&bytes, MAX_ICON_RAW_DIM) {
+                continue;
+            }
 
-            // Downscale oversized `512×512` PNG textures to `<= 128×128` thumbnails to cut
-            // decoded GPU/CPU texture memory by ~16× and image decode CPU by ~12×.
+            // Downscale oversized `512×512` PNG textures to `<= 128×128` thumbnails off the
+            // async runtime to cut decoded GPU/CPU texture memory by ~16×.
             let (final_bytes, ext): (Vec<u8>, &'static str) = if raw_ext == "png" {
-                match downscale_png_if_oversized(&bytes) {
-                    Some(resized) => (resized, "png"),
-                    None => (bytes.to_vec(), "png"),
-                }
+                let Ok(processed) =
+                    tokio::task::spawn_blocking(move || match downscale_png_if_oversized(&bytes) {
+                        Some(resized) => resized,
+                        None => bytes,
+                    })
+                    .await
+                else {
+                    continue;
+                };
+                (processed, "png")
             } else {
-                (bytes.to_vec(), raw_ext)
+                (bytes, raw_ext)
             };
 
             let sha256 = hex::encode(Sha256::digest(&final_bytes));
-            let _ = fs::create_dir_all(cache_dir);
-            let final_path = cache_dir.join(format!("{sha256}.{ext}"));
-            if !final_path.exists() {
-                let tmp = cache_dir.join(format!("{sha256}.{ext}.tmp"));
-                if fs::write(&tmp, &final_bytes).is_ok() {
-                    let _ = fs::rename(&tmp, &final_path);
-                }
-            }
-            return Ok(Some(FetchedIcon {
+            return Ok(Some(FetchedIconBytes {
                 sha256,
                 ext,
-                path: final_path,
-                byte_size: final_bytes.len() as i64,
+                bytes: final_bytes,
             }));
         }
 
@@ -520,37 +568,77 @@ impl IconFetcher {
         if !resp.status().is_success() {
             return None;
         }
-        let bytes = resp.bytes().await.ok()?;
+        let bytes = crate::read_response_bounded(resp, MAX_ICON_HTTP_BYTES, "ui-icon")
+            .await
+            .ok()?;
         let ext = detect_image_ext(&bytes)?;
-        let mut final_bytes: Vec<u8> = if ext == "png"
-            && let Some(rgb) = ui_icon_tint(stem)
-        {
-            tint_png_rgb(&bytes, rgb).unwrap_or_else(|| bytes.to_vec())
-        } else {
-            bytes.to_vec()
-        };
-        // GPUI shrinks PNGs without smoothing; pre-scale oversized UI glyphs with Lanczos3 so
-        // thin lines stay crisp at 14–28px without wasting texture memory on 512px originals.
-        if ext == "png" {
-            let max_dim = if stem.starts_with("inv_cat_") { 48 } else { 64 };
-            if let Some(scaled) = downscale_png_lanczos(&final_bytes, max_dim) {
-                final_bytes = scaled;
-            }
+        if !image_dimensions_within_limit(&bytes, MAX_ICON_RAW_DIM) {
+            return None;
         }
-        let _ = fs::create_dir_all(cache_dir);
+        let stem_owned = stem.to_owned();
+        let cache_dir_owned = cache_dir.to_path_buf();
         let final_path = cache_dir.join(format!("{stem}.{ext}"));
-        if !final_path.exists() {
-            let tmp = cache_dir.join(format!("{stem}.{ext}.tmp"));
-            if fs::write(&tmp, &final_bytes).is_ok() {
-                let _ = fs::rename(&tmp, &final_path);
+        let final_path_clone = final_path.clone();
+        let ok = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            let mut final_bytes: Vec<u8> = if ext == "png"
+                && let Some(rgb) = ui_icon_tint(&stem_owned)
+            {
+                tint_png_rgb(&bytes, rgb).unwrap_or(bytes)
+            } else {
+                bytes
+            };
+            // GPUI shrinks PNGs without smoothing; pre-scale oversized UI glyphs with Lanczos3 so
+            // thin lines stay crisp at 14–28px without wasting texture memory on 512px originals.
+            if ext == "png" {
+                let max_dim = if stem_owned.starts_with("inv_cat_") {
+                    48
+                } else {
+                    64
+                };
+                if let Some(scaled) = downscale_png_lanczos(&final_bytes, max_dim) {
+                    final_bytes = scaled;
+                }
             }
-        }
-        Some(final_path)
+            fs::create_dir_all(&cache_dir_owned)?;
+            if !final_path_clone.exists() {
+                let tmp =
+                    cache_dir_owned.join(format!(".{stem_owned}.{ext}.{}.tmp", std::process::id()));
+                if let Err(err) = fs::write(&tmp, &final_bytes) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(err);
+                }
+                if let Err(err) = fs::rename(&tmp, &final_path_clone) {
+                    let _ = fs::remove_file(&tmp);
+                    if !final_path_clone.exists() {
+                        return Err(err);
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await
+        .is_ok_and(|r| r.is_ok());
+
+        if ok { Some(final_path) } else { None }
     }
+}
+
+/// Inspect encoded image headers before decoding pixels so decompression bombs cannot exhaust memory.
+fn image_dimensions_within_limit(bytes: &[u8], max_dim: u32) -> bool {
+    let Ok(reader) = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format() else {
+        return false;
+    };
+    let Ok((w, h)) = reader.into_dimensions() else {
+        return false;
+    };
+    w > 0 && h > 0 && w <= max_dim && h <= max_dim
 }
 
 /// Multiply RGB channels of a white/grayscale Warframe HUD PNG mask by `rgb`, preserving alpha.
 pub fn tint_png_rgb(png_bytes: &[u8], rgb: [u8; 3]) -> Option<Vec<u8>> {
+    if !image_dimensions_within_limit(png_bytes, MAX_ICON_RAW_DIM) {
+        return None;
+    }
     let mut rgba = image::load_from_memory_with_format(png_bytes, ImageFormat::Png)
         .ok()?
         .to_rgba8();
@@ -583,6 +671,9 @@ pub fn downscale_png_lanczos(png_bytes: &[u8], max_dim: u32) -> Option<Vec<u8>> 
 /// in aspect-ratio-preserving `Triangle` mode and re-encode as PNG. Returns `None` if already small
 /// or if decoding fails.
 pub fn downscale_png_if_oversized(png_bytes: &[u8]) -> Option<Vec<u8>> {
+    if !image_dimensions_within_limit(png_bytes, MAX_ICON_RAW_DIM) {
+        return None;
+    }
     let img = image::load_from_memory_with_format(png_bytes, ImageFormat::Png).ok()?;
     if img.width() <= MAX_ICON_THUMB_DIM && img.height() <= MAX_ICON_THUMB_DIM {
         return None;

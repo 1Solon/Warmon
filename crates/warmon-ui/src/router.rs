@@ -1,4 +1,4 @@
-//! Typed 17-view `Route` enum, smart landing route resolver, and browser-style route history.
+//! Typed 16-view `Route` enum, smart landing route resolver, and browser-style route history.
 
 use warmon_app::WikiSearchMode;
 use warmon_domain::{AppConfig, InventorySource, LandingRoutePref, NavEntry};
@@ -23,13 +23,6 @@ pub enum MarketTab {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum RunAnalysisTab {
-    #[default]
-    Arbitrations,
-    ProfitTaker,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum StatsTab {
     #[default]
     Tracking,
@@ -47,7 +40,7 @@ pub enum SettingsCategory {
     About,
 }
 
-/// Complete typed route catalog across all 17 WarMon views (`06-app-shell-theming-and-i18n.md §1`).
+/// Complete typed route catalog across all 16 WarMon views (`06-app-shell-theming-and-i18n.md §1`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Route {
     Setup,
@@ -57,29 +50,14 @@ pub enum Route {
     Mastery,
     Relics,
     Rivens,
-    Market {
-        tab: MarketTab,
-    },
+    Market { tab: MarketTab },
     MarketAnalysis,
-    World {
-        tab: WorldTab,
-    },
+    World { tab: WorldTab },
     Syndicates,
     Missions,
-    RunAnalysis {
-        tab: RunAnalysisTab,
-        run_id: Option<String>,
-        node_filter: Option<String>,
-    },
-    Stats {
-        tab: StatsTab,
-    },
-    Wiki {
-        mode: WikiSearchMode,
-    },
-    Settings {
-        category: SettingsCategory,
-    },
+    Stats { tab: StatsTab },
+    Wiki { mode: WikiSearchMode },
+    Settings { category: SettingsCategory },
 }
 
 impl Route {
@@ -98,7 +76,6 @@ impl Route {
             Self::World { .. } => NavEntry::World,
             Self::Syndicates => NavEntry::Syndicates,
             Self::Missions => NavEntry::Missions,
-            Self::RunAnalysis { .. } => NavEntry::RunAnalysis,
             Self::Stats { .. } => NavEntry::Stats,
             Self::Wiki { .. } => NavEntry::Wiki,
             Self::Settings { .. } => NavEntry::Settings,
@@ -123,11 +100,6 @@ impl Route {
             },
             NavEntry::Syndicates => Self::Syndicates,
             NavEntry::Missions => Self::Missions,
-            NavEntry::RunAnalysis => Self::RunAnalysis {
-                tab: RunAnalysisTab::Arbitrations,
-                run_id: None,
-                node_filter: None,
-            },
             NavEntry::Stats => Self::Stats {
                 tab: StatsTab::Tracking,
             },
@@ -166,18 +138,6 @@ impl Route {
                         _ => return None,
                     };
                     return Some(Self::Market { tab });
-                }
-                "run_analysis" | "runs" => {
-                    let tab = match sub {
-                        "arbis" | "arbitrations" => RunAnalysisTab::Arbitrations,
-                        "pt" | "profit_taker" => RunAnalysisTab::ProfitTaker,
-                        _ => return None,
-                    };
-                    return Some(Self::RunAnalysis {
-                        tab,
-                        run_id: None,
-                        node_filter: None,
-                    });
                 }
                 "stats" => {
                     let tab = match sub {

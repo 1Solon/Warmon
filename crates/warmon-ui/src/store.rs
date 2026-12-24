@@ -61,7 +61,11 @@ impl ClockSlice {
     }
 
     pub fn now_epoch_sec(&self) -> u64 {
-        self.now_epoch_sec
+        if self.observer_count == 0 {
+            current_epoch_sec()
+        } else {
+            self.now_epoch_sec
+        }
     }
 
     pub fn observer_count(&self) -> usize {

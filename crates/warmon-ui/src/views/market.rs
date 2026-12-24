@@ -17,8 +17,8 @@ use warmon_domain::{MyMarketOrder, NavEntry, RepriceStrategy, WfmStatus, compute
 use crate::components::{
     InspectorTarget, artwork_bay, category_accent, currency_readout, empty_state,
     empty_state_panel, empty_state_with_icon, game_icon, kpi_card, kpi_card_with_icon,
-    responsive_grid_columns, section_panel, section_panel_with_icon, status_pill, subtle_tag,
-    table_row_shell, virtual_scroll_viewport,
+    resolve_item_icon, responsive_grid_columns, section_panel, section_panel_with_icon,
+    status_pill, subtle_tag, table_row_shell, virtual_scroll_viewport,
 };
 use crate::image_cache::WarMonImageCache;
 use crate::nav::nav_icon;
@@ -163,6 +163,7 @@ pub fn render_market_view(
         root = root.child(
             div()
                 .p(px(10.0))
+                .rounded(theme.radius_md())
                 .bg(theme.palette.warning.with_alpha(0.12))
                 .border_1()
                 .border_color(theme.palette.warning.with_alpha(0.40))
@@ -236,15 +237,12 @@ pub fn render_market_view(
                                     };
                                     let idx = start + col_offset;
                                     let path_str = item.internal_path.as_str();
-                                    if catalog.local_icon_for(path_str).is_none() {
-                                        batch_icons.push(path_str.to_owned());
-                                    }
                                     let accent = category_accent(&item.category, &theme);
                                     let inspect_path = item.internal_path.clone();
                                     let inspect_item = item.clone();
 
                                     let art_el: AnyElement = if let Some(local_path) =
-                                        catalog.local_icon_for(path_str)
+                                        resolve_item_icon(&catalog, path_str, &mut batch_icons)
                                     {
                                         img(local_path.clone())
                                             .size(px(48.0))
@@ -256,6 +254,7 @@ pub fn render_market_view(
                                             .items_center()
                                             .justify_center()
                                             .size(px(38.0))
+                                            .rounded(theme.radius_sm())
                                             .bg(accent.with_alpha(0.14))
                                             .border_1()
                                             .border_color(accent.with_alpha(0.32))
@@ -323,6 +322,7 @@ pub fn render_market_view(
                                             .flex()
                                             .flex_row()
                                             .items_stretch()
+                                            .rounded(theme.radius_md())
                                             .bg(theme.palette.surface.to_gpui_rgb())
                                             .border_1()
                                             .border_color(if item.vaulted {
@@ -402,7 +402,7 @@ pub fn render_market_view(
                     ),
                     &scroll_handle,
                     &sb_theme,
-                    true,
+                    false,
                 )
                 .into_any_element()
             };
@@ -416,6 +416,7 @@ pub fn render_market_view(
                 .gap(px(8.0))
                 .px(px(12.0))
                 .py(px(8.0))
+                .rounded(theme.radius_md())
                 .bg(theme.palette.surface.to_gpui_rgb())
                 .border_1()
                 .border_color(theme.hairline_border())

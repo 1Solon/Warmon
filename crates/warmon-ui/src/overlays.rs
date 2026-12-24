@@ -53,8 +53,8 @@ pub fn render_overlay_role_card(
         OverlayRole::RelicPlanner => "Relic Planner Overlay",
         OverlayRole::RivenLeft => "Riven Appraisal Left (F6)",
         OverlayRole::RivenRight => "Riven Appraisal Right (Roll Compare)",
-        OverlayRole::ArbiSummary => "Arbitration Summary HUD",
         OverlayRole::TradeNotification => "Trade Notification Queue (F9 +rep)",
+        OverlayRole::KimGuide => "KIM Conversation Guide",
     };
     let active_state = snap.visible_roles.iter().find(|r| r.role == role);
     let opacity = cfg.roles.get(&role).map_or(0.92, |r| r.opacity);

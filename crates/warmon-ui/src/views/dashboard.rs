@@ -7,7 +7,7 @@ use gpui::{
 };
 use gpui_kit::assets::IconName;
 use warmon_app::{CatalogState, ConfigState, InventoryState, MarketState, RunsState, WorldState};
-use warmon_domain::{InventorySource, NavEntry, compute_pt_sum_of_best};
+use warmon_domain::{InventorySource, NavEntry};
 
 use crate::components::{
     compute_mastery_summary, empty_state_with_icon, format_compact, format_countdown, format_int,
@@ -63,7 +63,8 @@ pub fn render_dashboard_view(
     cfg: &ConfigState,
     now_sec: u64,
     theme: &WarMonTheme,
-) -> AnyElement {
+) -> (AnyElement, Vec<String>) {
+    let mut missing_icons = Vec::new();
     let has_inventory =
         cfg.config.inventory_source != InventorySource::None || !inv.holdings.is_empty();
     let mastery = compute_mastery_summary(inv, catalog);
@@ -271,6 +272,7 @@ pub fn render_dashboard_view(
                     .flex_1()
                     .min_w(px(230.0))
                     .p(px(9.0))
+                    .rounded(theme.radius_sm())
                     .bg(theme.bg_deep().to_gpui_rgb())
                     .border_1()
                     .border_color(theme.hairline_border())
@@ -392,6 +394,7 @@ pub fn render_dashboard_view(
                     .flex_1()
                     .min_w(px(236.0))
                     .p(px(9.0))
+                    .rounded(theme.radius_sm())
                     .bg(theme.bg_deep().to_gpui_rgb())
                     .border_1()
                     .border_color(if ready {
@@ -415,6 +418,7 @@ pub fn render_dashboard_view(
                                 "Blueprint",
                                 32.0,
                                 theme,
+                                &mut missing_icons,
                             ))
                             .child(
                                 div()
@@ -449,6 +453,7 @@ pub fn render_dashboard_view(
         div()
             .mt(px(2.0))
             .p(px(10.0))
+            .rounded(theme.radius_sm())
             .bg(theme.palette.primary.with_alpha(0.08))
             .border_1()
             .border_color(theme.strong_border())
@@ -511,11 +516,7 @@ pub fn render_dashboard_view(
     .min_w(px(340.0))
     .child(foundry_body);
 
-    // Panel 4: Market, Mastery & Runs Overview Strip.
-    let sob = compute_pt_sum_of_best(&runs.pt_runs).map_or_else(
-        || "No PT PB yet".to_owned(),
-        |(ms, _)| format!("PT SoB {:.2}s", (ms as f64) / 1_000.0),
-    );
+    // Panel 4: Market, Mastery & Missions Overview Strip.
     let mastery_ratio = if inv.mastery_xp.is_empty() {
         0.0
     } else {
@@ -577,6 +578,7 @@ pub fn render_dashboard_view(
                             .flex_col()
                             .gap(px(4.0))
                             .p(px(10.0))
+                            .rounded(theme.radius_sm())
                             .bg(theme.bg_deep().to_gpui_rgb())
                             .border_1()
                             .border_color(theme.hairline_border())
@@ -606,9 +608,12 @@ pub fn render_dashboard_view(
         .child(
             section_panel_with_icon(
                 theme,
-                nav_icon(catalog, NavEntry::RunAnalysis, 16.0, theme.palette.primary),
-                "Arbitrations & Run Records",
-                Some(status_pill(sob, theme.palette.accent)),
+                nav_icon(catalog, NavEntry::Missions, 16.0, theme.palette.primary),
+                "Arbitrations & Missions",
+                Some(status_pill(
+                    format!("{} Missions", runs.mission_runs.len()),
+                    theme.palette.accent,
+                )),
             )
             .flex_1()
             .min_w(px(320.0))
@@ -625,6 +630,7 @@ pub fn render_dashboard_view(
                             .items_center()
                             .gap(px(8.0))
                             .p(px(10.0))
+                            .rounded(theme.radius_sm())
                             .bg(theme.bg_deep().to_gpui_rgb())
                             .border_1()
                             .border_color(theme.hairline_border())
@@ -640,25 +646,20 @@ pub fn render_dashboard_view(
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(format!(
-                                                "{} Upcoming Arbi Nodes · {} Favorites",
-                                                format_int(world.arbi_schedule.len() as i64),
-                                                world.favorite_arbi_nodes.len()
-                                            )),
-                                    )
+                                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(
+                                        format!(
+                                            "{} Upcoming Arbi Nodes · {} Favorites",
+                                            format_int(world.arbi_schedule.len() as i64),
+                                            world.favorite_arbi_nodes.len()
+                                        ),
+                                    ))
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(theme.palette.muted.to_gpui_rgb())
                                             .child(format!(
-                                                "{} Mission Runs · {} Arbi Runs · {} Profit-Taker Runs",
-                                                runs.mission_runs.len(),
-                                                runs.arbi_runs.len(),
-                                                runs.pt_runs.len()
+                                                "{} Mission Runs recorded",
+                                                runs.mission_runs.len()
                                             )),
                                     ),
                             ),
@@ -677,7 +678,7 @@ pub fn render_dashboard_view(
             ),
         );
 
-    div()
+    let el = div()
         .flex()
         .flex_col()
         .gap(px(14.0))
@@ -694,7 +695,9 @@ pub fn render_dashboard_view(
                 .child(foundry_panel),
         )
         .child(bottom_row)
-        .into_any_element()
+        .into_any_element();
+
+    (el, missing_icons)
 }
 
 #[cfg(test)]

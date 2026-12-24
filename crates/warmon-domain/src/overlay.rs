@@ -123,6 +123,7 @@ impl OverlayOrchestrator {
                 | OverlayRole::RelicPlanner
                 | OverlayRole::RivenLeft
                 | OverlayRole::RivenRight
+                | OverlayRole::KimGuide
         )
     }
 
@@ -229,6 +230,7 @@ impl OverlayOrchestrator {
                     OverlayRole::RelicPlanner,
                     OverlayRole::RivenLeft,
                     OverlayRole::RivenRight,
+                    OverlayRole::KimGuide,
                 ] {
                     if let Some(st) = self.roles.get_mut(&role) {
                         st.visible = false;

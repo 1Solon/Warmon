@@ -1,19 +1,22 @@
 //! Main WarMon GPUI shell: grouped icon sidebar, native scrolling, live `gpui-kit` search inputs,
 //! Command Palette modal, Notification overlay drawer, and centered Item/Relic/Riven Detail Modal.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AppContext, Context, CursorStyle, DragMoveEvent, Entity, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement,
-    Render, ScrollHandle, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Window, WindowControlArea, div, px,
+    AnyElement, App, AppContext, Context, CursorStyle, Decorations, DragMoveEvent, Entity,
+    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollHandle, ScrollStrategy,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window,
+    WindowControlArea, div, px,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::window_paddings;
 use warmon_app::{AppCommand, AppEvent, AppHandle, WikiSearchMode, WikiSearchResult};
 use warmon_domain::{AppConfig, InventorySource, NavEntry, SidebarSize, SidebarState};
 
@@ -24,17 +27,87 @@ use crate::components::{
 };
 use crate::i18n::{I18n, MsgKey};
 use crate::nav::{nav_icon, nav_look, predecode_nav_icons};
-use crate::router::{
-    MarketTab, Route, RouteHistory, RunAnalysisTab, SettingsCategory, StatsTab, WorldTab,
-};
+use crate::router::{MarketTab, Route, RouteHistory, SettingsCategory, StatsTab, WorldTab};
 use crate::store::UiStore;
 use crate::theme::WarMonTheme;
 use crate::views::{
     ViewStates, dashboard, foundry, inventory, market, market_analysis, mastery, missions, relics,
-    rivens, run_analysis, settings, setup, stats, syndicates, wiki, world,
+    rivens, settings, setup, stats, syndicates, wiki, world,
 };
 
 const TOAST_AUTO_DISMISS: Duration = Duration::from_secs(5);
+const ICON_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
+
+/// Tracks outstanding icon hydration requests so completed keys can be re-requested immediately
+/// after cache eviction and transiently failed downloads can be retried after a bounded cooldown.
+#[derive(Debug)]
+struct IconRequestTracker {
+    in_flight: HashMap<String, Instant>,
+    retry_cooldown: Duration,
+}
+
+impl IconRequestTracker {
+    fn new(retry_cooldown: Duration) -> Self {
+        Self {
+            in_flight: HashMap::new(),
+            retry_cooldown,
+        }
+    }
+
+    /// Clear keys that have now arrived in `present_icons` (so future eviction allows immediate
+    /// re-request) and expire entries older than `retry_cooldown` (so transient failures retry).
+    fn reconcile(&mut self, present_icons: &HashMap<String, PathBuf>, now: Instant) {
+        let cooldown = self.retry_cooldown;
+        self.in_flight.retain(|key, requested_at| {
+            !present_icons.contains_key(key)
+                && now.saturating_duration_since(*requested_at) < cooldown
+        });
+    }
+
+    fn clear(&mut self) {
+        self.in_flight.clear();
+    }
+
+    /// Select up to `max_batch` keys that are not currently in flight and mark them pending.
+    fn take_batch(&mut self, keys: Vec<String>, now: Instant, max_batch: usize) -> Vec<String> {
+        let mut batch = Vec::new();
+        for key in keys {
+            if !self.in_flight.contains_key(&key) {
+                self.in_flight.insert(key.clone(), now);
+                batch.push(key);
+                if batch.len() >= max_batch {
+                    break;
+                }
+            }
+        }
+        batch
+    }
+}
+
+/// Compute the earliest future Foundry completion timestamp and sleep delay for Mastery cache
+/// invalidation without waking on a 1 s clock while Mastery is idle.
+fn next_pending_completion_delay(
+    pending: &[warmon_domain::PendingRecipe],
+    now_ms: i64,
+) -> Option<(i64, Duration)> {
+    let earliest_ms = pending
+        .iter()
+        .map(|p| p.completion_at_ms)
+        .filter(|&ts| ts > now_ms)
+        .min()?;
+    let delta_ms = (earliest_ms - now_ms).max(0) as u64;
+    // Pad by 100 ms so wall-clock seconds have crossed `completion_at_ms` on wakeup.
+    Some((
+        earliest_ms,
+        Duration::from_millis(delta_ms.saturating_add(100)),
+    ))
+}
+
+fn current_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
 
 pub struct ShellRoot {
     app: Arc<AppHandle>,
@@ -44,6 +117,9 @@ pub struct ShellRoot {
     sidebar: SidebarState,
     /// Live pointer x (px) while the **Sidebar** resize grip is being dragged.
     sidebar_drag_x: Option<f32>,
+    /// Armed on left mouse-down over the custom titlebar on non-Windows so pointer drag triggers
+    /// `window.start_window_move()` without swallowing double-click maximize.
+    titlebar_drag_armed: bool,
     command_palette_open: bool,
     notifications_open: bool,
     setup_step: usize,
@@ -56,8 +132,10 @@ pub struct ShellRoot {
     main_scroll: ScrollHandle,
     inspector_scroll: ScrollHandle,
     notifications_scroll: ScrollHandle,
-    requested_icons: HashSet<String>,
+    requested_icons: IconRequestTracker,
     last_catalog_count: usize,
+    mastery_next_completion_ms: Option<i64>,
+    mastery_expiry_task: Option<Task<()>>,
     inv_search: Entity<InputState>,
     foundry_search: Entity<InputState>,
     mastery_search: Entity<InputState>,
@@ -69,6 +147,8 @@ pub struct ShellRoot {
     dailies_custom_input: Entity<InputState>,
     palette_search: Entity<InputState>,
     palette_query: String,
+    last_persisted_window_state: Option<crate::window_bounds::CapturedWindowState>,
+    bounds_save_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -83,7 +163,10 @@ impl ShellRoot {
         let initial_cfg = store.config.read(cx).snapshot().clone();
         let initial_route =
             initial_route_override.unwrap_or_else(|| Route::smart_landing(&initial_cfg.config));
-        let i18n = I18n::new(initial_cfg.config.ui_locale.clone());
+        let i18n = cx
+            .try_global::<I18n>()
+            .cloned()
+            .unwrap_or_else(|| I18n::new(initial_cfg.config.ui_locale.clone()));
         predecode_nav_icons(cx);
 
         cx.observe(&store.world, |_, _, cx| cx.notify()).detach();
@@ -92,8 +175,11 @@ impl ShellRoot {
             .detach();
         cx.observe(&store.config, |_, _, cx| cx.notify()).detach();
         cx.observe(&store.alerts, |_, _, cx| cx.notify()).detach();
-        cx.observe(&store.inventory, |_, _, cx| cx.notify())
-            .detach();
+        cx.observe(&store.inventory, |this, _, cx| {
+            this.sync_mastery_completion_timer(cx);
+            cx.notify();
+        })
+        .detach();
         cx.observe(&store.market, |_, _, cx| cx.notify()).detach();
         cx.observe(&store.runs, |_, _, cx| cx.notify()).detach();
         cx.observe(&store.clock, |this, _, cx| {
@@ -248,6 +334,23 @@ impl ShellRoot {
                 }
             }
         }));
+        subscriptions.push(cx.observe_window_bounds(window, |this, window, cx| {
+            this.schedule_window_bounds_persist(window, cx);
+        }));
+        subscriptions.push(cx.observe_window_display(window, |this, window, cx| {
+            this.schedule_window_bounds_persist(window, cx);
+        }));
+
+        let weak_close = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = weak_close.update(cx, |view, cx| {
+                view.flush_window_bounds(window, cx);
+            });
+            true
+        });
+
+        let last_persisted_window_state =
+            crate::window_bounds::persisted_state_from_config(&initial_cfg.config);
 
         let events = app.events();
         cx.spawn(async move |this, cx| {
@@ -270,12 +373,13 @@ impl ShellRoot {
         })
         .detach();
 
-        Self {
+        let mut shell = Self {
             app,
             i18n,
             history: RouteHistory::new(initial_route),
             sidebar: initial_cfg.workspaces.active().sidebar_state(),
             sidebar_drag_x: None,
+            titlebar_drag_armed: false,
             command_palette_open: false,
             notifications_open: false,
             setup_step: 0,
@@ -288,8 +392,10 @@ impl ShellRoot {
             main_scroll: ScrollHandle::new(),
             inspector_scroll: ScrollHandle::new(),
             notifications_scroll: ScrollHandle::new(),
-            requested_icons: HashSet::new(),
+            requested_icons: IconRequestTracker::new(ICON_RETRY_COOLDOWN),
             last_catalog_count: 0,
+            mastery_next_completion_ms: None,
+            mastery_expiry_task: None,
             inv_search,
             foundry_search,
             mastery_search,
@@ -301,8 +407,38 @@ impl ShellRoot {
             dailies_custom_input,
             palette_search,
             palette_query: String::new(),
+            last_persisted_window_state,
+            bounds_save_task: None,
             _subscriptions: subscriptions,
+        };
+        shell.sync_mastery_completion_timer(cx);
+        shell
+    }
+
+    fn schedule_window_bounds_persist(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.bounds_save_task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(crate::window_bounds::PERSIST_DEBOUNCE)
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.flush_window_bounds(window, cx);
+            });
+        }));
+    }
+
+    fn flush_window_bounds(&mut self, window: &Window, cx: &App) {
+        let Some(captured) = crate::window_bounds::capture_main_window_state(window, cx) else {
+            return;
+        };
+        if self.last_persisted_window_state.as_ref() == Some(&captured) {
+            return;
         }
+        self.last_persisted_window_state = Some(captured.clone());
+        self.app.dispatch(AppCommand::SetMainWindowBounds {
+            bounds: captured.bounds,
+            presentation: captured.presentation,
+            display_uuid: captured.display_uuid,
+        });
     }
 
     pub fn dispatch(&self, cmd: AppCommand) {
@@ -362,7 +498,7 @@ impl ShellRoot {
         cx.notify();
     }
 
-    fn show_toast(&mut self, msg: String, cx: &mut Context<Self>) {
+    pub(crate) fn show_toast(&mut self, msg: String, cx: &mut Context<Self>) {
         self.toast_seq = self.toast_seq.wrapping_add(1);
         let seq = self.toast_seq;
         self.last_toast = Some(msg);
@@ -409,16 +545,48 @@ impl ShellRoot {
 
     fn sync_clock_subscription(&mut self, cx: &mut Context<Self>) {
         let needed = route_needs_live_clock(self.history.current());
-        if needed == self.clock_subscribed {
+        if needed != self.clock_subscribed {
+            let clock = cx.global::<UiStore>().clock.clone();
+            if needed {
+                clock.update(cx, crate::store::ClockSlice::subscribe);
+            } else {
+                clock.update(cx, |c, _| c.unsubscribe());
+            }
+            self.clock_subscribed = needed;
+        }
+        self.sync_mastery_completion_timer(cx);
+    }
+
+    fn sync_mastery_completion_timer(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.history.current(), Route::Mastery) {
+            self.mastery_next_completion_ms = None;
+            self.mastery_expiry_task = None;
             return;
         }
-        let clock = cx.global::<UiStore>().clock.clone();
-        if needed {
-            clock.update(cx, crate::store::ClockSlice::subscribe);
-        } else {
-            clock.update(cx, |c, _| c.unsubscribe());
+        let inv = cx.global::<UiStore>().inventory.read(cx).snapshot().clone();
+        let Some((target_ms, delay)) =
+            next_pending_completion_delay(&inv.pending_recipes, current_epoch_ms())
+        else {
+            self.mastery_next_completion_ms = None;
+            self.mastery_expiry_task = None;
+            return;
+        };
+        if self.mastery_next_completion_ms == Some(target_ms) && self.mastery_expiry_task.is_some()
+        {
+            return;
         }
-        self.clock_subscribed = needed;
+        self.mastery_next_completion_ms = Some(target_ms);
+        self.mastery_expiry_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.mastery_next_completion_ms == Some(target_ms) {
+                    view.mastery_next_completion_ms = None;
+                    view.mastery_expiry_task = None;
+                    view.sync_mastery_completion_timer(cx);
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     pub fn open_inspector(&mut self, target: InspectorTarget, cx: &mut Context<Self>) {
@@ -433,36 +601,41 @@ impl ShellRoot {
         let next_theme = WarMonTheme::preset(preset_id);
         next_theme.sync_gpui_kit(cx);
         cx.set_global(next_theme);
-        self.update_config_field(|c| preset_id.clone_into(&mut c.theme_preset), cx);
+        let owned = preset_id.to_owned();
+        self.update_config_field(move |c| c.theme_preset = owned, cx);
         cx.refresh_windows();
     }
 
     pub fn update_config_field(
         &mut self,
-        mutate: impl FnOnce(&mut AppConfig),
+        mutate: impl FnOnce(&mut AppConfig) + Send + 'static,
         cx: &mut Context<Self>,
     ) {
-        let store = cx.global::<UiStore>();
-        let mut cfg = store.config.read(cx).snapshot().config.clone();
-        mutate(&mut cfg);
-        self.app.dispatch(AppCommand::UpdateConfig(Box::new(cfg)));
+        self.app.patch_config(mutate);
         cx.notify();
     }
 
-    /// Show `state` and write it to the active **Workspace**. Every save carries the whole
-    /// **Sidebar** state from the shell, so a stale config echo can never roll part of it back.
+    pub fn update_overlay_config(
+        &mut self,
+        mutate: impl FnOnce(&mut warmon_domain::OverlayConfig) + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.app.patch_overlay_config(mutate);
+        cx.notify();
+    }
+
+    pub fn dispatch_app_command(&mut self, cmd: AppCommand, cx: &mut Context<Self>) {
+        self.app.dispatch(cmd);
+        cx.notify();
+    }
+
+    /// Show `state` and write it to the active **Workspace** via a sequential field-level patch
+    /// so concurrent workspace/config edits never clobber one another.
     fn set_sidebar(&mut self, state: SidebarState, cx: &mut Context<Self>) {
         self.sidebar = state;
-        let mut workspaces = cx
-            .global::<UiStore>()
-            .config
-            .read(cx)
-            .snapshot()
-            .workspaces
-            .clone();
-        workspaces.active_mut().set_sidebar_state(state);
-        self.app
-            .dispatch(AppCommand::UpdateWorkspaces(Box::new(workspaces)));
+        self.app.patch_workspaces(move |workspaces| {
+            workspaces.active_mut().set_sidebar_state(state);
+        });
         cx.notify();
     }
 
@@ -508,15 +681,7 @@ impl ShellRoot {
     }
 
     pub(crate) fn enqueue_missing_icons(&mut self, keys: Vec<String>) {
-        let mut batch = Vec::new();
-        for key in keys {
-            if self.requested_icons.insert(key.clone()) {
-                batch.push(key);
-                if batch.len() >= 120 {
-                    break;
-                }
-            }
-        }
+        let batch = self.requested_icons.take_batch(keys, Instant::now(), 120);
         if !batch.is_empty() {
             self.app.dispatch(AppCommand::EnsureIcons(batch));
         }
@@ -534,6 +699,7 @@ impl ShellRoot {
             .gap(px(6.0))
             .h(px(36.0))
             .px(px(10.0))
+            .rounded(theme.radius_md())
             .bg(theme.bg_deep().to_gpui_rgb())
             .border_1()
             .border_color(theme.palette.border.to_gpui_rgb())
@@ -642,6 +808,7 @@ impl ShellRoot {
             .justify_between()
             .gap(px(10.0))
             .p(px(12.0))
+            .rounded(theme.radius_lg())
             .bg(theme.palette.surface.to_gpui_rgb())
             .border_1()
             .border_color(theme.hairline_border())
@@ -689,11 +856,13 @@ impl ShellRoot {
             IconName::WindowMaximize
         };
 
+        let weak_self = cx.weak_entity();
         let make_win_btn = |id: &'static str,
                             icon: IconName,
                             area: WindowControlArea,
                             width_px: f32,
                             is_close: bool| {
+            let weak_self = weak_self.clone();
             let hover_bg = if is_close {
                 theme.palette.danger.to_gpui_rgb()
             } else {
@@ -723,7 +892,12 @@ impl ShellRoot {
                         match area {
                             WindowControlArea::Min => window.minimize_window(),
                             WindowControlArea::Max => window.zoom_window(),
-                            WindowControlArea::Close => window.remove_window(),
+                            WindowControlArea::Close => {
+                                let _ = weak_self.update(cx, |view, cx| {
+                                    view.flush_window_bounds(window, cx);
+                                });
+                                window.remove_window();
+                            }
                             WindowControlArea::Drag => {}
                         }
                     })
@@ -774,11 +948,33 @@ impl ShellRoot {
             .flex_shrink_0()
             .window_control_area(WindowControlArea::Drag)
             .when(!is_windows, |d| {
-                d.on_mouse_down(MouseButton::Left, |e, window, _| {
-                    if e.click_count == 2 {
-                        window.titlebar_double_click();
-                    }
-                })
+                d.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, e: &MouseDownEvent, window, _| {
+                        if e.click_count == 2 {
+                            this.titlebar_drag_armed = false;
+                            window.titlebar_double_click();
+                        } else {
+                            this.titlebar_drag_armed = true;
+                        }
+                    }),
+                )
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseUpEvent, _, _| {
+                        this.titlebar_drag_armed = false;
+                    }),
+                )
+                .on_mouse_move(cx.listener(
+                    |this, e: &MouseMoveEvent, window, _| {
+                        if this.titlebar_drag_armed {
+                            this.titlebar_drag_armed = false;
+                            if e.pressed_button == Some(MouseButton::Left) {
+                                window.start_window_move();
+                            }
+                        }
+                    },
+                ))
             })
             .child(
                 div()
@@ -937,11 +1133,33 @@ impl ShellRoot {
                     .h_full()
                     .window_control_area(WindowControlArea::Drag)
                     .when(!is_windows, |d| {
-                        d.on_mouse_down(MouseButton::Left, |e, window, _| {
-                            if e.click_count == 2 {
-                                window.titlebar_double_click();
-                            }
-                        })
+                        d.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, e: &MouseDownEvent, window, _| {
+                                if e.click_count == 2 {
+                                    this.titlebar_drag_armed = false;
+                                    window.titlebar_double_click();
+                                } else {
+                                    this.titlebar_drag_armed = true;
+                                }
+                            }),
+                        )
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseUpEvent, _, _| {
+                                this.titlebar_drag_armed = false;
+                            }),
+                        )
+                        .on_mouse_move(cx.listener(
+                            |this, e: &MouseMoveEvent, window, _| {
+                                if this.titlebar_drag_armed {
+                                    this.titlebar_drag_armed = false;
+                                    if e.pressed_button == Some(MouseButton::Left) {
+                                        window.start_window_move();
+                                    }
+                                }
+                            },
+                        ))
                     }),
             )
             .child(controls)
@@ -1064,10 +1282,11 @@ impl ShellRoot {
             self.last_catalog_count = catalog_state.item_count;
             self.requested_icons.clear();
         }
+        self.requested_icons
+            .reconcile(&catalog_state.icon_paths, Instant::now());
 
         match self.history.current().clone() {
             Route::Setup => {
-                let finish_cfg = cfg_state.config.clone();
                 let mut setup_col =
                     div()
                         .flex()
@@ -1126,12 +1345,19 @@ impl ShellRoot {
                                             this.setup_step += 1;
                                             cx.notify();
                                         } else {
-                                            let mut updated = finish_cfg.clone();
-                                            updated.setup_completed = true;
-                                            let dest = Route::smart_landing(&updated);
-                                            this.app.dispatch(AppCommand::UpdateConfig(Box::new(
-                                                updated,
-                                            )));
+                                            let mut landing_cfg = cx
+                                                .global::<UiStore>()
+                                                .config
+                                                .read(cx)
+                                                .snapshot()
+                                                .config
+                                                .clone();
+                                            landing_cfg.setup_completed = true;
+                                            let dest = Route::smart_landing(&landing_cfg);
+                                            this.update_config_field(
+                                                |c| c.setup_completed = true,
+                                                cx,
+                                            );
                                             this.navigate(dest, cx);
                                         }
                                     },
@@ -1194,6 +1420,7 @@ impl ShellRoot {
                     .items_center()
                     .h(px(32.0))
                     .px(px(10.0))
+                    .rounded(theme.radius_md())
                     .bg(theme.bg_deep().to_gpui_rgb())
                     .border_1()
                     .border_color(theme.palette.border.to_gpui_rgb())
@@ -1357,18 +1584,15 @@ impl ShellRoot {
                 ));
                 (col.into_any_element(), Vec::new())
             }
-            Route::Dashboard => (
-                dashboard::render_dashboard_view(
-                    &world_state,
-                    &inv_state,
-                    &catalog_state,
-                    &mkt_state,
-                    &runs_state,
-                    &cfg_state,
-                    now_sec,
-                    theme,
-                ),
-                Vec::new(),
+            Route::Dashboard => dashboard::render_dashboard_view(
+                &world_state,
+                &inv_state,
+                &catalog_state,
+                &mkt_state,
+                &runs_state,
+                &cfg_state,
+                now_sec,
+                theme,
             ),
             Route::Inventory => {
                 let search_slot = Self::render_clearable_search_box(
@@ -1459,7 +1683,7 @@ impl ShellRoot {
                     &mut self.view_states.mastery,
                     search_slot,
                     content_width_px,
-                    now_sec,
+                    current_epoch_ms(),
                     theme,
                     &self.i18n,
                     cx,
@@ -1638,64 +1862,23 @@ impl ShellRoot {
                         ),
                     );
                 }
+                let (stats_el, icons) = stats::render_stats_view(
+                    tab,
+                    &inv_state,
+                    &catalog_state,
+                    &mkt_state,
+                    &runs_state,
+                    theme,
+                );
                 let el = div()
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
                     .child(view_header("Stats & Wealth", None, theme))
                     .child(toolbar_row(bar.into_any_element(), None, theme))
-                    .child(stats::render_stats_view(
-                        tab,
-                        &inv_state,
-                        &catalog_state,
-                        &mkt_state,
-                        &runs_state,
-                        theme,
-                    ))
+                    .child(stats_el)
                     .into_any_element();
-                (el, Vec::new())
-            }
-            Route::RunAnalysis { tab, .. } => {
-                let tabs = [
-                    (RunAnalysisTab::Arbitrations, "Arbitrations"),
-                    (RunAnalysisTab::ProfitTaker, "Profit-Taker"),
-                ];
-                let mut bar = div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(4.0));
-                for (t, lbl) in tabs {
-                    bar = bar.child(
-                        ghost_tab(format!("runs-tab-{lbl}"), lbl, None, t == tab, theme).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.navigate(
-                                    Route::RunAnalysis {
-                                        tab: t,
-                                        run_id: None,
-                                        node_filter: None,
-                                    },
-                                    cx,
-                                );
-                            }),
-                        ),
-                    );
-                }
-                let el = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(view_header("Run Analysis", None, theme))
-                    .child(toolbar_row(bar.into_any_element(), None, theme))
-                    .child(run_analysis::render_run_analysis_view(
-                        tab,
-                        &runs_state,
-                        &catalog_state,
-                        theme,
-                    ))
-                    .into_any_element();
-                (el, Vec::new())
+                (el, icons)
             }
         }
     }
@@ -1716,7 +1899,6 @@ impl ShellRoot {
             (NavEntry::MarketAnalysis, "Market Analysis"),
             (NavEntry::Stats, "Stats & Wealth"),
             (NavEntry::Missions, "Missions"),
-            (NavEntry::RunAnalysis, "Run Analysis"),
             (NavEntry::Wiki, "Offline Wiki"),
             (NavEntry::Settings, "Settings"),
         ];
@@ -1738,6 +1920,7 @@ impl ShellRoot {
                     .gap(px(10.0))
                     .px(px(10.0))
                     .py(px(7.0))
+                    .rounded(theme.radius_sm())
                     .hover(|s| s.bg(theme.bg_hover().to_gpui_rgb()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.navigate(route.clone(), cx);
@@ -1772,6 +1955,8 @@ impl ShellRoot {
                     .flex_col()
                     .gap(px(10.0))
                     .p(px(14.0))
+                    .rounded(theme.radius_lg())
+                    .overflow_hidden()
                     .bg(theme.palette.surface.to_gpui_rgb())
                     .border_1()
                     .border_color(theme.strong_border())
@@ -1836,8 +2021,11 @@ impl Render for ShellRoot {
         };
         let owns_scroll = route_owns_scroll(self.history.current());
         let horizontal_chrome = if owns_scroll { 40.0 } else { 48.0 };
+        let frame_pad = window_paddings(window);
+        let frame_x = f32::from(frame_pad.left + frame_pad.right);
         let content_width_px =
-            (f32::from(window.viewport_size().width) - sidebar_w - horizontal_chrome).max(320.0);
+            (f32::from(window.viewport_size().width) - frame_x - sidebar_w - horizontal_chrome)
+                .max(320.0);
 
         let (active_view_el, missing_icons) = self.render_active_view(content_width_px, &theme, cx);
         if !missing_icons.is_empty() {
@@ -1905,7 +2093,7 @@ impl Render for ShellRoot {
                         .pb(px(20.0))
                         .child(active_view_el),
                 )
-                .child(vertical_scrollbar(&self.main_scroll, &theme, true))
+                .child(vertical_scrollbar(&self.main_scroll, &theme, false))
         };
         body = body.child(content);
 
@@ -1918,9 +2106,11 @@ impl Render for ShellRoot {
             .flex_col()
             .bg(theme.palette.background.to_gpui_rgb())
             .text_color(theme.palette.foreground.to_gpui_rgb())
-            .when(!window.is_maximized(), |d| {
-                d.border_1().border_color(theme.hairline_border())
-            })
+            .when(
+                !window.is_maximized()
+                    && matches!(window.window_decorations(), Decorations::Server),
+                |d| d.border_1().border_color(theme.hairline_border()),
+            )
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
                 if (e.keystroke.modifiers.control || e.keystroke.modifiers.platform)
                     && e.keystroke.key == "k"
@@ -1961,6 +2151,7 @@ impl Render for ShellRoot {
                     list = list.child(
                         div()
                             .p(px(10.0))
+                            .rounded(theme.radius_sm())
                             .bg(theme.palette.elevated.to_gpui_rgb())
                             .border_1()
                             .border_color(theme.palette.border.to_gpui_rgb())
@@ -1993,6 +2184,8 @@ impl Render for ShellRoot {
                 .h_full()
                 .flex()
                 .flex_col()
+                .rounded_l(theme.radius_lg())
+                .overflow_hidden()
                 .bg(theme.palette.surface.to_gpui_rgb())
                 .border_l_1()
                 .border_color(theme.strong_border())
@@ -2094,7 +2287,11 @@ impl Render for ShellRoot {
                                 .pb(px(14.0))
                                 .child(list),
                         )
-                        .child(vertical_scrollbar(&self.notifications_scroll, &theme, true)),
+                        .child(vertical_scrollbar(
+                            &self.notifications_scroll,
+                            &theme,
+                            false,
+                        )),
                 );
 
             root = root.child(
@@ -2118,10 +2315,19 @@ impl Render for ShellRoot {
             );
         }
 
+        let mut inspector_missing_icons = Vec::new();
         if let Some(ref target) = self.inspector {
             let catalog_snap = cx.global::<UiStore>().catalog.read(cx).snapshot().clone();
             let inv_snap = cx.global::<UiStore>().inventory.read(cx).snapshot().clone();
             let modal_title = inspector_modal_title(target);
+            let inspector_body = render_inspector_body(
+                target,
+                &inv_snap,
+                &catalog_snap,
+                &theme,
+                &mut inspector_missing_icons,
+                cx,
+            );
             let modal = div()
                 .id("inspector-modal-dialog")
                 .w(px(560.0))
@@ -2129,6 +2335,8 @@ impl Render for ShellRoot {
                 .max_h(px(620.0))
                 .flex()
                 .flex_col()
+                .rounded(theme.radius_lg())
+                .overflow_hidden()
                 .bg(theme.palette.surface.to_gpui_rgb())
                 .border_1()
                 .border_color(theme.strong_border())
@@ -2183,15 +2391,9 @@ impl Render for ShellRoot {
                                 .overflow_y_scroll()
                                 .p(px(16.0))
                                 .pr(px(24.0))
-                                .child(render_inspector_body(
-                                    target,
-                                    &inv_snap,
-                                    &catalog_snap,
-                                    &theme,
-                                    cx,
-                                )),
+                                .child(inspector_body),
                         )
-                        .child(vertical_scrollbar(&self.inspector_scroll, &theme, true)),
+                        .child(vertical_scrollbar(&self.inspector_scroll, &theme, false)),
                 );
 
             root = root.child(
@@ -2215,6 +2417,9 @@ impl Render for ShellRoot {
                     .child(modal),
             );
         }
+        if !inspector_missing_icons.is_empty() {
+            self.enqueue_missing_icons(inspector_missing_icons);
+        }
 
         if let Some(ref toast) = self.last_toast {
             root = root.child(
@@ -2230,6 +2435,7 @@ impl Render for ShellRoot {
                     .gap(px(12.0))
                     .px(px(14.0))
                     .py(px(8.0))
+                    .rounded(theme.radius_md())
                     .bg(theme.palette.elevated.to_gpui_rgb())
                     .border_1()
                     .border_color(theme.strong_border())
@@ -2311,7 +2517,7 @@ fn sidebar_row(
         .flex_row()
         .items_center()
         .py(px(10.0))
-        .rounded(px(7.0))
+        .rounded(theme.radius_md())
         .when(rail, Styled::justify_center)
         .when(!rail, |d| d.gap(px(12.0)).px(px(14.0)))
         .when(is_active, |d| d.bg(accent.with_alpha(0.15)))
@@ -2327,7 +2533,7 @@ fn sidebar_row(
                 .top(px(6.0))
                 .bottom(px(6.0))
                 .w(px(4.0))
-                .rounded_r(px(3.0))
+                .rounded_r(theme.radius_xs())
                 .bg(accent.to_gpui_rgb()),
         );
     }
@@ -2395,5 +2601,93 @@ mod tests {
         assert!(!route_needs_live_clock(&Route::Market {
             tab: MarketTab::Browse
         }));
+    }
+
+    #[test]
+    fn icon_request_tracker_retries_after_eviction_and_failure_cooldown() {
+        let mut tracker = IconRequestTracker::new(Duration::from_secs(30));
+        let t0 = Instant::now();
+
+        // First request dispatches and suppresses immediate duplicates while in flight.
+        assert_eq!(
+            tracker.take_batch(vec!["foo".into(), "bar".into()], t0, 10),
+            vec!["foo".to_owned(), "bar".to_owned()]
+        );
+        assert_eq!(
+            tracker.take_batch(
+                vec!["foo".into(), "bar".into()],
+                t0 + Duration::from_secs(1),
+                10
+            ),
+            Vec::<String>::new()
+        );
+
+        // Once `"foo"` arrives in `icon_paths`, reconcile clears it from in_flight.
+        let mut present = HashMap::new();
+        present.insert("foo".to_owned(), PathBuf::from("/tmp/foo.png"));
+        tracker.reconcile(&present, t0 + Duration::from_secs(2));
+
+        // If `"foo"` is subsequently evicted from `icon_paths`, it can be re-requested immediately
+        // without waiting for `catalog_state.item_count` to change.
+        present.clear();
+        tracker.reconcile(&present, t0 + Duration::from_secs(3));
+        assert_eq!(
+            tracker.take_batch(
+                vec!["foo".into(), "bar".into()],
+                t0 + Duration::from_secs(3),
+                10
+            ),
+            vec!["foo".to_owned()],
+            "evicted key must re-request immediately while failed key stays in cooldown"
+        );
+
+        // Once the retry cooldown expires, transiently failed `"bar"` is eligible for retry.
+        tracker.reconcile(&present, t0 + Duration::from_secs(31));
+        assert_eq!(
+            tracker.take_batch(vec!["bar".into()], t0 + Duration::from_secs(31), 10),
+            vec!["bar".to_owned()]
+        );
+    }
+
+    #[test]
+    fn next_pending_completion_delay_picks_earliest_future_recipe() {
+        let recipes = vec![
+            warmon_domain::PendingRecipe {
+                item_oid: "oid-a".into(),
+                internal_path: warmon_domain::InternalPath::normalize("/Lotus/A").expect("path"),
+                completion_at_ms: 900,
+            },
+            warmon_domain::PendingRecipe {
+                item_oid: "oid-b".into(),
+                internal_path: warmon_domain::InternalPath::normalize("/Lotus/B").expect("path"),
+                completion_at_ms: 5_000,
+            },
+            warmon_domain::PendingRecipe {
+                item_oid: "oid-c".into(),
+                internal_path: warmon_domain::InternalPath::normalize("/Lotus/C").expect("path"),
+                completion_at_ms: 2_500,
+            },
+        ];
+        assert_eq!(
+            next_pending_completion_delay(&recipes, 1_000),
+            Some((2_500, Duration::from_millis(1_600)))
+        );
+        assert_eq!(next_pending_completion_delay(&recipes, 5_000), None);
+
+        // Fractional-second completion regression: a recipe completing at `10_500 ms` wakes at
+        // `10_600 ms`, where millisecond-precise `count_ready_pending_recipes` marks it ready
+        // (`1`) and the scheduler returns `None` instead of leaving it stuck pending.
+        let frac = vec![warmon_domain::PendingRecipe {
+            item_oid: "oid-frac".into(),
+            internal_path: warmon_domain::InternalPath::normalize("/Lotus/Frac").expect("path"),
+            completion_at_ms: 10_500,
+        }];
+        let (target_ms, delay) = next_pending_completion_delay(&frac, 10_000).expect("scheduled");
+        assert_eq!(target_ms, 10_500);
+        let wakeup_ms = 10_000 + delay.as_millis() as i64;
+        assert_eq!(wakeup_ms, 10_600);
+        assert_eq!(mastery::count_ready_pending_recipes(&frac, 10_000), 0);
+        assert_eq!(mastery::count_ready_pending_recipes(&frac, wakeup_ms), 1);
+        assert_eq!(next_pending_completion_delay(&frac, wakeup_ms), None);
     }
 }

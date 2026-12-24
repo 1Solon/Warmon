@@ -161,15 +161,14 @@ M0 (Scaffold, xtask, CI, Asset Pipeline, Minimal GPUI Boot)
 
 ---
 
-## M5 — Run Analysis, Notifications, Audio, Webhooks, Dashboard & Workspaces
+## M5 — Notifications, Audio, Webhooks, Dashboard & Workspaces *(Run Analysis Retired)*
 
-**Goal:** Complete host-only Arbitration & Profit-Taker run analysis (including pure-Rust offscreen PNG summary cards), the full 6-source notification/audio/SSRF-safe webhook pipeline, `Dashboard`, `workspaces.toml`, and popout windows.
+**Goal:** Deliver the full 6-source notification/audio/SSRF-safe webhook pipeline, `Dashboard`, `workspaces.toml`, and popout windows.
+
+> **Retirement Note (`M5.1`):** Standalone Arbitration & Profit-Taker Run Analysis (`Route::RunAnalysis`, `ArbiSummary` overlay, and offscreen PNG summary cards) was later retired and its tables dropped via forward-only migration `0003_drop_run_analysis.sql`. Legacy `overlay.toml` (`arbi_summary`) and `workspaces.toml` (`run_analysis`) entries are migrated cleanly on load.
 
 ### Sub-Slices
-- **`M5.1` — Arbitration & Profit-Taker Run Parsers, `.partial.log` Archiving, Offscreen `tiny-skia` PNG Cards & `Run Analysis` View**
-  - **Crates:** `warmon-domain`, `warmon-storage`, `warmon-app`, `warmon-ui`.
-  - **Specs:** [04-inventory-and-telemetry.md §3](./spec/04-inventory-and-telemetry.md#3-unified-game-telemetry-event-pipeline), [11-views-liveops-runs-settings.md §5](./spec/11-views-liveops-runs-settings.md#5-run-analysis-routerunanalysis--tab-run_id-node_filter-), [12-testing-and-verification.md §3](./spec/12-testing-and-verification.md#3-offscreen-png-summary-card-regression--warmon-ui-automated-scope).
-  - **Deliverables:** Host-only `ArbiRunParser` (**Vitus Luck** quantiles + Abramowitz-Stegun `proptest` invariants) & 4-phase `ProfitTakerParser` (`bugged`, `host_migration`, `Flight Unreliable`), `.partial.log` crash salvage + `logs/runs/{arbi,pt}/<run_id>.log.gz` archiving, deterministic `tiny-skia` + embedded OFL-1.1 font PNG summary cards + golden regression tests (`tests/fixtures/goldens/cards/`), `Run Analysis` UI (`Arbitrations` w/ mission-diff `actual_vitus` auto-fill, interactive GPUI `canvas` minimap spawn overlay, 4-run compare; `Profit-Taker` w/ per-squad PBs & `Analytics` Sum of Best), and `ArbiSummary` overlay deep-link.
+- **`M5.1` — *(Retired)* Run Analysis & Offscreen PNG Cards** — Superseded by migration `0003_drop_run_analysis.sql` and the KIM Guide overlay.
 - **`M5.2` — `NotificationRouter`, Native WinRT/`zbus` Toasts, `rodio` Audio & SSRF-Safe `WebhookClient`**
   - **Crates:** `warmon-domain`, `warmon-platform`, `warmon-network`, `warmon-app`.
   - **Specs:** [08-notifications-audio-and-webhooks.md](./spec/08-notifications-audio-and-webhooks.md), [12-testing-and-verification.md §1, §4](./spec/12-testing-and-verification.md).

@@ -7,13 +7,13 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use warmon_domain::{
-    AccountBinding, AppConfig, ArbiRun, ArbiScheduleEntry, AutoDailiesSnapshot,
-    BaroItemHistoryStats, CatalogItem, CatalogRecipe, CatalogRelic, CurrencyBalances,
-    DailiesTrackerState, DailyWealthSnapshot, InventoryHolding, InventoryMasteryExtras,
+    AccountBinding, AppConfig, ArbiScheduleEntry, AutoDailiesSnapshot, BaroItemHistoryStats,
+    CatalogItem, CatalogRecipe, CatalogRelic, CurrencyBalances, DailiesTrackerState,
+    DailyWealthSnapshot, InventoryHolding, InventoryMasteryExtras, KimGuideSolution,
     MarketAlertHit, MarketAlertRule, MasteryUiPrefs, MasteryXpRecord, MissionRun, MyMarketOrder,
     MyRivenContract, NotificationLogEntry, OverlayConfig, OverlaySnapshot, OwnedRiven,
-    PendingRecipe, PersonalProfileSummary, PresenceHold, PriceSnapshot, ProfitTakerRun,
-    SyndicateStanding, TradeRecord, TriggerAction, WorkspacesConfig, WorldStateSnapshot,
+    PendingRecipe, PersonalProfileSummary, PresenceHold, PriceSnapshot, SyndicateStanding,
+    TradeRecord, TriggerAction, WorkspacesConfig, WorldStateSnapshot,
 };
 use warmon_network::NetworkHealth;
 use warmon_storage::{CatalogSearchHit, DropSearchHit};
@@ -105,21 +105,28 @@ pub struct OverlayHealth {
     pub warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KimOverlayState {
+    pub visible: bool,
+    pub solution: Option<KimGuideSolution>,
+    pub account_synced: bool,
+    pub account_character_count: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TelemetryState {
     pub telemetry_health: TelemetryHealth,
     pub network_health: NetworkHealth,
     pub overlay_health: OverlayHealth,
     pub overlay_snapshot: OverlaySnapshot,
+    pub kim_overlay: KimOverlayState,
     pub last_trigger: Option<TriggerAction>,
 }
 
-/// Slice 5: Mission, Arbitration, and Profit-Taker run histories.
+/// Slice 5: Mission run history.
 #[derive(Debug, Clone, Default)]
 pub struct RunsState {
     pub mission_runs: Vec<MissionRun>,
-    pub arbi_runs: Vec<ArbiRun>,
-    pub pt_runs: Vec<ProfitTakerRun>,
 }
 
 /// Slice 6: Static/semi-static catalog summary & saved wiki searches.
@@ -135,6 +142,9 @@ pub struct CatalogState {
     pub items: Arc<Vec<CatalogItem>>,
     pub items_by_path: Arc<HashMap<String, usize>>,
     pub icon_paths: HashMap<String, PathBuf>,
+    /// Per-key monotonic cache revision used to reject delayed out-of-order icon batch
+    /// publications after a newer batch has already evicted the key.
+    pub icon_path_revisions: HashMap<String, u64>,
     pub ui_icons: HashMap<String, PathBuf>,
     pub relics: Arc<Vec<CatalogRelic>>,
     pub recipes: Arc<Vec<CatalogRecipe>>,

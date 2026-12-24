@@ -9,6 +9,7 @@ pub mod identifiers;
 pub mod import_export;
 pub mod inventory;
 pub mod inventory_codec;
+pub mod kim;
 pub mod market;
 pub mod mastery;
 pub mod notifications;
@@ -16,7 +17,6 @@ pub mod overlay;
 pub mod privacy;
 pub mod progression;
 pub mod riven;
-pub mod run_parsers;
 pub mod runs;
 pub mod sidebar;
 pub mod telemetry;
@@ -34,7 +34,7 @@ pub use catalog::{
 pub use config::{
     AnchorCorner, AppConfig, ContentDensity, HotkeyConfig, LandingRoutePref, NotificationsConfig,
     OverlayAnchor, OverlayConfig, OverlayRole, OverlayRoleConfig, PopoutWindowSpec, SoundMode,
-    SourceRoutePref, WebhookTargetMeta, WorkspaceLayout, WorkspacesConfig,
+    SourceRoutePref, WebhookTargetMeta, WindowPresentation, WorkspaceLayout, WorkspacesConfig,
 };
 pub use dailies::{
     AutoDailiesSnapshot, AutoTaskProgress, BUILTIN_CHECKLIST_TASKS, BuiltinTaskDef,
@@ -57,6 +57,14 @@ pub use inventory::{
 pub use inventory_codec::{
     MAX_INVENTORY_BYTES, decode_inventory_payload, decrypt_alecaframe_dat,
     diff_inventory_snapshots, pretty_print_json_lossless,
+};
+pub use kim::{
+    KIM_CHARACTERS, KimAccountState, KimAlternativeChoice, KimCharacterAccountState,
+    KimCharacterMeta, KimChoiceStep, KimDialogueGraph, KimGuideSolution, KimNodeKind,
+    KimOptimizeMode, KimRawNode, KimRomanceGroup, KimSolveInput, KimTrapChoice,
+    apply_node_side_effects, build_sample_preview_solution, extract_file_stem_from_dialogue_path,
+    extract_kim_account_state, kim_character_for_convo_id, kim_character_for_name_or_path,
+    normalize_kim_text, solve_kim_conversation,
 };
 pub use market::{
     BulkSellIntent, DailyWealthSnapshot, MarketAlertHit, MarketAlertRule, MyMarketOrder,
@@ -101,22 +109,15 @@ pub use riven::{
     compute_riven_jaccard, compute_riven_stat_value, decode_riven_roll_factor,
     encode_riven_roll_factor, grade_riven_30bit, grade_riven_intensity,
 };
-pub use run_parsers::{
-    ArbiRunParser, ProfitTakerParser, ProfitTakerPhaseSplit, SpawnCoord, VitusLuckStats,
-    compute_pt_sum_of_best, compute_vitus_luck, standard_normal_cdf,
-};
-pub use runs::{
-    ArbiRun, ImportBatch, MissionRun, MissionRunItem, NotificationLogEntry, ProfitTakerRun,
-};
+pub use runs::{ImportBatch, MissionRun, MissionRunItem, NotificationLogEntry};
 pub use sidebar::{
     NavEntry, SIDEBAR_RAIL_WIDTH, SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN,
     SidebarSize, SidebarState,
 };
 pub use telemetry::{
     BootstrapContext, GameEvent, GameEventKind, MissionEndKind, ParsedTrade, ParsedTradeItem,
-    ReducerOutput, RivenSessionEvent, RunKind, RunUnavailableReason, TelemetryInput,
-    TelemetryReducer, TelemetrySource, parse_ee_cfg_ui_scale, passes_debug_line_gate,
-    strip_pua_and_mojibake,
+    ReducerOutput, RivenSessionEvent, TelemetryInput, TelemetryReducer, TelemetrySource,
+    parse_ee_cfg_ui_scale, passes_debug_line_gate, strip_pua_and_mojibake,
 };
 pub use trading::{
     FifoPnlReport, OpenCostLot, RepriceStrategy, compute_fifo_pnl, compute_reprice_target,
@@ -128,10 +129,11 @@ pub use world::{
     DarvoDeal, Invasion, NightwaveAct, NightwaveState, PlanetaryCycle, ResurgenceState,
     STEEL_PATH_HONORS_COSTS, STEEL_PATH_HONORS_ROTATION, SortieInfo, SyndicateBounty,
     TENET_MELEE_STOCK, VarziaLiveState, VarziaOfferItem, VendorWeaponOffering, VoidFissure,
-    WorldAlert, WorldStateSnapshot, WorldWindow, bird3_shard_color, coda_batch_at,
-    coda_batch_weapons, coda_reset_at_ms, compute_baro_item_history, daily_reset_at_ms,
-    offline_world_state, steel_path_honors, steel_path_honors_with_cost, tenet_reset_at_ms,
-    weekly_reset_at_ms,
+    WorldAlert, WorldStateSnapshot, WorldWindow, bird3_shard_color, cambion_drift_from_cetus,
+    cetus_cycle_from_bounty_expiry, cetus_cycle_math, coda_batch_at, coda_batch_weapons,
+    coda_reset_at_ms, compute_baro_item_history, daily_reset_at_ms, duviri_mood_cycle, earth_cycle,
+    offline_world_state, orb_vallis_cycle, steel_path_honors, steel_path_honors_with_cost,
+    tenet_reset_at_ms, weekly_reset_at_ms,
 };
 
 /// Domain-level error type.

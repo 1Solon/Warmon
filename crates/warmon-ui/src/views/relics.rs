@@ -255,6 +255,8 @@ pub fn render_relics_view(
         .flex()
         .flex_row()
         .flex_shrink_0()
+        .rounded(theme.radius_md())
+        .overflow_hidden()
         .border_1()
         .border_color(theme.palette.border.to_gpui_rgb())
         .child(
@@ -271,6 +273,7 @@ pub fn render_relics_view(
                 false,
                 theme,
             )
+            .rounded_none()
             .bg(if grid_mode {
                 theme.palette.primary.with_alpha(0.16)
             } else {
@@ -295,6 +298,7 @@ pub fn render_relics_view(
                 false,
                 theme,
             )
+            .rounded_none()
             .bg(if grid_mode {
                 theme.bg_deep().to_hsla()
             } else {
@@ -482,6 +486,7 @@ pub fn render_relics_view(
                             .w_full()
                             .h(px(164.0))
                             .min_w_0()
+                            .rounded(theme.radius_md())
                             .bg(theme.palette.surface.to_gpui_rgb())
                             .border_1()
                             .border_color(theme.hairline_border())
@@ -530,6 +535,7 @@ pub fn render_relics_view(
                                                     .justify_center()
                                                     .flex_shrink_0()
                                                     .size(px(36.0))
+                                                    .rounded(theme.radius_sm())
                                                     .bg(theme.palette.surface.to_gpui_rgb())
                                                     .border_1()
                                                     .border_color(e_col.with_alpha(0.35))
@@ -587,6 +593,7 @@ pub fn render_relics_view(
                                             .flex_shrink_0()
                                             .px(px(7.0))
                                             .py(px(3.0))
+                                            .rounded(theme.radius_xs())
                                             .bg(theme.palette.surface.to_gpui_rgb())
                                             .border_1()
                                             .border_color(if row.owned_count > 0 {
@@ -623,6 +630,7 @@ pub fn render_relics_view(
                                                 div()
                                                     .flex_shrink_0()
                                                     .size(px(6.0))
+                                                    .rounded(theme.radius_pip())
                                                     .bg(theme.semantic.rarity_rare.to_gpui_rgb()),
                                             )
                                             .child(
@@ -695,7 +703,7 @@ pub fn render_relics_view(
                 rendered_rows
             }),
         );
-        virtual_scroll_viewport(list, &scroll_handle, &sb_theme, true).into_any_element()
+        virtual_scroll_viewport(list, &scroll_handle, &sb_theme, false).into_any_element()
     } else {
         let filtered_indices = Arc::new(filtered_indices);
         let catalog = Arc::clone(catalog);
@@ -857,7 +865,7 @@ pub fn render_relics_view(
             ),
             &scroll_handle,
             theme,
-            true,
+            false,
         ))
         .into_any_element()
     };

@@ -104,12 +104,6 @@ pub fn nav_look(entry: NavEntry) -> NavLook {
                 asset_path: "nav/rivens.png",
             },
         ),
-        NavEntry::RunAnalysis => (
-            MsgKey::NavRunAnalysis,
-            NavIcon::Bundled {
-                asset_path: "nav/run_analysis.png",
-            },
-        ),
         NavEntry::Missions => (
             MsgKey::NavMissions,
             NavIcon::Bundled {

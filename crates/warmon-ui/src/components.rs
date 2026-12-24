@@ -20,7 +20,7 @@ pub use crate::primitives::{
     toolbar_row, view_header,
 };
 use crate::shell::ShellRoot;
-use crate::theme::{HexColor, WarMonTheme};
+use crate::theme::{HexColor, RADIUS_XS, WarMonTheme};
 
 /// Render a crisp Lucide SVG vector icon from `gpui_kit::assets::AllAssets`.
 pub fn ui_icon(name: IconName, size_px: f32, color: HexColor) -> AnyElement {
@@ -59,7 +59,7 @@ pub fn vertical_scrollbar(
     theme: &WarMonTheme,
     square: bool,
 ) -> Scrollbar {
-    let radius = if square { px(0.0) } else { px(3.0) };
+    let radius = if square { px(0.0) } else { theme.radius_xs() };
     let track_bg = theme.bg_deep().with_alpha(0.55);
     let track_border = theme.hairline_border();
     let thumb_bg = theme.palette.muted.with_alpha(0.48);
@@ -396,22 +396,46 @@ pub fn pill_badge(label: impl Into<String>, color: HexColor, _bg: HexColor) -> A
     subtle_tag(label, color, None)
 }
 
-/// Render a local-disk Warframe item thumbnail (or category-tinted monogram tile while hydrating).
+/// Look up a cached local-disk icon path for `internal_path`, recording a hydration request in
+/// `missing_icons` whenever the icon is not yet present on disk.
+///
+/// Route all `warmon-ui` catalog item-icon lookups through `resolve_item_icon` or `item_artwork`
+/// so no view can render a placeholder without requesting hydration (`xtask check-deps` forbids
+/// direct `CatalogState::local_icon_for` calls outside `components.rs`).
+pub fn resolve_item_icon<'a>(
+    catalog: &'a CatalogState,
+    internal_path: &str,
+    missing_icons: &mut Vec<String>,
+) -> Option<&'a std::path::PathBuf> {
+    if internal_path.is_empty() {
+        return None;
+    }
+    if let Some(local_path) = catalog.local_icon_for(internal_path) {
+        return Some(local_path);
+    }
+    missing_icons.push(internal_path.to_owned());
+    None
+}
+
+/// Render a local-disk Warframe item thumbnail (or category-tinted monogram tile while hydrating),
+/// pushing `internal_path` into `missing_icons` whenever the icon is not yet cached locally.
 pub fn item_artwork(
     catalog: &CatalogState,
     internal_path: &str,
     category: &str,
     size_px: f32,
     theme: &WarMonTheme,
+    missing_icons: &mut Vec<String>,
 ) -> AnyElement {
     let accent = category_accent(category, theme);
-    if let Some(local_path) = catalog.local_icon_for(internal_path) {
+    if let Some(local_path) = resolve_item_icon(catalog, internal_path, missing_icons) {
         return div()
             .flex()
             .items_center()
             .justify_center()
             .flex_shrink_0()
             .size(px(size_px))
+            .rounded(theme.radius_sm())
             .bg(theme.bg_deep().to_gpui_rgb())
             .border_1()
             .border_color(theme.hairline_border())
@@ -430,6 +454,7 @@ pub fn item_artwork(
         .justify_center()
         .flex_shrink_0()
         .size(px(size_px))
+        .rounded(theme.radius_sm())
         .bg(accent.with_alpha(0.14))
         .border_1()
         .border_color(accent.with_alpha(0.30))
@@ -456,6 +481,7 @@ pub fn kpi_card_with_icon(
         .flex_1()
         .min_w(px(175.0))
         .p(px(14.0))
+        .rounded(theme.radius_md())
         .bg(theme.palette.surface.to_gpui_rgb())
         .border_1()
         .border_color(theme.hairline_border())
@@ -479,6 +505,7 @@ pub fn kpi_card_with_icon(
                         .items_center()
                         .justify_center()
                         .size(px(28.0))
+                        .rounded(theme.radius_sm())
                         .bg(accent.with_alpha(0.12))
                         .border_1()
                         .border_color(accent.with_alpha(0.28))
@@ -559,6 +586,7 @@ pub fn section_panel_with_icon(
     div()
         .flex()
         .flex_col()
+        .rounded(theme.radius_lg())
         .bg(theme.palette.surface.to_gpui_rgb())
         .border_1()
         .border_color(theme.hairline_border())
@@ -588,6 +616,7 @@ pub fn section_card(theme: &WarMonTheme, title: impl Into<String>) -> Div {
         .flex_col()
         .gap(px(8.0))
         .p(px(14.0))
+        .rounded(theme.radius_md())
         .bg(theme.palette.surface.to_gpui_rgb())
         .border_1()
         .border_color(theme.hairline_border())
@@ -622,12 +651,14 @@ pub fn progress_bar(
     div()
         .w_full()
         .h(px(height_px))
+        .rounded(px(RADIUS_XS))
         .bg(track_color.to_gpui_rgb())
         .overflow_hidden()
         .child(
             div()
                 .h_full()
                 .w(gpui::relative(pct))
+                .rounded(px(RADIUS_XS))
                 .bg(fill_color.to_gpui_rgb()),
         )
         .into_any_element()
@@ -654,6 +685,7 @@ pub fn empty_state_with_icon(
                 .items_center()
                 .justify_center()
                 .size(px(42.0))
+                .rounded(theme.radius_md())
                 .bg(theme.bg_deep().to_gpui_rgb())
                 .border_1()
                 .border_color(theme.hairline_border())
@@ -711,6 +743,7 @@ pub fn render_inspector_body(
     inv: &InventoryState,
     catalog: &CatalogState,
     theme: &WarMonTheme,
+    missing_icons: &mut Vec<String>,
     _cx: &mut Context<ShellRoot>,
 ) -> AnyElement {
     match target {
@@ -795,6 +828,7 @@ pub fn render_inspector_body(
                             &category,
                             56.0,
                             theme,
+                            missing_icons,
                         ))
                         .child(
                             div()
@@ -858,6 +892,7 @@ pub fn render_inspector_body(
                 col = col.child(
                     div()
                         .p(px(10.0))
+                        .rounded(theme.radius_sm())
                         .bg(theme.bg_deep().to_gpui_rgb())
                         .border_1()
                         .border_color(theme.hairline_border())
@@ -884,6 +919,7 @@ pub fn render_inspector_body(
                     .flex_col()
                     .gap(px(6.0))
                     .p(px(10.0))
+                    .rounded(theme.radius_sm())
                     .bg(theme.bg_deep().to_gpui_rgb())
                     .border_1()
                     .border_color(theme.hairline_border())
@@ -997,6 +1033,7 @@ pub fn render_inspector_body(
                         .flex()
                         .flex_row()
                         .items_stretch()
+                        .rounded(theme.radius_sm())
                         .bg(theme.bg_deep().to_gpui_rgb())
                         .border_1()
                         .border_color(theme.hairline_border())
@@ -1108,6 +1145,7 @@ pub fn render_inspector_body(
                         .flex_row()
                         .justify_between()
                         .p(px(8.0))
+                        .rounded(theme.radius_sm())
                         .bg(theme.bg_deep().to_gpui_rgb())
                         .border_1()
                         .border_color(theme.hairline_border())
@@ -1206,6 +1244,7 @@ mod tests {
         assert_eq!(relic_era_icon_key("Omnia"), "relic_omnia");
 
         assert_eq!(world_cycle_icon_key("Cetus"), "world_cetus");
+        assert_eq!(world_cycle_icon_key("Cetus / Earth"), "world_cetus");
         assert_eq!(world_cycle_icon_key("Orb Vallis"), "world_vallis");
         assert_eq!(world_cycle_icon_key("Cambion Drift"), "world_cambion");
         assert_eq!(world_cycle_icon_key("Duviri"), "world_duviri");
@@ -1214,5 +1253,34 @@ mod tests {
         assert_eq!(polarity_icon_key("AP_ATTACK"), Some("pol_madurai"));
         assert_eq!(polarity_icon_key("vazarin"), Some("pol_vazarin"));
         assert_eq!(polarity_icon_key("unknown"), None);
+    }
+
+    #[test]
+    fn resolve_item_icon_queues_only_non_empty_uncached_paths() {
+        let mut catalog = CatalogState::default();
+        let cached = std::path::PathBuf::from("/tmp/braton.png");
+        catalog.icon_paths.insert(
+            "/Lotus/Weapons/Tenno/Rifle/Rifle".to_owned(),
+            cached.clone(),
+        );
+
+        let mut missing = Vec::new();
+        assert_eq!(
+            resolve_item_icon(&catalog, "/Lotus/Weapons/Tenno/Rifle/Rifle", &mut missing),
+            Some(&cached)
+        );
+        assert_eq!(
+            resolve_item_icon(
+                &catalog,
+                "/Lotus/Weapons/ClanTech/Bio/BioWeapon",
+                &mut missing
+            ),
+            None
+        );
+        assert_eq!(resolve_item_icon(&catalog, "", &mut missing), None);
+        assert_eq!(
+            missing,
+            vec!["/Lotus/Weapons/ClanTech/Bio/BioWeapon".to_owned()]
+        );
     }
 }
