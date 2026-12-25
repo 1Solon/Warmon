@@ -108,6 +108,7 @@ pub enum GameEventKind {
         character: String,
         convo_id: String,
     },
+    KimSessionRecovered(BootstrapKimSession),
     GameWindowFocusChanged {
         focused: bool,
     },
@@ -138,11 +139,43 @@ pub struct GameEvent {
     pub event: GameEventKind,
 }
 
+/// A single visited KIM node recovered during `EE.log` bootstrap.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootstrapKimNode {
+    pub node_id: usize,
+    pub handle: String,
+    #[serde(default)]
+    pub log_stamp: Option<String>,
+}
+
+/// Active in-progress KIM dialogue recovered from the tail of `EE.log` on startup.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootstrapKimSession {
+    pub convo_id: String,
+    #[serde(default)]
+    pub started_stamp: Option<String>,
+    #[serde(default)]
+    pub started_uptime_ms: Option<u64>,
+    #[serde(default)]
+    pub last_uptime_ms: Option<u64>,
+    pub visited_nodes: Vec<BootstrapKimNode>,
+    #[serde(default)]
+    pub choices_populated_since_node: u32,
+    #[serde(default = "default_true")]
+    pub game_focused: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BootstrapContext {
     pub logged_in: bool,
     pub active_fissure_tag: Option<String>,
     pub ui_scale: Option<f32>,
+    #[serde(default)]
+    pub active_kim: Option<BootstrapKimSession>,
 }
 
 #[derive(Debug, Clone)]
@@ -261,6 +294,102 @@ pub fn parse_ee_cfg_ui_scale(cfg_text: &str) -> Option<f32> {
     if custom_mode { draw_scale } else { None }
 }
 
+/// Recover an in-progress KIM dialogue session from the tail of `EE.log` when WarMon attaches
+/// mid-conversation (e.g. after launching or restarting WarMon while a KIM chat is already open).
+pub fn parse_bootstrap_kim_session(log_tail: &str) -> Option<BootstrapKimSession> {
+    let mut active: Option<BootstrapKimSession> = None;
+    let mut game_focused = true;
+
+    for raw_line in log_tail.split('\n') {
+        let line = raw_line.trim_end_matches('\r');
+        let uptime = parse_ee_uptime_ms(line);
+        let uptime_ms = uptime.as_ref().map(|(ms, _)| *ms);
+        let stamp = uptime.map(|(_, s)| s);
+
+        if let Some(rest) = line.split("WM_ACTIVATEAPP ").nth(1) {
+            let token = rest.split_whitespace().next().unwrap_or("");
+            if token == "0" {
+                game_focused = false;
+            } else if token == "1" {
+                game_focused = true;
+            }
+            continue;
+        }
+
+        if line.contains("Dialogue: Temporarily saving choices")
+            || line.contains("RetroMessenger.lua: DBG: HudVis 0")
+        {
+            active = None;
+            continue;
+        }
+
+        if let Some(rest) = line.split("Starting dialogue ").nth(1) {
+            let convo_id = rest.split_whitespace().next().unwrap_or("").trim();
+            if !convo_id.is_empty() && crate::kim_character_for_convo_id(convo_id).is_some() {
+                active = Some(BootstrapKimSession {
+                    convo_id: convo_id.to_owned(),
+                    started_stamp: stamp,
+                    started_uptime_ms: uptime_ms,
+                    last_uptime_ms: uptime_ms,
+                    visited_nodes: Vec::new(),
+                    choices_populated_since_node: 0,
+                    game_focused,
+                });
+            }
+            continue;
+        }
+
+        if let Some(rest) = line.split("Dialogue: Saving ").nth(1) {
+            let convo_id = rest.split_whitespace().next().unwrap_or("").trim();
+            if active
+                .as_ref()
+                .is_some_and(|a| a.convo_id.eq_ignore_ascii_case(convo_id))
+            {
+                active = None;
+            }
+            continue;
+        }
+
+        if line.contains("Dialogue: Populating player choices") {
+            if let Some(a) = active.as_mut() {
+                a.choices_populated_since_node = a.choices_populated_since_node.saturating_add(1);
+                if let Some(ms) = uptime_ms {
+                    a.last_uptime_ms = Some(a.last_uptime_ms.map_or(ms, |prev| prev.max(ms)));
+                }
+            }
+            continue;
+        }
+
+        if let Some(rest) = line.split("RetroMessenger.lua: Dialogue: ").nth(1)
+            && let Some(after_node) = rest.strip_prefix("Node ")
+            && let Some((num_part, after_comma)) = after_node.split_once(',')
+            && let Ok(node_id) = num_part.trim().parse::<usize>()
+            && let Some(a) = active.as_mut()
+        {
+            let handle = after_comma
+                .trim()
+                .strip_prefix("Delay ")
+                .and_then(|s| s.split_once(' '))
+                .map_or("", |(_, h)| h.trim())
+                .to_owned();
+            a.visited_nodes.push(BootstrapKimNode {
+                node_id,
+                handle,
+                log_stamp: stamp,
+            });
+            a.choices_populated_since_node = 0;
+            if let Some(ms) = uptime_ms {
+                a.last_uptime_ms = Some(a.last_uptime_ms.map_or(ms, |prev| prev.max(ms)));
+            }
+        }
+    }
+
+    active.map(|mut a| {
+        a.game_focused = game_focused;
+        a
+    })
+}
+
 /// Extract leading `EE.log` uptime seconds (`"1234.567 Sys [Info]: ..."`) -> `(uptime_ms, stamp)`.
 fn parse_ee_uptime_ms(line: &str) -> Option<(u64, String)> {
     let tok = line.split_whitespace().next()?;
@@ -310,6 +439,10 @@ pub struct TelemetryReducer {
     // Riven session caps.
     riven_session_started_ms: Option<u64>,
     riven_last_activity_ms: Option<u64>,
+    // KIM bootstrap vs real-time ordering & focus reconciliation.
+    last_kim_lifecycle_uptime_ms: Option<u64>,
+    last_focus_uptime_ms: Option<u64>,
+    last_focus_state: Option<bool>,
 }
 
 impl TelemetryReducer {
@@ -319,6 +452,7 @@ impl TelemetryReducer {
 
     /// Process a single telemetry input deterministically, returning emitted `GameEvent`s and
     /// the earliest future `next_deadline_ms` requiring a `TelemetryInput::Tick`.
+    #[must_use]
     pub fn step(&mut self, input: TelemetryInput) -> ReducerOutput {
         let mut events = Vec::new();
         match input {
@@ -339,6 +473,55 @@ impl TelemetryReducer {
                         GameEventKind::UiScaleChanged { scale: Some(scale) },
                     ));
                 }
+                if let Some(mut kim) = context.active_kim {
+                    let boot_ts = kim.last_uptime_ms.or(kim.started_uptime_ms);
+                    let superseded_by_live = match (self.last_kim_lifecycle_uptime_ms, boot_ts) {
+                        (Some(live_ts), Some(bt)) => bt <= live_ts,
+                        (Some(_), None) => true,
+                        (None, _) => false,
+                    };
+                    let start_dedup = format!(
+                        "kim_start:{}:{}",
+                        kim.convo_id,
+                        kim.started_stamp.as_deref().unwrap_or("")
+                    );
+                    let already_started = self
+                        .dedup_seen
+                        .get(&start_dedup)
+                        .is_some_and(|&t| now_ms.saturating_sub(t) < ECHO_DEDUP_MS);
+                    if !superseded_by_live && !already_started {
+                        if let (Some(live_focus_ts), Some(live_focused)) =
+                            (self.last_focus_uptime_ms, self.last_focus_state)
+                            && boot_ts.is_none_or(|bt| live_focus_ts >= bt)
+                        {
+                            kim.game_focused = live_focused;
+                        }
+                        // Seed echo-dedup keys so subsequent buffered/real-time echoes of this
+                        // recovered dialogue start or its nodes are suppressed.
+                        self.dedup_seen.insert(start_dedup, now_ms);
+                        for node in &kim.visited_nodes {
+                            let node_dedup = format!(
+                                "kim_node:{}:{}:{}",
+                                node.node_id,
+                                node.handle,
+                                node.log_stamp.as_deref().unwrap_or("")
+                            );
+                            self.dedup_seen.insert(node_dedup, now_ms);
+                        }
+                        if let Some(bt) = boot_ts {
+                            self.last_kim_lifecycle_uptime_ms = Some(
+                                self.last_kim_lifecycle_uptime_ms
+                                    .map_or(bt, |prev| prev.max(bt)),
+                            );
+                        }
+                        events.push(make_event(
+                            now_ms,
+                            TelemetrySource::Bootstrap,
+                            0,
+                            GameEventKind::KimSessionRecovered(kim),
+                        ));
+                    }
+                }
             }
             TelemetryInput::ProcessStarted { now_ms, pid } => {
                 self.active_pid = Some(pid);
@@ -356,6 +539,10 @@ impl TelemetryReducer {
                 self.riven_session_started_ms = None;
                 self.riven_last_activity_ms = None;
                 self.pending_trade = None;
+                self.last_kim_lifecycle_uptime_ms = None;
+                self.last_focus_uptime_ms = None;
+                self.last_focus_state = None;
+                self.dedup_seen.clear();
                 events.push(make_event(
                     now_ms,
                     TelemetrySource::System,
@@ -366,6 +553,10 @@ impl TelemetryReducer {
             TelemetryInput::FileReset { now_ms } => {
                 self.uptime_anchor_ms = None;
                 self.pending_trade = None;
+                self.last_kim_lifecycle_uptime_ms = None;
+                self.last_focus_uptime_ms = None;
+                self.last_focus_state = None;
+                self.dedup_seen.clear();
                 events.push(make_event(
                     now_ms,
                     TelemetrySource::File,
@@ -770,6 +961,15 @@ impl TelemetryReducer {
         }
     }
 
+    fn record_kim_lifecycle_uptime(&mut self, uptime_ms: Option<u64>) {
+        if let Some(ms) = uptime_ms {
+            self.last_kim_lifecycle_uptime_ms = Some(
+                self.last_kim_lifecycle_uptime_ms
+                    .map_or(ms, |prev| prev.max(ms)),
+            );
+        }
+    }
+
     fn process_kim_line(
         &mut self,
         now_ms: u64,
@@ -779,10 +979,17 @@ impl TelemetryReducer {
         line: &str,
         events: &mut Vec<GameEvent>,
     ) {
+        let uptime_ms = parse_ee_uptime_ms(line).map(|(ms, _)| ms);
         if let Some(rest) = line.split("WM_ACTIVATEAPP ").nth(1) {
             let token = rest.split_whitespace().next().unwrap_or("");
             if token == "0" || token == "1" {
                 let focused = token == "1";
+                if let Some(ms) = uptime_ms
+                    && self.last_focus_uptime_ms.is_none_or(|prev| ms >= prev)
+                {
+                    self.last_focus_uptime_ms = Some(ms);
+                    self.last_focus_state = Some(focused);
+                }
                 let dedup = format!("wm_activate:{token}:{}", stamp.unwrap_or(""));
                 if !self.is_echo_dup(&dedup, now_ms) {
                     events.push(make_event(
@@ -810,6 +1017,7 @@ impl TelemetryReducer {
         }
 
         if line.contains("Dialogue: Populating player choices") {
+            self.record_kim_lifecycle_uptime(uptime_ms);
             let dedup = format!("kim_choices:{}", stamp.unwrap_or(""));
             if !self.is_echo_dup(&dedup, now_ms) {
                 events.push(make_event(
@@ -825,6 +1033,7 @@ impl TelemetryReducer {
         if line.contains("Dialogue: Temporarily saving choices")
             || line.contains("RetroMessenger.lua: DBG: HudVis 0")
         {
+            self.record_kim_lifecycle_uptime(uptime_ms);
             let dedup = format!("kim_close:{}", stamp.unwrap_or(""));
             if !self.is_echo_dup(&dedup, now_ms) {
                 events.push(make_event(
@@ -840,6 +1049,7 @@ impl TelemetryReducer {
         if let Some(rest) = line.split("Starting dialogue ").nth(1) {
             let convo_id = rest.split_whitespace().next().unwrap_or("").trim();
             if !convo_id.is_empty() {
+                self.record_kim_lifecycle_uptime(uptime_ms);
                 let dedup = format!("kim_start:{convo_id}:{}", stamp.unwrap_or(""));
                 if !self.is_echo_dup(&dedup, now_ms) {
                     events.push(make_event(
@@ -858,6 +1068,7 @@ impl TelemetryReducer {
         if let Some(rest) = line.split("Dialogue: Saving ").nth(1) {
             let convo_id = rest.split_whitespace().next().unwrap_or("").trim();
             if !convo_id.is_empty() {
+                self.record_kim_lifecycle_uptime(uptime_ms);
                 let dedup = format!("kim_save:{convo_id}:{}", stamp.unwrap_or(""));
                 if !self.is_echo_dup(&dedup, now_ms) {
                     events.push(make_event(
@@ -879,6 +1090,7 @@ impl TelemetryReducer {
                 if let Some((num_part, after_comma)) = after_node.split_once(',')
                     && let Ok(node_id) = num_part.trim().parse::<usize>()
                 {
+                    self.record_kim_lifecycle_uptime(uptime_ms);
                     let handle = after_comma
                         .trim()
                         .strip_prefix("Delay ")
@@ -1373,5 +1585,95 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e.event, GameEventKind::RelicPickerOpened))
         );
+    }
+
+    #[test]
+    fn bootstrap_recovers_in_progress_kim_dialogue_and_ignores_saved_or_closed() {
+        let mid_convo = "\
+12382.971 Sys [Info]: Dialogue: Saving ArthurRank3Convo3\r\n\
+12386.257 Sys [Info]: Dialogue: Temporarily saving choices \r\n\
+12386.258 Sys [Info]: Starting dialogue EleanorRank3Convo5\r\n\
+12399.844 Script [Info]: RetroMessenger.lua: Dialogue: Node 1266, Delay 1.72 Salem\r\n\
+12413.668 Script [Info]: RetroMessenger.lua: Dialogue: Node 1275, Delay 4.35 Salem\r\n\
+12418.030 Sys [Info]: Dialogue: Populating player choices\r\n\
+12420.000 Sys [Info]: Dialogue: Populating player choices\r\n\
+12422.000 Sys [Info]: Dialogue: Populating player choices\r\n\
+12585.062 Sys [Info]: WM_ACTIVATEAPP 0\r\n\
+12599.797 Sys [Info]: WM_ACTIVATEAPP 1\r\n";
+
+        let recovered = parse_bootstrap_kim_session(mid_convo).expect("active KIM session");
+        assert_eq!(recovered.convo_id, "EleanorRank3Convo5");
+        assert_eq!(recovered.started_stamp.as_deref(), Some("12386.258"));
+        assert_eq!(recovered.visited_nodes.len(), 2);
+        assert_eq!(recovered.visited_nodes[1].node_id, 1275);
+        assert_eq!(recovered.visited_nodes[1].handle, "Salem");
+        assert_eq!(recovered.choices_populated_since_node, 3);
+        assert!(recovered.game_focused);
+
+        // Non-KIM dialogues must be ignored by bootstrap recovery.
+        assert!(
+            parse_bootstrap_kim_session(
+                "100.000 Sys [Info]: Starting dialogue RandomQuestDialog\n"
+            )
+            .is_none()
+        );
+
+        let mut reducer = TelemetryReducer::new();
+        let out = reducer.step(TelemetryInput::BootstrapSnapshot {
+            now_ms: 10_000,
+            context: BootstrapContext {
+                active_kim: Some(recovered.clone()),
+                ..Default::default()
+            },
+        });
+        assert_eq!(out.events.len(), 1);
+        assert!(matches!(
+            &out.events[0].event,
+            GameEventKind::KimSessionRecovered(s)
+                if s.convo_id == "EleanorRank3Convo5"
+                    && s.choices_populated_since_node == 3
+                    && s.game_focused
+        ));
+
+        // Identical live/file echoes of the recovered start & nodes must be deduplicated.
+        let dup_start = reducer.step(TelemetryInput::RealTimeLine {
+            now_ms: 10_500,
+            line: "12386.258 Sys [Info]: Starting dialogue EleanorRank3Convo5".into(),
+        });
+        assert_eq!(dup_start.events.len(), 0);
+        let dup_node = reducer.step(TelemetryInput::FileLine {
+            now_ms: 10_600,
+            line:
+                "12413.668 Script [Info]: RetroMessenger.lua: Dialogue: Node 1275, Delay 4.35 Salem"
+                    .into(),
+        });
+        assert_eq!(dup_node.events.len(), 0);
+
+        // Live close followed by an older buffered bootstrap snapshot must NOT reopen the chat.
+        let mut reducer2 = TelemetryReducer::new();
+        let _ = reducer2.step(TelemetryInput::RealTimeLine {
+            now_ms: 20_000,
+            line: "12450.000 Sys [Info]: Dialogue: Temporarily saving choices".into(),
+        });
+        let stale_boot = reducer2.step(TelemetryInput::BootstrapSnapshot {
+            now_ms: 20_100,
+            context: BootstrapContext {
+                active_kim: Some(recovered),
+                ..Default::default()
+            },
+        });
+        assert_eq!(
+            stale_boot.events.len(),
+            0,
+            "older bootstrap snapshot must not overwrite newer live close"
+        );
+
+        let saved =
+            format!("{mid_convo}12610.000 Sys [Info]: Dialogue: Saving EleanorRank3Convo5\r\n");
+        assert!(parse_bootstrap_kim_session(&saved).is_none());
+
+        let closed =
+            format!("{mid_convo}12610.000 Script [Info]: RetroMessenger.lua: DBG: HudVis 0\r\n");
+        assert!(parse_bootstrap_kim_session(&closed).is_none());
     }
 }

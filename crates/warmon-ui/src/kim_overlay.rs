@@ -75,6 +75,7 @@ impl KimOverlayController {
             slot.handle.take()
         };
         if let Some(h) = handle {
+            tracing::info!("closing floating KIM overlay window");
             let _ = h.update(cx, |_, window, _| {
                 window.remove_window();
             });
@@ -135,6 +136,17 @@ impl KimOverlayController {
 
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let tier = detect_presentation_tier();
+        let convo_id = tel
+            .kim_overlay
+            .solution
+            .as_ref()
+            .map_or("", |s| s.convo_id.as_str());
+        tracing::info!(
+            convo_id,
+            ?anchor,
+            display_id = ?target_display_id,
+            "opening floating KIM overlay window"
+        );
         let bounds = popup_bounds_for(anchor, target_display.as_deref());
         let slot_ref = Rc::clone(&self.slot);
 

@@ -112,6 +112,7 @@ pub enum KimTelemetryEvent {
     DialogueSaved { convo_id: String },
     DialogueClosed,
     DialogueQueued { character: String, convo_id: String },
+    SessionRecovered(warmon_domain::BootstrapKimSession),
     GameFocusChanged { focused: bool },
 }
 
@@ -863,9 +864,9 @@ impl AppHandle {
                     .unwrap_or((None, None));
 
                     let pid_changed = pid != last_pid;
-                    let game_exited = pid_changed && pid.is_none() && last_pid.is_some();
+                    let prev_session_ended = pid_changed && last_pid.is_some();
                     last_pid = pid;
-                    if game_exited {
+                    if prev_session_ended {
                         let _ = kim_tx_tick.send(kim_worker::KimWorkerCommand::Telemetry(
                             KimTelemetryEvent::DialogueClosed,
                         ));
@@ -878,6 +879,7 @@ impl AppHandle {
                         } else if cur.telemetry_health.real_time_status == "Active"
                             || cur.telemetry_health.real_time_status
                                 == "UnavailableProtonLogMissing"
+                            || cur.telemetry_health.real_time_status == "DisabledByConfig"
                         {
                             // Preserve real-time stream health published by the telemetry loop.
                             cur.telemetry_health.real_time_status.as_str()
@@ -3705,7 +3707,7 @@ mod tests {
         let watcher = FileLogWatcher::new();
         let ctx = watcher.bootstrap_and_seek_eof(&ee_log).expect("bootstrap");
         let mut reducer = TelemetryReducer::new();
-        reducer.step(TelemetryInput::BootstrapSnapshot {
+        let _ = reducer.step(TelemetryInput::BootstrapSnapshot {
             now_ms: now_ms as u64,
             context: ctx,
         });

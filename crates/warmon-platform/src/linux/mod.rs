@@ -5,6 +5,7 @@
 //! - `PROTON_LOG=1` tailer (`OutputDebugString[AW]` unescape + Wine-truncated `...` line drop)
 //! - SecretStore (`0600` user-private keyring fallback / Secret Service)
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -390,15 +391,166 @@ pub fn parse_proton_debug_line(raw: &str) -> Option<String> {
 
 /// Maximum age of an untouched Proton debug log file before `is_available()` treats it as stale.
 const PROTON_LIVENESS_WINDOW_SECS: u64 = 600;
+/// Minimum interval between directory re-scans for newly created/rotated `steam-230410*.log` files.
+const PROTON_DISCOVERY_RECHECK: Duration = Duration::from_secs(2);
+
+/// Matches both standard Proton (`steam-230410.log`) and versioned builds such as Proton-CachyOS
+/// (`steam-230410-cachyos-11.0-20261204-slr.log`) or Proton-GE (`steam-230410-*.log`).
+fn is_warframe_proton_log_name(name: &str) -> bool {
+    name == "steam-230410.log"
+        || ((name.starts_with("steam-230410-") || name.starts_with("steam-230410_"))
+            && Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("log")))
+}
+
+/// Find the most recently modified Warframe Proton debug log across `dirs`.
+pub fn discover_proton_log_in_dirs(dirs: &[PathBuf]) -> Option<PathBuf> {
+    let mut best: Option<(SystemTime, PathBuf)> = None;
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            if !is_warframe_proton_log_name(name_str) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            let path = entry.path();
+            let replace = match &best {
+                None => true,
+                Some((best_mtime, best_path)) => {
+                    modified > *best_mtime || (modified == *best_mtime && path > *best_path)
+                }
+            };
+            if replace {
+                best = Some((modified, path));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
 
 #[derive(Debug)]
 struct ProtonTailState {
     enabled: bool,
+    explicit_file: Option<PathBuf>,
+    search_dirs: Vec<PathBuf>,
     path: Option<PathBuf>,
     offset: u64,
     inode: Option<u64>,
     partial: Vec<u8>,
     last_activity: Option<std::time::SystemTime>,
+    last_discovery: Option<Instant>,
+    /// Tracks consumed byte offsets per inode so falling back to an older/previously-consumed log
+    /// never replays history, while genuinely new inodes start at byte 0 regardless of size.
+    seen_inodes: HashMap<u64, u64>,
+}
+
+fn collect_initial_proton_inodes(dirs: &[PathBuf]) -> HashMap<u64, u64> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut seen = HashMap::new();
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            if !is_warframe_proton_log_name(name_str) {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata()
+                && meta.is_file()
+            {
+                seen.insert(meta.ino(), meta.len());
+            }
+        }
+    }
+    seen
+}
+
+impl ProtonTailState {
+    fn refresh_discovered_path(&mut self) {
+        use std::os::unix::fs::MetadataExt;
+
+        if self.explicit_file.is_some() || self.search_dirs.is_empty() {
+            return;
+        }
+        let had_path = self.path.is_some();
+        let current_ok = self
+            .path
+            .as_ref()
+            .and_then(|p| fs::metadata(p).ok())
+            .is_some_and(|m| m.is_file());
+        // Rescan immediately once if a previously attached log vanished; otherwise respect the
+        // throttle interval even when no log exists so missing logs never scan `$HOME` 20x/s.
+        let active_vanished = had_path && !current_ok;
+        let due = active_vanished
+            || self
+                .last_discovery
+                .is_none_or(|t| t.elapsed() >= PROTON_DISCOVERY_RECHECK);
+        if !due {
+            return;
+        }
+        self.last_discovery = Some(Instant::now());
+        if active_vanished {
+            if let Some(prev_ino) = self.inode {
+                self.seen_inodes.insert(prev_ino, self.offset);
+            }
+            self.path = None;
+            self.inode = None;
+            self.offset = 0;
+            self.partial.clear();
+            self.last_activity = None;
+        }
+        let Some(candidate) = discover_proton_log_in_dirs(&self.search_dirs) else {
+            return;
+        };
+        if self.path.as_ref() == Some(&candidate) {
+            return;
+        }
+        if let Some(prev_ino) = self.inode {
+            self.seen_inodes.insert(prev_ino, self.offset);
+        }
+        let Ok(meta) = fs::metadata(&candidate) else {
+            return;
+        };
+        if !meta.is_file() {
+            return;
+        }
+        let len = meta.len();
+        let ino = meta.ino();
+        let fresh = meta
+            .modified()
+            .ok()
+            .filter(|t| is_within_liveness_window(*t));
+        self.path = Some(candidate);
+        self.inode = Some(ino);
+        self.partial.clear();
+        self.last_activity = fresh;
+        // Pre-existing or previously consumed inodes resume where they left off (zero replay);
+        // brand-new inodes created after startup start at byte 0 even if already > 256 KiB.
+        if let Some(&prev_offset) = self.seen_inodes.get(&ino) {
+            self.offset = prev_offset.min(len);
+        } else {
+            self.offset = 0;
+            self.seen_inodes.insert(ino, 0);
+        }
+    }
 }
 
 pub struct LinuxProtonDebugStream {
@@ -413,34 +565,59 @@ impl LinuxProtonDebugStream {
     pub fn new_when_enabled(enabled: bool, override_path: Option<PathBuf>) -> Self {
         use std::os::unix::fs::MetadataExt as _;
 
+        let mut explicit_file = None;
+        let mut search_dirs = Vec::new();
         let path = if enabled {
-            override_path
-                .or_else(|| std::env::var_os("WARMON_PROTON_LOG").map(PathBuf::from))
-                .or_else(|| {
-                    std::env::var_os("PROTON_LOG_DIR")
-                        .map(|d| PathBuf::from(d).join("steam-230410.log"))
-                })
-                .or_else(|| {
-                    std::env::var_os("HOME").map(|h| PathBuf::from(h).join("steam-230410.log"))
-                })
+            let explicit =
+                override_path.or_else(|| std::env::var_os("WARMON_PROTON_LOG").map(PathBuf::from));
+            if let Some(p) = explicit {
+                if p.is_dir() {
+                    search_dirs.push(p);
+                    discover_proton_log_in_dirs(&search_dirs)
+                } else {
+                    explicit_file = Some(p.clone());
+                    Some(p)
+                }
+            } else {
+                if let Some(dir) = std::env::var_os("PROTON_LOG_DIR").map(PathBuf::from) {
+                    search_dirs.push(dir);
+                }
+                if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+                    && !search_dirs.contains(&home)
+                {
+                    search_dirs.push(home);
+                }
+                discover_proton_log_in_dirs(&search_dirs)
+            }
         } else {
             None
+        };
+        let mut seen_inodes = if enabled && !search_dirs.is_empty() {
+            collect_initial_proton_inodes(&search_dirs)
+        } else {
+            HashMap::new()
         };
         let (offset, inode, last_activity) = path
             .as_ref()
             .and_then(|p| fs::metadata(p).ok())
+            .filter(fs::Metadata::is_file)
             .map_or((0, None, None), |m| {
                 let fresh = m.modified().ok().filter(|t| is_within_liveness_window(*t));
+                seen_inodes.insert(m.ino(), m.len());
                 (m.len(), Some(m.ino()), fresh)
             });
         Self {
             state: Mutex::new(ProtonTailState {
                 enabled,
+                explicit_file,
+                search_dirs,
                 path,
                 offset,
                 inode,
                 partial: Vec::new(),
                 last_activity,
+                last_discovery: Some(Instant::now()),
+                seen_inodes,
             }),
         }
     }
@@ -454,18 +631,22 @@ fn is_within_liveness_window(modified: std::time::SystemTime) -> bool {
 
 impl DebugStreamSource for LinuxProtonDebugStream {
     fn is_available(&self) -> bool {
-        let Ok(guard) = self.state.lock() else {
+        let Ok(mut guard) = self.state.lock() else {
             return false;
         };
         if !guard.enabled {
             return false;
         }
+        guard.refresh_discovered_path();
         let Some(ref path) = guard.path else {
             return false;
         };
         let Ok(meta) = fs::metadata(path) else {
             return false;
         };
+        if !meta.is_file() {
+            return false;
+        }
         if let Some(last) = guard.last_activity
             && is_within_liveness_window(last)
         {
@@ -484,6 +665,7 @@ impl DebugStreamSource for LinuxProtonDebugStream {
         if !guard.enabled {
             return Vec::new();
         }
+        guard.refresh_discovered_path();
         let Some(ref path) = guard.path else {
             return Vec::new();
         };
@@ -491,6 +673,10 @@ impl DebugStreamSource for LinuxProtonDebugStream {
             guard.last_activity = None;
             return Vec::new();
         };
+        if !meta.is_file() {
+            guard.last_activity = None;
+            return Vec::new();
+        }
         let ino = meta.ino();
         let len = meta.len();
         if guard.inode != Some(ino) || len < guard.offset {
@@ -518,6 +704,7 @@ impl DebugStreamSource for LinuxProtonDebugStream {
             return Vec::new();
         }
         guard.offset += n as u64;
+        guard.seen_inodes.insert(ino, guard.offset);
         guard.last_activity = Some(std::time::SystemTime::now());
         guard.partial.extend_from_slice(&buf[..n]);
 
@@ -985,6 +1172,93 @@ mod tests {
         let lines = stream.poll_lines();
         assert_eq!(lines.len(), 1);
         assert!(stream.is_available());
+    }
+
+    #[test]
+    fn proton_debug_stream_discovers_versioned_cachyos_log_in_directory() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let versioned = tmp
+            .path()
+            .join("steam-230410-cachyos-11.0-20261204-slr.log");
+        let unrelated = tmp.path().join("steam-999999.log");
+        fs::write(
+            &unrelated,
+            "04e8:warn:debugstr:OutputDebugStringA \"10.000 Sys [Info]: Starting dialogue ArthurRank1Convo1\\n\"\n",
+        )
+        .expect("write unrelated");
+        fs::write(&versioned, "").expect("create versioned");
+
+        let stream = LinuxProtonDebugStream::new_when_enabled(true, Some(tmp.path().to_path_buf()));
+        assert!(
+            stream.is_available(),
+            "must discover versioned Proton-CachyOS log steam-230410-*.log"
+        );
+
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&versioned)
+            .expect("open versioned");
+        std::io::Write::write_all(
+            &mut f,
+            b"04e8:warn:debugstr:OutputDebugStringA \"11762.247 Sys [Info]: Starting dialogue HexMinVelConvo1\\n\"\n",
+        )
+        .expect("append");
+        let lines = stream.poll_lines();
+        assert_eq!(
+            lines,
+            vec!["11762.247 Sys [Info]: Starting dialogue HexMinVelConvo1"]
+        );
+    }
+
+    #[test]
+    fn proton_debug_stream_fallback_does_not_replay_old_log_and_reads_new_large_log_from_zero() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let old_log = tmp.path().join("steam-230410.log");
+        let active_log = tmp
+            .path()
+            .join("steam-230410-cachyos-11.0-20261204-slr.log");
+        fs::write(
+            &old_log,
+            "04e8:warn:debugstr:OutputDebugStringA \"10.000 Sys [Info]: Starting dialogue ArthurRank1Convo1\\n\"\n",
+        )
+        .expect("write old");
+        // Ensure `active_log` has a strictly newer mtime (or higher tie-break name) than `old_log`.
+        fs::write(&active_log, "").expect("write active");
+
+        let stream = LinuxProtonDebugStream::new_when_enabled(true, Some(tmp.path().to_path_buf()));
+        // Removing the active log falls back to `old_log`, which was already present at startup
+        // and must NOT replay its historical dialogue start!
+        fs::remove_file(&active_log).expect("remove active");
+        assert_eq!(
+            stream.poll_lines(),
+            Vec::<String>::new(),
+            "falling back to pre-existing small log must not replay historical events"
+        );
+
+        // Creating a brand-new log larger than PROTON_MAX_CHUNK (256 KiB) with an early KIM event
+        // must start at offset 0 and deliver that early event instead of skipping to EOF.
+        let new_large = tmp.path().join("steam-230410-cachyos-12.0-new-slr.log");
+        let mut payload = String::from(
+            "04e8:warn:debugstr:OutputDebugStringA \"50.000 Sys [Info]: Starting dialogue EleanorRank3Convo5\\n\"\n",
+        );
+        payload.push_str(
+            &"04e8:warn:debugstr:OutputDebugStringA \"51.000 Sys [Info]: padding\\n\"\n"
+                .repeat(4_000),
+        );
+        assert!(payload.len() > PROTON_MAX_CHUNK);
+        fs::write(&new_large, &payload).expect("write new large");
+
+        // Force discovery timer expiry to test switching without sleeping 2 seconds.
+        {
+            let mut guard = stream.state.lock().expect("lock");
+            guard.last_discovery = None;
+        }
+        let lines = stream.poll_lines();
+        assert_eq!(
+            lines,
+            vec!["50.000 Sys [Info]: Starting dialogue EleanorRank3Convo5"],
+            "brand-new log exceeding 256 KiB must be read from byte 0"
+        );
     }
 
     #[test]

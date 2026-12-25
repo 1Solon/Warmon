@@ -675,7 +675,7 @@ pub fn render_settings_view(
                                         .text_xs()
                                         .text_color(theme.palette.muted.to_gpui_rgb())
                                         .child(if rt_active {
-                                            "Streaming live OutputDebugString lines from steam-230410.log."
+                                            "Streaming live OutputDebugString lines from steam-230410*.log."
                                         } else {
                                             "Warframe buffers EE.log on disk. For instant overlay opens & steps, set Steam Launch Options to: PROTON_LOG=1 WINEDEBUG=-all,+debugstr %command%"
                                         }),

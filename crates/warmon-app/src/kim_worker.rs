@@ -88,6 +88,8 @@ struct ActiveKimSession {
     /// A subsequent `Populating player choices` without an intervening `NodeVisited` indicates a
     /// `PlayerChoice -> PlayerChoice` chain where Warframe emits no `Node <id>` line.
     choices_populated_since_node: bool,
+    /// Queued chained `Populating player choices` advances waiting for `en_dict` + `graph` to load.
+    pending_chained_choices: u32,
     /// Trailing entries in `visited_nodes` inferred speculatively from consecutive
     /// `Populating player choices` lines; popped if a later confirmed `NodeVisited` diverges.
     speculative_node_count: usize,
@@ -302,6 +304,7 @@ impl KimRuntimeState {
     }
 
     /// Process a live KIM `EE.log` / real-time debug event.
+    #[must_use]
     pub fn handle_telemetry_event(
         &mut self,
         event: KimTelemetryEvent,
@@ -331,6 +334,7 @@ impl KimRuntimeState {
                     file_stem: file_stem.clone(),
                     visited_nodes: Vec::new(),
                     choices_populated_since_node: false,
+                    pending_chained_choices: 0,
                     speculative_node_count: 0,
                     session_deltas_committed: false,
                     prior_flag_deltas: self.session_flag_deltas.clone(),
@@ -349,18 +353,63 @@ impl KimRuntimeState {
                     fx.needs_fetch = Some((generation, file_stem));
                 }
             }
+            KimTelemetryEvent::SessionRecovered(session) => {
+                let Some(meta) = kim_character_for_convo_id(&session.convo_id) else {
+                    return fx;
+                };
+                self.commit_active_session_deltas();
+                self.generation = self.generation.saturating_add(1);
+                let generation = self.generation;
+                let file_stem = meta.file_stem.to_owned();
+                self.dict_error = None;
+                self.graph_errors.remove(&file_stem);
+                let mut visited_nodes = Vec::new();
+                for node in session.visited_nodes {
+                    if handle_matches_active(&file_stem, &node.handle)
+                        && visited_nodes.last().copied() != Some(node.node_id)
+                    {
+                        visited_nodes.push(node.node_id);
+                    }
+                }
+                let choices_populated_since_node = session.choices_populated_since_node > 0;
+                let pending_chained_choices =
+                    session.choices_populated_since_node.saturating_sub(1);
+                self.active = Some(ActiveKimSession {
+                    convo_id: session.convo_id,
+                    file_stem: file_stem.clone(),
+                    visited_nodes,
+                    choices_populated_since_node,
+                    pending_chained_choices,
+                    speculative_node_count: 0,
+                    session_deltas_committed: false,
+                    prior_flag_deltas: self.session_flag_deltas.clone(),
+                    prior_counter_deltas: self.session_counter_deltas.clone(),
+                    completed: false,
+                    is_preview: false,
+                    flag_overrides: BTreeMap::new(),
+                    mode_override: None,
+                    generation,
+                });
+                // Apply recovered dialogue and focus state atomically to avoid an unfocused flash.
+                self.chat_open = true;
+                self.game_focused = session.game_focused;
+                self.visible = overlay_enabled && session.game_focused;
+                self.drain_pending_chained_choices();
+                fx.should_publish = true;
+                if self.en_dict.is_none() || !self.graphs.contains_key(&file_stem) {
+                    fx.needs_fetch = Some((generation, file_stem));
+                }
+            }
             KimTelemetryEvent::NodeVisited { node_id, handle } => {
                 if let Some(active) = self.active.as_mut() {
                     if active.is_preview {
                         return fx;
                     }
-                    let handle_matches = handle.is_empty()
-                        || kim_character_for_name_or_path(&handle)
-                            .is_none_or(|m| m.file_stem == active.file_stem);
-                    if !handle_matches {
+                    if !handle_matches_active(&active.file_stem, &handle) {
                         return fx;
                     }
                     active.choices_populated_since_node = false;
+                    active.pending_chained_choices = 0;
                     // Reconcile any speculative `PlayerChoice -> PlayerChoice` steps against the
                     // newly confirmed `Node <id>`.
                     if active.speculative_node_count > 0 {
@@ -385,19 +434,21 @@ impl KimRuntimeState {
                 }
             }
             KimTelemetryEvent::ChoicesPopulated => {
-                let should_advance = if let Some(active) = self.active.as_mut() {
+                let queued = if let Some(active) = self.active.as_mut() {
                     if active.is_preview || active.completed {
                         false
                     } else if !active.choices_populated_since_node {
                         active.choices_populated_since_node = true;
                         false
                     } else {
+                        active.pending_chained_choices =
+                            active.pending_chained_choices.saturating_add(1);
                         true
                     }
                 } else {
                     false
                 };
-                if should_advance && self.try_advance_chained_player_choice() {
+                if queued && self.drain_pending_chained_choices() {
                     fx.should_publish = true;
                 }
             }
@@ -465,6 +516,27 @@ impl KimRuntimeState {
         }
 
         fx
+    }
+
+    /// Drain any queued chained `Populating player choices` advances once `en_dict` and the
+    /// active character graph are both loaded.
+    fn drain_pending_chained_choices(&mut self) -> bool {
+        let mut advanced_any = false;
+        while let Some(active) = &self.active {
+            if active.is_preview || active.completed || active.pending_chained_choices == 0 {
+                break;
+            }
+            if self.en_dict.is_none() || !self.graphs.contains_key(&active.file_stem) {
+                break;
+            }
+            if let Some(active) = self.active.as_mut() {
+                active.pending_chained_choices = active.pending_chained_choices.saturating_sub(1);
+            }
+            if self.try_advance_chained_player_choice() {
+                advanced_any = true;
+            }
+        }
+        advanced_any
     }
 
     /// When two consecutive `Dialogue: Populating player choices` lines arrive without an
@@ -540,6 +612,7 @@ impl KimRuntimeState {
             file_stem: file_stem.clone(),
             visited_nodes: Vec::new(),
             choices_populated_since_node: false,
+            pending_chained_choices: 0,
             speculative_node_count: 0,
             session_deltas_committed: false,
             prior_flag_deltas: BTreeMap::new(),
@@ -626,6 +699,8 @@ impl KimRuntimeState {
                 self.graph_errors.insert(stem, err);
             }
         }
+        // Apply any chained `Populating player choices` that arrived while assets were loading.
+        self.drain_pending_chained_choices();
     }
 
     pub fn toggle_flag_override(&mut self, flag: &str) {
@@ -1047,6 +1122,14 @@ fn trigger_prewarm(
     }
 }
 
+fn handle_matches_active(active_stem: &str, handle: &str) -> bool {
+    handle.is_empty()
+        || kim_character_for_name_or_path(handle).is_none_or(|m| {
+            m.file_stem == active_stem
+                || (active_stem == "Hex" && m.romance_group == Some(KimRomanceGroup::Hex))
+        })
+}
+
 fn direct_neighbors(node: &warmon_domain::KimRawNode) -> impl Iterator<Item = usize> + '_ {
     node.outgoing
         .iter()
@@ -1366,7 +1449,7 @@ mod tests {
         assert!(!sol.steps[0].completed);
 
         // Node 2 clicked in-game -> step 0 marked completed.
-        st.handle_telemetry_event(
+        let _ = st.handle_telemetry_event(
             KimTelemetryEvent::NodeVisited {
                 node_id: 2,
                 handle: "KOLTrial_5115".into(),
@@ -1388,7 +1471,7 @@ mod tests {
         assert!(!st.build_overlay_state().visible);
 
         // Starting another convo, alt-tabbing out/in, and closing chat mid-convo.
-        st.handle_telemetry_event(
+        let _ = st.handle_telemetry_event(
             KimTelemetryEvent::DialogueStarted {
                 convo_id: "KayaRank1Convo1".into(),
             },
@@ -1396,17 +1479,20 @@ mod tests {
         );
         assert!(st.build_overlay_state().visible);
 
-        st.handle_telemetry_event(KimTelemetryEvent::GameFocusChanged { focused: false }, true);
+        let _ =
+            st.handle_telemetry_event(KimTelemetryEvent::GameFocusChanged { focused: false }, true);
         assert!(!st.build_overlay_state().visible);
 
-        st.handle_telemetry_event(KimTelemetryEvent::GameFocusChanged { focused: true }, true);
+        let _ =
+            st.handle_telemetry_event(KimTelemetryEvent::GameFocusChanged { focused: true }, true);
         assert!(st.build_overlay_state().visible);
 
-        st.handle_telemetry_event(KimTelemetryEvent::DialogueClosed, true);
+        let _ = st.handle_telemetry_event(KimTelemetryEvent::DialogueClosed, true);
         assert!(!st.build_overlay_state().visible);
 
         // Regaining focus after chat was closed must NOT re-open the overlay.
-        st.handle_telemetry_event(KimTelemetryEvent::GameFocusChanged { focused: true }, true);
+        let _ =
+            st.handle_telemetry_event(KimTelemetryEvent::GameFocusChanged { focused: true }, true);
         assert!(!st.build_overlay_state().visible);
     }
 
@@ -1647,5 +1733,210 @@ mod tests {
             Some(4),
             "completed overlay must keep Low branch instead of double-counting saved deltas"
         );
+    }
+
+    #[test]
+    fn hex_group_chat_tracks_nodes_from_individual_member_handles() {
+        let json = serde_json::json!([
+            {"type": "/EE/Types/Engine/StartDialogueNode", "Id": 306, "Content": "HexMinVelConvo1", "Outgoing": [307]},
+            {"type": "/EE/Types/Engine/DialogueNode", "Id": 307, "Outgoing": [318]},
+            {"type": "/EE/Types/Engine/PlayerChoiceDialogueNode", "Id": 318, "LocTag": "c1", "Outgoing": [320]},
+            {"type": "/EE/Types/Engine/DialogueNode", "Id": 320, "Outgoing": [322]},
+            {"type": "/EE/Types/Engine/PlayerChoiceDialogueNode", "Id": 322, "LocTag": "c2", "Outgoing": [325]},
+            {"type": "/EE/Types/Engine/EndDialogueNode", "Id": 325}
+        ]);
+        let graph = Arc::new(
+            KimDialogueGraph::parse("Hex", &serde_json::to_vec(&json).expect("json"))
+                .expect("parse"),
+        );
+        let mut dict = HashMap::new();
+        dict.insert("c1".into(), "First choice".into());
+        dict.insert("c2".into(), "Second choice".into());
+
+        let mut st = KimRuntimeState::new(KimOptimizeMode::MaxChemistry, BTreeMap::new(), None);
+        let fx = st.handle_telemetry_event(
+            KimTelemetryEvent::DialogueStarted {
+                convo_id: "HexMinVelConvo1".into(),
+            },
+            true,
+        );
+        let (gen1, stem) = fx.needs_fetch.expect("fetch");
+        assert_eq!(stem, "Hex");
+        st.apply_loaded_assets(
+            Some(gen1),
+            Some("Hex".into()),
+            Some(Arc::new(dict)),
+            Some(graph),
+            None,
+        );
+
+        let fx_node1 = st.handle_telemetry_event(
+            KimTelemetryEvent::NodeVisited {
+                node_id: 307,
+                handle: "Salem".into(),
+            },
+            true,
+        );
+        assert!(
+            fx_node1.should_publish,
+            "Hex group chat must accept member handle 'Salem'"
+        );
+
+        let fx_node2 = st.handle_telemetry_event(
+            KimTelemetryEvent::NodeVisited {
+                node_id: 318,
+                handle: "H16h V0l7463".into(),
+            },
+            true,
+        );
+        assert!(
+            fx_node2.should_publish,
+            "Hex group chat must accept member handle 'H16h V0l7463'"
+        );
+        let sol = st.build_overlay_state().solution.expect("solution");
+        assert_eq!(sol.current_node_id, Some(318));
+        assert!(
+            sol.steps[0].completed,
+            "first choice (318) must be marked completed once visited"
+        );
+        assert_eq!(sol.steps[1].node_id, 322);
+        assert!(!sol.steps[1].completed);
+
+        // Observed live Amir handle `H16h V0l7463` (with lowercase 'l') resolves cleanly to Jabir.
+        assert_eq!(
+            kim_character_for_name_or_path("H16h V0l7463").map(|m| m.file_stem),
+            Some("Jabir")
+        );
+
+        // Non-Hex characters (e.g. Roathe from Devil's Triad) must be rejected in Hex group chat.
+        let fx_unrelated = st.handle_telemetry_event(
+            KimTelemetryEvent::NodeVisited {
+                node_id: 322,
+                handle: "Roathe".into(),
+            },
+            true,
+        );
+        assert!(
+            !fx_unrelated.should_publish,
+            "Hex group chat must reject non-Hex handle 'Roathe'"
+        );
+
+        // 1-on-1 chats must still reject mismatched Hex members.
+        let _ = st.handle_telemetry_event(
+            KimTelemetryEvent::DialogueStarted {
+                convo_id: "ArthurRank3Convo3".into(),
+            },
+            true,
+        );
+        let fx_mismatch = st.handle_telemetry_event(
+            KimTelemetryEvent::NodeVisited {
+                node_id: 100,
+                handle: "Salem".into(),
+            },
+            true,
+        );
+        assert!(
+            !fx_mismatch.should_publish,
+            "1-on-1 Arthur chat must reject Eleanor's handle 'Salem'"
+        );
+    }
+
+    #[test]
+    fn bootstrap_recovery_preserves_chained_choices_with_delayed_assets_and_unfocused_state() {
+        let json = serde_json::json!([
+            {"type": "/EE/Types/Engine/StartDialogueNode", "Id": 0, "Content": "QuincyRank3Convo4", "Outgoing": [1]},
+            {"type": "/EE/Types/Engine/DialogueNode", "Id": 1, "Outgoing": [2]},
+            {"type": "/EE/Types/Engine/PlayerChoiceDialogueNode", "Id": 2, "LocTag": "c1", "Outgoing": [3]},
+            {"type": "/EE/Types/Engine/PlayerChoiceDialogueNode", "Id": 3, "LocTag": "c2", "Outgoing": [4]},
+            {"type": "/EE/Types/Engine/PlayerChoiceDialogueNode", "Id": 4, "LocTag": "c3", "Outgoing": [5]},
+            {"type": "/EE/Types/Engine/EndDialogueNode", "Id": 5}
+        ]);
+        let graph = Arc::new(
+            KimDialogueGraph::parse("Quincy", &serde_json::to_vec(&json).expect("json"))
+                .expect("parse"),
+        );
+        let mut dict = HashMap::new();
+        dict.insert("c1".into(), "Step 1".into());
+        dict.insert("c2".into(), "Step 2".into());
+        dict.insert("c3".into(), "Step 3".into());
+        let dict = Arc::new(dict);
+
+        // 1. Live reference: start -> node 1 -> 3 consecutive `ChoicesPopulated` (advances past 2 and 3).
+        let mut live = KimRuntimeState::new(KimOptimizeMode::MaxChemistry, BTreeMap::new(), None);
+        let _ = live.handle_telemetry_event(
+            KimTelemetryEvent::DialogueStarted {
+                convo_id: "QuincyRank3Convo4".into(),
+            },
+            true,
+        );
+        live.apply_loaded_assets(
+            Some(1),
+            Some("Quincy".into()),
+            Some(Arc::clone(&dict)),
+            Some(Arc::clone(&graph)),
+            None,
+        );
+        let _ = live.handle_telemetry_event(
+            KimTelemetryEvent::NodeVisited {
+                node_id: 1,
+                handle: "Soldja1Shot1kil".into(),
+            },
+            true,
+        );
+        for _ in 0..3 {
+            let _ = live.handle_telemetry_event(KimTelemetryEvent::ChoicesPopulated, true);
+        }
+        let live_sol = live.build_overlay_state().solution.expect("live sol");
+
+        // 2. Bootstrap recovery with delayed assets + unfocused game state.
+        let mut boot = KimRuntimeState::new(KimOptimizeMode::MaxChemistry, BTreeMap::new(), None);
+        let fx = boot.handle_telemetry_event(
+            KimTelemetryEvent::SessionRecovered(warmon_domain::BootstrapKimSession {
+                convo_id: "QuincyRank3Convo4".into(),
+                started_stamp: Some("100.000".into()),
+                started_uptime_ms: Some(100_000),
+                last_uptime_ms: Some(105_000),
+                visited_nodes: vec![warmon_domain::BootstrapKimNode {
+                    node_id: 1,
+                    handle: "Soldja1Shot1kil".into(),
+                    log_stamp: Some("101.000".into()),
+                }],
+                choices_populated_since_node: 3,
+                game_focused: false,
+            }),
+            true,
+        );
+        assert!(fx.needs_fetch.is_some());
+        assert!(
+            !boot.build_overlay_state().visible,
+            "unfocused bootstrap recovery must not flash visible=true"
+        );
+
+        // Assets arrive later -> pending chained choices must drain and match live solution!
+        boot.apply_loaded_assets(
+            Some(1),
+            Some("Quincy".into()),
+            Some(dict),
+            Some(graph),
+            None,
+        );
+        let boot_sol = boot.build_overlay_state().solution.expect("boot sol");
+        assert_eq!(
+            boot_sol
+                .steps
+                .iter()
+                .map(|s| (s.node_id, s.completed))
+                .collect::<Vec<_>>(),
+            live_sol
+                .steps
+                .iter()
+                .map(|s| (s.node_id, s.completed))
+                .collect::<Vec<_>>(),
+            "bootstrap chained choices after delayed asset load must match live progression"
+        );
+        // Regaining focus displays the recovered session immediately.
+        let _ = boot
+            .handle_telemetry_event(KimTelemetryEvent::GameFocusChanged { focused: true }, true);
+        assert!(boot.build_overlay_state().visible);
     }
 }

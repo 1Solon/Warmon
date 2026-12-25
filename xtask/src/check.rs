@@ -78,10 +78,11 @@ pub fn run_check_all(root: &Path) -> Result<()> {
         ],
     )?;
     #[cfg(target_os = "linux")]
-    run_cmd(
+    run_cmd_in_target(
         root,
         "cargo",
         &["check", "-p", "warmon-ui", "--no-default-features"],
+        "target/xtask-nofeat",
     )?;
     if is_cargo_subcommand_available("deny") {
         run_cmd(root, "cargo", &["deny", "check"])?;
@@ -164,6 +165,10 @@ pub fn run_check_deps(root: &Path) -> Result<()> {
 }
 
 fn run_cmd(root: &Path, program: &str, args: &[&str]) -> Result<()> {
+    run_cmd_in_target(root, program, args, "target/xtask")
+}
+
+fn run_cmd_in_target(root: &Path, program: &str, args: &[&str], target_subdir: &str) -> Result<()> {
     println!("[xtask] > {program} {}", args.join(" "));
     let mut cmd = Command::new(program);
     cmd.current_dir(root).args(args);
@@ -174,7 +179,7 @@ fn run_cmd(root: &Path, program: &str, args: &[&str]) -> Result<()> {
         && std::env::var_os("CARGO_TARGET_DIR").is_none()
         && std::env::var_os("CI").is_none()
     {
-        cmd.env("CARGO_TARGET_DIR", root.join("target/xtask"));
+        cmd.env("CARGO_TARGET_DIR", root.join(target_subdir));
     }
     let status = cmd
         .status()
