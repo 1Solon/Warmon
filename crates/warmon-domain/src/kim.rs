@@ -119,7 +119,7 @@ pub const KIM_CHARACTERS: &[KimCharacterMeta] = &[
         handle: "H16h V0I7463",
         romance_group: Some(KimRomanceGroup::Hex),
         convo_prefixes: &["amir", "jabir"],
-        aliases: &["amir", "jabir", "h16hv0i7463", "amirprot"],
+        aliases: &["amir", "jabir", "h16hv0i7463", "h16hv0l7463", "amirprot"],
     },
     KimCharacterMeta {
         file_stem: "Quincy",

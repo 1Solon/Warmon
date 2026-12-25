@@ -15,8 +15,24 @@ pub mod windows;
 
 use thiserror::Error;
 
-pub use log_watcher::FileLogWatcher;
+pub use log_watcher::{FileLogWatcher, read_bootstrap_kim_from_tail};
 pub use mem_scan::{extract_best_authz_token, extract_inventory_json_from_slice};
+
+/// Best-effort process creation timestamp for validating whether an `EE.log` file belongs to the
+/// currently running game session (returns `Some` via `/proc/<pid>` on Linux).
+pub fn process_started_at(pid: u32) -> Option<std::time::SystemTime> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::metadata(format!("/proc/{pid}"))
+            .ok()
+            .and_then(|m| m.modified().ok())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
 pub use traits::{
     AudioPlayer, CUSTOM_SOUND_MAX_BYTES, CaptureTransportKind, CapturedRgbaFrame,
     DebugStreamSource, GameAuthToken, GameMemoryReader, GameProcessTracker, GameWindowBounds,

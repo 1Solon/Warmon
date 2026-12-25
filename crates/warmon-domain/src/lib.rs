@@ -115,9 +115,10 @@ pub use sidebar::{
     SidebarSize, SidebarState,
 };
 pub use telemetry::{
-    BootstrapContext, GameEvent, GameEventKind, MissionEndKind, ParsedTrade, ParsedTradeItem,
-    ReducerOutput, RivenSessionEvent, TelemetryInput, TelemetryReducer, TelemetrySource,
-    parse_ee_cfg_ui_scale, passes_debug_line_gate, strip_pua_and_mojibake,
+    BootstrapContext, BootstrapKimNode, BootstrapKimSession, GameEvent, GameEventKind,
+    MissionEndKind, ParsedTrade, ParsedTradeItem, ReducerOutput, RivenSessionEvent, TelemetryInput,
+    TelemetryReducer, TelemetrySource, parse_bootstrap_kim_session, parse_ee_cfg_ui_scale,
+    passes_debug_line_gate, strip_pua_and_mojibake,
 };
 pub use trading::{
     FifoPnlReport, OpenCostLot, RepriceStrategy, compute_fifo_pnl, compute_reprice_target,

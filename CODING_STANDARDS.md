@@ -30,9 +30,10 @@ Judgement-call standards for code review. Mechanical invariants (formatting, `cl
 
 - **Official Warframe iconography & GPUI idioms**: Enforce the two-tier icon mapping in `.agents/rules/official-warframe-icons.md` (`ADR-0007`), the top-level **UI Consistency & Reusable Primitives** directive in `docs/STYLE_GUIDE.md`, and the primitive catalog / overlay / virtualization conventions in `docs/GPUI_PATTERNS.md` (Orokin visual grammar using `WarMonTheme` color and radius tokens, centered modals, overlaid popovers with outside-click backdrop and zero layout shift).
 
-## Domain Classifiers (`warmon-domain`)
+## Domain Classifiers & Telemetry (`warmon-domain` / `warmon-platform`)
 
 - **Verify catalog & inventory classifiers against live `cache.db`**: Check real `catalog_items` categories, internal path prefixes (e.g., resources under `/KubrowPet/`, exalted weapons under `/Powersuits/`, non-mastery modular sub-parts), and concept-specific variant/artwork rows (e.g., `LIKE '%incarnon%'` finding `IncarnonAdapters` rather than stopping at exact base-weapon lookups) so synthetic unit tests do not mask leaks or miss dedicated official artwork on live DE exports.
+- **Verify telemetry parsers & log locators against live `EE.log` / `PROTON_LOG` captures**: Cover multi-speaker/group variants (e.g. `Hex` group chat member handles), versioned Proton log filenames (`steam-230410*.log`), and mid-session bootstrap attach when WarMon starts while Warframe is already in a dialogue or run.
 
 ## Testing
 

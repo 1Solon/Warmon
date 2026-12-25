@@ -5,7 +5,9 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use warmon_domain::{BootstrapContext, parse_ee_cfg_ui_scale};
+use warmon_domain::{
+    BootstrapContext, BootstrapKimSession, parse_bootstrap_kim_session, parse_ee_cfg_ui_scale,
+};
 
 use crate::PlatformError;
 use crate::traits::LogFileWatcher;
@@ -33,6 +35,34 @@ impl FileLogWatcher {
     }
 }
 
+/// Read the last `MAX_BOOTSTRAP_BYTES` of `ee_log` (complete lines only) to recover an active
+/// KIM dialogue without modifying an attached [`FileLogWatcher`]'s cursor.
+pub fn read_bootstrap_kim_from_tail(ee_log: &Path) -> Option<BootstrapKimSession> {
+    let mut file = File::open(ee_log).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(MAX_BOOTSTRAP_BYTES);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::new();
+    file.take(len - start).read_to_end(&mut buf).ok()?;
+    let (complete_slice, _) = split_complete_lines(&buf, start > 0);
+    let text = String::from_utf8_lossy(complete_slice);
+    parse_bootstrap_kim_session(&text)
+}
+
+fn split_complete_lines(buf: &[u8], skip_leading_fragment: bool) -> (&[u8], &[u8]) {
+    let (mut complete, trailing) = match buf.iter().rposition(|&b| b == b'\n') {
+        Some(last_nl) => (&buf[..=last_nl], &buf[last_nl + 1..]),
+        None => (&[][..], buf),
+    };
+    if skip_leading_fragment {
+        complete = match complete.iter().position(|&b| b == b'\n') {
+            Some(first_nl) => &complete[first_nl + 1..],
+            None => &[][..],
+        };
+    }
+    (complete, trailing)
+}
+
 impl LogFileWatcher for FileLogWatcher {
     fn bootstrap_and_seek_eof(&self, ee_log: &Path) -> Result<BootstrapContext, PlatformError> {
         let mut ctx = BootstrapContext::default();
@@ -48,10 +78,14 @@ impl LogFileWatcher for FileLogWatcher {
         let len = file.metadata()?.len();
         let start = len.saturating_sub(MAX_BOOTSTRAP_BYTES);
         file.seek(SeekFrom::Start(start))?;
+        // Bound the read to the captured length so concurrent appends cannot be read twice,
+        // and carry any incomplete trailing line into `guard.partial`.
         let mut buf = Vec::new();
-        file.read_to_end(&mut buf)?;
+        file.take(len - start).read_to_end(&mut buf)?;
+        let end_offset = start.saturating_add(buf.len() as u64);
 
-        let text = String::from_utf8_lossy(&buf);
+        let (complete_slice, trailing_partial) = split_complete_lines(&buf, start > 0);
+        let text = String::from_utf8_lossy(complete_slice);
         for line in text.split('\n') {
             if line.contains("Logging in as ") || line.contains("MainMenu::LoginDone") {
                 ctx.logged_in = true;
@@ -66,14 +100,15 @@ impl LogFileWatcher for FileLogWatcher {
                     });
             }
         }
+        ctx.active_kim = parse_bootstrap_kim_session(&text);
 
         let mut guard = self
             .state
             .lock()
             .map_err(|_| PlatformError::Ipc("log watcher lock poisoned".into()))?;
         guard.path = Some(ee_log.to_path_buf());
-        guard.offset = len;
-        guard.partial.clear();
+        guard.offset = end_offset;
+        guard.partial = trailing_partial.to_vec();
         Ok(ctx)
     }
 
@@ -172,6 +207,43 @@ mod tests {
         assert_eq!(
             new_lines,
             vec!["5.000 Script: You will receive:\r50 Platinum"]
+        );
+    }
+
+    #[test]
+    fn bootstrap_retains_incomplete_trailing_line_for_next_poll() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ee_log = tmp.path().join("EE.log");
+        // Final line is incomplete (no `\n` yet) when bootstrap attaches.
+        fs::write(
+            &ee_log,
+            "1.000 Sys [Info]: Logging in as Tenno\r\n10.000 Sys [Info]: Starting dial",
+        )
+        .expect("write");
+
+        let watcher = FileLogWatcher::new();
+        let ctx = watcher.bootstrap_and_seek_eof(&ee_log).expect("bootstrap");
+        assert!(ctx.logged_in);
+        assert!(
+            ctx.active_kim.is_none(),
+            "incomplete line must not be parsed during bootstrap"
+        );
+
+        // Next write completes the split line and appends a second line.
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&ee_log)
+            .expect("open");
+        f.write_all(b"ogue ArthurRank3Convo3\r\n11.000 Sys [Info]: WM_ACTIVATEAPP 1\r\n")
+            .expect("append");
+        let (lines, trunc) = watcher.poll_new_lines().expect("poll");
+        assert!(!trunc);
+        assert_eq!(
+            lines,
+            vec![
+                "10.000 Sys [Info]: Starting dialogue ArthurRank3Convo3",
+                "11.000 Sys [Info]: WM_ACTIVATEAPP 1",
+            ]
         );
     }
 }
